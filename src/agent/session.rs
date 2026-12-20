@@ -1,0 +1,182 @@
+//! Live session state: turn status, the stop flag and queued steers.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::json::{self, obj, s, Value};
+use crate::store;
+
+pub const STATE_IDLE: &str = "idle";
+pub const STATE_PREFLIGHT: &str = "preflight";
+pub const STATE_STREAMING: &str = "streaming";
+pub const STATE_DECIDING: &str = "deciding";
+pub const STATE_EXECUTING: &str = "executing";
+pub const STATE_FINAL: &str = "final";
+pub const STATE_COMPACTING: &str = "compacting";
+pub const STATE_STOPPED: &str = "stopped";
+pub const STATE_FAILED: &str = "failed";
+
+#[derive(Debug, Clone)]
+pub struct Steer {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveState {
+    pub busy: bool,
+    pub status: String,
+    pub fill: i64,
+    pub steers: Vec<Steer>,
+    pub started: Option<Instant>,
+}
+
+/// One live conversation. A cancel flag stops the turn thread; the state lock
+/// is held for short reads only.
+#[derive(Debug, Clone)]
+pub struct UndoItem {
+    pub path: String,
+    pub before: Option<Vec<u8>>,
+    pub existed: bool,
+}
+
+pub struct Live {
+    pub session: Mutex<store::Session>,
+    pub state: Mutex<LiveState>,
+    pub cancel: Arc<AtomicBool>,
+    pub undo: Mutex<Vec<UndoItem>>,
+    pub question: Mutex<Option<String>>,
+}
+
+impl Live {
+    pub fn new(sess: store::Session) -> Live {
+        Live {
+            session: Mutex::new(sess),
+            state: Mutex::new(LiveState {
+                status: STATE_IDLE.into(),
+                ..Default::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            undo: Mutex::new(Vec::new()),
+            question: Mutex::new(None),
+        }
+    }
+
+    pub fn status(&self) -> String {
+        let st = self.state.lock().unwrap();
+        if st.busy {
+            st.status.clone()
+        } else if st.status == STATE_FAILED || st.status == STATE_STOPPED {
+            st.status.clone()
+        } else {
+            STATE_IDLE.into()
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.state.lock().unwrap().busy
+    }
+
+    pub fn state_json(&self) -> Value {
+        let st = self.state.lock().unwrap();
+        obj(vec![
+            ("busy", Value::Bool(st.busy)),
+            ("status", s(&st.status)),
+            ("fill", Value::Int(st.fill)),
+            (
+                "steers",
+                Value::Arr(
+                    st.steers
+                        .iter()
+                        .map(|x| obj(vec![("id", s(&x.id)), ("text", s(&x.text))]))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn add_steer(&self, text: &str) -> String {
+        let id = crate::store::new_id();
+        let mut st = self.state.lock().unwrap();
+        st.steers.push(Steer {
+            id: id.clone(),
+            text: text.to_string(),
+        });
+        id
+    }
+
+    /// Take the oldest queued steer, for the preflight to absorb.
+    pub fn take_steer(&self) -> Option<Steer> {
+        let mut st = self.state.lock().unwrap();
+        if st.steers.is_empty() {
+            None
+        } else {
+            Some(st.steers.remove(0))
+        }
+    }
+
+    pub fn wait_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !self.busy() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A pending ask_user_question answer.
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub id: String,
+    pub session_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+/// Refuse the wire shape of a permission decision.
+pub fn decision_json(d: &crate::perms::Decision) -> Value {
+    let mut f = vec![("decision", s(&d.kind))];
+    if !d.prefix.is_empty() {
+        f.push(("prefix", s(&d.prefix)));
+    }
+    if !d.reason.is_empty() {
+        f.push(("reason", s(&d.reason)));
+    }
+    if !d.note.is_empty() {
+        f.push(("note", s(&d.note)));
+    }
+    json::obj(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steers_queue_in_order() {
+        let live = Live::new(store::Session::default());
+        let a = live.add_steer("one");
+        live.add_steer("two");
+        assert!(!a.is_empty());
+        assert_eq!(live.take_steer().unwrap().text, "one");
+        assert_eq!(live.take_steer().unwrap().text, "two");
+        assert!(live.take_steer().is_none());
+    }
+
+    #[test]
+    fn status_reflects_busy() {
+        let live = Live::new(store::Session::default());
+        assert_eq!(live.status(), STATE_IDLE);
+        {
+            let mut st = live.state.lock().unwrap();
+            st.busy = true;
+            st.status = STATE_STREAMING.into();
+        }
+        assert_eq!(live.status(), STATE_STREAMING);
+        assert!(live.busy());
+        assert_eq!(live.cancel.load(Ordering::Relaxed), false);
+    }
+}

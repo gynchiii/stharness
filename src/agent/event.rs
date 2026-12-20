@@ -1,0 +1,104 @@
+//! Wire event shapes published to the SSE hub and read by the TUI.
+
+use crate::json::{self, obj, s, Value};
+use crate::perms;
+
+/// Who receives a published event: the hub in a server, a collector in tests.
+pub trait Publisher: Send + Sync {
+    fn publish(&self, session_id: &str, event: Value);
+}
+
+pub fn permission_event(r: &perms::Request) -> Value {
+    let mut fields = r.to_json();
+    if let Value::Obj(ref mut f) = fields {
+        f.insert(0, ("type".to_string(), s("permission")));
+    }
+    fields
+}
+
+pub fn status_event(status: &str, fill: i64) -> Value {
+    obj(vec![
+        ("type", s("status")),
+        ("status", s(status)),
+        ("fill", json::Value::Int(fill)),
+    ])
+}
+
+pub fn delta_event(text: &str) -> Value {
+    obj(vec![("type", s("delta")), ("text", s(text))])
+}
+
+pub fn reasoning_event(text: &str) -> Value {
+    obj(vec![("type", s("reasoning")), ("text", s(text))])
+}
+
+pub fn tool_call_event(index: usize, id: &str, name: &str, arguments: &str) -> Value {
+    obj(vec![
+        ("type", s("tool_call")),
+        ("index", json::Value::Int(index as i64)),
+        ("id", s(id)),
+        ("name", s(name)),
+        ("arguments", s(arguments)),
+    ])
+}
+
+pub fn usage_event(u: &crate::store::CallUsage) -> Value {
+    obj(vec![
+        ("type", s("usage")),
+        ("prompt", json::Value::Int(u.prompt)),
+        ("completion", json::Value::Int(u.completion)),
+        (
+            "cached",
+            match u.cached {
+                Some(c) => json::Value::Int(c),
+                None => json::Value::Null,
+            },
+        ),
+    ])
+}
+
+pub fn message_event(entry: &crate::store::Entry) -> Value {
+    obj(vec![
+        ("type", s("message")),
+        ("seq", json::Value::Int(entry.seq)),
+        ("kind", s(&entry.kind)),
+        ("role", s(&entry.role)),
+        ("content", s(&entry.content)),
+    ])
+}
+
+pub fn done_event(busy: bool, status: &str, fill: i64) -> Value {
+    obj(vec![
+        ("type", s("done")),
+        ("busy", json::Value::Bool(busy)),
+        ("status", s(status)),
+        ("fill", json::Value::Int(fill)),
+    ])
+}
+
+pub fn error_event(message: &str) -> Value {
+    obj(vec![
+        ("type", s("error")),
+        ("message", s(message)),
+    ])
+}
+
+pub fn question_event(id: &str, question: &str, options: &[String]) -> Value {
+    obj(vec![
+        ("type", s("question")),
+        ("id", s(id)),
+        ("question", s(question)),
+        (
+            "options",
+            json::Value::Arr(options.iter().map(|o| s(o)).collect()),
+        ),
+    ])
+}
+
+pub fn question_done_event(id: &str, answer: &str) -> Value {
+    obj(vec![
+        ("type", s("question_done")),
+        ("id", s(id)),
+        ("answer", s(answer)),
+    ])
+}

@@ -1,0 +1,32 @@
+[package]
+name = "stharness"
+version = "0.6.0"
+edition = "2021"
+rust-version = "1.82"
+description = "A terminal-first local coding agent that talks to a model server you host."
+license = "MIT"
+
+[lib]
+name = "stharness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stharness"
+path = "src/bin/stharness.rs"
+
+[[bin]]
+name = "stharness-eval"
+path = "src/bin/stharness-eval.rs"
+
+[dependencies]
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+# Pinned so the transitive copy stays readable by Cargo 1.82.
+zeroize = "=1.8.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "unwind"

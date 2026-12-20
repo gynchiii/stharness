@@ -1,0 +1,383 @@
+//! The OpenAI chat completions wire format, shared by llama.cpp, Basalt and any
+//! OpenAI-compatible server: the model list, the request body and the stream.
+
+use crate::http::{self, ClientRequest, Url};
+use crate::json::{self, obj, s, Value};
+use crate::llm::stream;
+use crate::llm::types::*;
+
+use super::shared;
+
+pub const MODELS_PATH: &str = "/v1/models";
+pub const CHAT_PATH: &str = "/v1/chat/completions";
+
+/// Read GET /v1/models, shared by both OpenAI protocols.
+pub fn list_openai_models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
+    let url = format!("{}{}", c.base_url, MODELS_PATH);
+    let v = shared::get_json(c, "models", "", &url, cancel)?;
+    let mut out = Vec::new();
+    for item in v.get("data").and_then(|d| d.as_arr()).unwrap_or(&[]) {
+        let id = item.str_or("id", "");
+        if id.is_empty() {
+            continue;
+        }
+        let (hint, source) = if let Some(n) = item.opt_int("max_model_len") {
+            (n, "max_model_len")
+        } else if let Some(n) = item.opt_int("context_length") {
+            (n, "context_length")
+        } else {
+            (0, "")
+        };
+        out.push(Model {
+            id,
+            ctx_hint: hint,
+            ctx_source: source.to_string(),
+            ..Default::default()
+        });
+    }
+    Ok(out)
+}
+
+/// Build the chat request body for an OpenAI-compatible endpoint.
+pub fn chat_body(c: &Client, req: &ChatRequest, llama_fields: bool) -> Value {
+    let mut fields = vec![
+        ("model", s(&req.model)),
+        (
+            "messages",
+            Value::Arr(req.messages.iter().map(|m| m.to_json()).collect()),
+        ),
+        ("stream", Value::Bool(true)),
+        ("stream_options", obj(vec![("include_usage", Value::Bool(true))])),
+    ];
+    if !req.tools.is_empty() {
+        fields.push((
+            "tools",
+            Value::Arr(req.tools.iter().map(|t| t.to_json()).collect()),
+        ));
+        fields.push(("tool_choice", s("auto")));
+    }
+    if let Some(t) = req.temperature {
+        fields.push(("temperature", Value::Float(t)));
+    }
+    if let Some(p) = req.top_p {
+        fields.push(("top_p", Value::Float(p)));
+    }
+    if let Some(seed) = req.seed {
+        fields.push(("seed", Value::Int(seed)));
+    }
+    if llama_fields {
+        if let Some(k) = req.top_k {
+            fields.push(("top_k", Value::Int(k)));
+        }
+        if let Some(r) = req.repeat_penalty {
+            fields.push(("repeat_penalty", Value::Float(r)));
+        }
+    }
+    if req.max_tokens > 0 {
+        fields.push(("max_tokens", Value::Int(req.max_tokens)));
+    }
+    // Effort: the chat backend always sends reasoning_effort; llama.cpp reads
+    // the template's capability and otherwise uses a budget.
+    if !llama_fields {
+        if req.effort != EFFORT_AUTO {
+            let level = if req.effort == EFFORT_OFF {
+                "none".to_string()
+            } else {
+                req.effort.clone()
+            };
+            fields.push(("reasoning_effort", s(level)));
+        }
+    } else if c.protocol == "llamacpp" {
+        fields.push(("reasoning_format", s("deepseek")));
+        if req.caps.reasoning_effort {
+            if req.effort != EFFORT_AUTO {
+                let level = if req.effort == EFFORT_OFF {
+                    "none".to_string()
+                } else {
+                    req.effort.clone()
+                };
+                fields.push(("reasoning_effort", s(level)));
+            }
+        } else {
+            match req.effort.as_str() {
+                EFFORT_OFF => {
+                    fields.push(("reasoning_budget", Value::Int(0)));
+                    fields.push(("enable_thinking", Value::Bool(false)));
+                }
+                EFFORT_LOW => fields.push(("reasoning_budget", Value::Int(2048))),
+                EFFORT_MEDIUM => fields.push(("reasoning_budget", Value::Int(8192))),
+                EFFORT_HIGH | EFFORT_XHIGH => fields.push(("reasoning_budget", Value::Int(-1))),
+                _ => {}
+            }
+        }
+    }
+    obj(fields)
+}
+
+/// Send a chat request and fold its stream into a Result.
+pub fn do_chat(
+    c: &Client,
+    req: &ChatRequest,
+    extra: &[(&str, &str)],
+    llama_fields: bool,
+    cancel: &Cancel,
+    on: &mut dyn FnMut(Event),
+) -> Result<ResultData, ApiError> {
+    let body = json::write_compact(&chat_body(c, req, llama_fields));
+    let url = format!("{}{}", c.base_url, CHAT_PATH);
+    let mut hreq = ClientRequest::new("POST", &url);
+    hreq.header_timeout = c.first_event;
+    hreq.headers = shared::auth_headers(c, extra);
+    hreq.headers.push(("Content-Type".into(), "application/json".into()));
+    hreq.headers.push(("Accept".into(), "text/event-stream".into()));
+    hreq.headers.push(("Cache-Control".into(), "no-store".into()));
+    hreq.body = Some(body.into_bytes());
+    let mut resp =
+        http::send(&hreq).map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        let raw = stream::read_whole(&mut resp, cancel, c.idle, 8192)?;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let mut e = classify("chat", &c.base_url, &req.model, status, &text, None);
+        if let Some(ra) = resp.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()) {
+            e.retry_after = std::time::Duration::from_secs(ra);
+        }
+        return Err(e);
+    }
+    let is_sse = resp
+        .header("content-type")
+        .map(|v| v.contains("text/event-stream"))
+        .unwrap_or(false);
+    let mut acc = Accum::new();
+    if is_sse {
+        let mut dropped = 0usize;
+        loop {
+            let mut stop = false;
+            let mut chunk_err: Option<ApiError> = None;
+            dropped += stream::read_sse(&mut resp, cancel, c.first_event, c.idle, &mut |payload| {
+                match dispatch_chat(&mut acc, payload, on) {
+                    Ok(done) => {
+                        stop = done;
+                        Ok(done)
+                    }
+                    Err(e) => {
+                        chunk_err = Some(e.clone());
+                        Err(e)
+                    }
+                }
+            })?;
+            acc.dropped += dropped;
+            if stop || chunk_err.is_some() {
+                break;
+            }
+            break;
+        }
+    } else {
+        let raw = stream::read_whole(&mut resp, cancel, c.idle, 32 << 20)?;
+        if let Ok(v) = json::parse(&String::from_utf8_lossy(&raw)) {
+            whole_chat(&mut acc, &v, on);
+        } else {
+            acc.dropped += 1;
+        }
+    }
+    acc.finish()
+}
+
+fn whole_chat(acc: &mut Accum, v: &Value, on: &mut dyn FnMut(Event)) {
+    acc.chunks += 1;
+    if let Some(choices) = v.get("choices").and_then(|c| c.as_arr()) {
+        if let Some(choice) = choices.first() {
+            if let Some(msg) = choice.get("message") {
+                if let Some(c) = msg.opt_str("content") {
+                    acc.content.push_str(&c);
+                    on(Event::content(&c));
+                }
+                if let Some(r) = msg.opt_str("reasoning_content") {
+                    acc.reasoning.push_str(&r);
+                    on(Event::reasoning(&r));
+                }
+                if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_arr()) {
+                    for (i, call) in calls.iter().enumerate() {
+                        let tc = ToolCall::from_json(call);
+                        on(Event {
+                            kind: Some(EventKind::ToolCall),
+                            index: i,
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: tc.args.clone(),
+                            ..Default::default()
+                        });
+                        acc.tool_calls.push(tc);
+                    }
+                }
+            }
+            if let Some(fr) = choice.opt_str("finish_reason") {
+                acc.finish_reason = normalise_finish(&fr);
+                on(Event::finish(&acc.finish_reason));
+            }
+        }
+    }
+    if let Some(u) = v.get("usage") {
+        if let Some(u) = stream::parse_usage(u) {
+            acc.usage = Some(u.clone());
+            on(Event::usage(u));
+        }
+    }
+}
+
+fn normalise_finish(r: &str) -> String {
+    match r {
+        "stop" => FINISH_STOP.to_string(),
+        "length" => FINISH_LENGTH.to_string(),
+        "tool_calls" | "function_call" => FINISH_TOOL_CALLS.to_string(),
+        other => other.to_string(),
+    }
+}
+
+struct Accum {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: String,
+    usage: Option<CapturedUsage>,
+    timings: Option<Timings>,
+    chunks: usize,
+    dropped: usize,
+    done: bool,
+}
+
+impl Accum {
+    fn new() -> Accum {
+        Accum {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: String::new(),
+            usage: None,
+            timings: None,
+            chunks: 0,
+            dropped: 0,
+            done: false,
+        }
+    }
+
+    fn finish(self) -> Result<ResultData, ApiError> {
+        if self.chunks == 0 {
+            return Err(malformed_error("chat", self.dropped));
+        }
+        if self.finish_reason.is_empty() && !self.done {
+            if self.content.is_empty() && self.tool_calls.is_empty() {
+                return Err(malformed_error("chat", self.dropped));
+            }
+        }
+        Ok(ResultData {
+            content: self.content,
+            reasoning: self.reasoning,
+            tool_calls: self.tool_calls,
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            timings: self.timings,
+            chunks: self.chunks,
+            dropped: self.dropped,
+        })
+    }
+}
+
+fn dispatch_chat(acc: &mut Accum, payload: &str, on: &mut dyn FnMut(Event)) -> Result<bool, ApiError> {
+    if payload.trim() == "[DONE]" {
+        acc.done = true;
+        return Ok(true);
+    }
+    let Ok(v) = json::parse(payload) else {
+        acc.dropped += 1;
+        return Ok(false);
+    };
+    if let Some(err) = v.get("error") {
+        let msg = err.str_or("message", "the model server reported an error");
+        return Err(ApiError {
+            kind: KIND_UPSTREAM.into(),
+            status: 0,
+            message: msg,
+            body: payload.to_string(),
+            op: "chat".into(),
+            retry_after: std::time::Duration::ZERO,
+        });
+    }
+    acc.chunks += 1;
+    if let Some(u) = v.get("usage") {
+        if let Some(u) = stream::parse_usage(u) {
+            acc.usage = Some(u.clone());
+            on(Event::usage(u));
+        }
+    }
+    if let Some(model) = v.opt_str("model") {
+        let _ = model;
+    }
+    let Some(choice) = v.get("choices").and_then(|c| c.as_arr()).and_then(|a| a.first()) else {
+        return Ok(false);
+    };
+    if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
+        if let Some(c) = delta.opt_str("content") {
+            if !c.is_empty() {
+                acc.content.push_str(&c);
+                on(Event::content(&c));
+            }
+        }
+        if let Some(r) = delta.opt_str("reasoning_content") {
+            if !r.is_empty() {
+                acc.reasoning.push_str(&r);
+                on(Event::reasoning(&r));
+            }
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_arr()) {
+            for (pos, call) in calls.iter().enumerate() {
+                let index = call.opt_int("index").map(|n| n as usize).unwrap_or(pos);
+                let id = call.str_or("id", "");
+                let (name, args_frag) = match call.get("function") {
+                    Some(f) => (
+                        f.str_or("name", ""),
+                        match f.get("arguments") {
+                            Some(Value::Str(a)) => a.clone(),
+                            Some(other) => json::write_compact(other),
+                            None => String::new(),
+                        },
+                    ),
+                    None => (String::new(), String::new()),
+                };
+                while acc.tool_calls.len() <= index {
+                    acc.tool_calls.push(ToolCall::default());
+                }
+                if !id.is_empty() {
+                    acc.tool_calls[index].id = id.clone();
+                }
+                if !name.is_empty() {
+                    acc.tool_calls[index].name = name.clone();
+                }
+                acc.tool_calls[index].args.push_str(&args_frag);
+                on(Event {
+                    kind: Some(EventKind::ToolCall),
+                    index,
+                    id,
+                    name,
+                    arguments: args_frag,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    if let Some(fr) = choice.opt_str("finish_reason") {
+        if !fr.is_empty() {
+            acc.finish_reason = normalise_finish(&fr);
+            on(Event::finish(&acc.finish_reason));
+        }
+    }
+    Ok(false)
+}
+
+/// Build a chat endpoint URL with the model id as a query parameter.
+pub fn with_model(base: &str, path: &str, model: &str) -> String {
+    if model.is_empty() {
+        return format!("{}{}", base, path);
+    }
+    format!("{}{}?model={}", base, path, Url::query_value(model))
+}

@@ -1,0 +1,1491 @@
+//! The Engine owns live sessions and runs one turn thread per Send. Every
+//! model call and tool call publishes events to the publisher (the SSE hub in
+//! a server) and persists the session after each entry.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use crate::agent::event::{self, Publisher};
+use crate::agent::session::{Live, LiveState, Question, STATE_COMPACTING};
+use crate::agent::session::{
+    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_PREFLIGHT,
+    STATE_STOPPED, STATE_STREAMING,
+};
+use crate::config::config::{self, Config};
+use crate::config::Store;
+use crate::json::{self, Value};
+use crate::llm;
+use crate::llm::backend::{self, Backend};
+use crate::llm::types::*;
+use crate::perms::{self, Broker, Request as PermRequest};
+use crate::prompts;
+use crate::store::{self, CallUsage, Entry, Files, PermissionRecord, Session, Sessions};
+use crate::tools::{self, Runner};
+use crate::Result as CrateResult;
+
+type AnswerWaiter = Arc<(Mutex<Option<String>>, Condvar)>;
+
+struct QuestionBoard {
+    pending: Mutex<HashMap<String, (Question, AnswerWaiter)>>,
+}
+
+impl QuestionBoard {
+    fn new() -> QuestionBoard {
+        QuestionBoard {
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+    fn ask(&self, q: Question, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Option<String> {
+        let waiter: AnswerWaiter = Arc::new((Mutex::new(None), Condvar::new()));
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(q.id.clone(), (q.clone(), waiter.clone()));
+        let (lock, cv) = &*waiter;
+        let mut guard = lock.lock().unwrap();
+        loop {
+            if let Some(ans) = guard.take() {
+                self.pending.lock().unwrap().remove(&q.id);
+                return Some(ans);
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.pending.lock().unwrap().remove(&q.id);
+                return None;
+            }
+            let (g, _) = cv.wait_timeout(guard, Duration::from_millis(100)).unwrap();
+            guard = g;
+        }
+    }
+    fn answer(&self, id: &str, text: &str) -> bool {
+        let held = self.pending.lock().unwrap();
+        if let Some((_, waiter)) = held.get(id) {
+            let (lock, cv) = &**waiter;
+            *lock.lock().unwrap() = Some(text.to_string());
+            cv.notify_all();
+            return true;
+        }
+        false
+    }
+    fn pending(&self, session_id: &str) -> Vec<Question> {
+        self.pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(q, _)| q.session_id == session_id || q.session_id.is_empty())
+            .map(|(q, _)| q.clone())
+            .collect()
+    }
+}
+
+pub struct Engine {
+    cfg: Arc<Store>,
+    sessions: Arc<Sessions>,
+    files: Arc<Files>,
+    pool: Arc<llm::Pool>,
+    broker: Arc<Broker>,
+    publisher: Mutex<Option<Arc<dyn Publisher>>>,
+    live: Mutex<HashMap<String, Arc<Live>>>,
+    questions: QuestionBoard,
+    me: Mutex<Option<Weak<Engine>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Sent {
+    pub seq: i64,
+    pub busy: bool,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl Engine {
+    pub fn new(
+        cfg: Arc<Store>,
+        sessions: Arc<Sessions>,
+        files: Arc<Files>,
+        pool: Arc<llm::Pool>,
+        broker: Arc<Broker>,
+    ) -> Arc<Engine> {
+        let arc = Arc::new(Engine {
+            cfg,
+            sessions,
+            files,
+            pool,
+            broker,
+            publisher: Mutex::new(None),
+            live: Mutex::new(HashMap::new()),
+            questions: QuestionBoard::new(),
+            me: Mutex::new(None),
+        });
+        *arc.me.lock().unwrap() = Some(Arc::downgrade(&arc));
+        arc
+    }
+
+    pub fn set_publisher(&self, p: Arc<dyn Publisher>) {
+        *self.publisher.lock().unwrap() = Some(p);
+    }
+
+    fn publish(&self, session_id: &str, ev: Value) {
+        if let Some(p) = self.publisher.lock().unwrap().clone() {
+            p.publish(session_id, ev);
+        }
+    }
+
+    pub fn broker(&self) -> &Arc<Broker> {
+        &self.broker
+    }
+
+    pub fn files(&self) -> &Arc<Files> {
+        &self.files
+    }
+
+    pub fn live_for(&self, id: &str) -> CrateResult<Arc<Live>> {
+        if let Some(l) = self.live.lock().unwrap().get(id) {
+            return Ok(l.clone());
+        }
+        let sess = self.sessions.load(id)?;
+        let live = Arc::new(Live::new(sess));
+        let mut held = self.live.lock().unwrap();
+        let entry = held.entry(id.to_string()).or_insert_with(|| live.clone());
+        Ok(entry.clone())
+    }
+
+    pub fn create(&self, project: &str) -> CrateResult<Session> {
+        let cfg = self.cfg.config();
+        let agent = cfg.agent().cloned().unwrap_or_default();
+        let now = store::now_rfc3339();
+        let sess = Session {
+            id: store::new_id(),
+            project: project.to_string(),
+            agent: agent.id.clone(),
+            model: agent.model.clone(),
+            mode: config::WORK_EXECUTE.into(),
+            toolset: cfg.toolset.clone(),
+            tools: cfg.tools.clone(),
+            created: now.clone(),
+            updated: now,
+            ..Default::default()
+        };
+        self.sessions.save(&sess)?;
+        let live = Arc::new(Live::new(sess.clone()));
+        self.live.lock().unwrap().insert(sess.id.clone(), live);
+        Ok(sess)
+    }
+
+    pub fn get(&self, id: &str) -> CrateResult<Session> {
+        let live = self.live_for(id)?;
+        let sess = live.session.lock().unwrap().clone();
+        Ok(sess)
+    }
+
+    pub fn list(&self, project: &str) -> Vec<store::Summary> {
+        self.sessions.list(project)
+    }
+
+    pub fn children(&self, parent: &str) -> Vec<store::Summary> {
+        self.sessions.children(parent)
+    }
+
+    pub fn state_json(&self, id: &str) -> CrateResult<Value> {
+        let live = self.live_for(id)?;
+        Ok(live.state_json())
+    }
+
+    pub fn busy_map(&self) -> HashMap<String, String> {
+        let held = self.live.lock().unwrap();
+        held.iter()
+            .filter(|(_, l)| l.busy())
+            .map(|(id, l)| (id.clone(), l.status()))
+            .collect()
+    }
+
+    fn set_state(&self, live: &Live, id: &str, status: &str, busy: bool) {
+        let mut st = live.state.lock().unwrap();
+        st.status = status.to_string();
+        st.busy = busy;
+        let fill = st.fill;
+        drop(st);
+        self.publish(id, event::status_event(status, fill));
+    }
+
+    fn set_fill(&self, live: &Live, id: &str, usage: &CallUsage) {
+        if usage.reported {
+            let fill = usage.prompt + usage.completion;
+            live.state.lock().unwrap().fill = fill;
+            self.publish(id, event::usage_event(usage));
+        }
+    }
+
+    fn save(&self, live: &Live) -> CrateResult<()> {
+        let sess = live.session.lock().unwrap().clone();
+        self.sessions.save(&sess)
+    }
+
+    pub fn send(&self, id: &str, text: &str, files: &[String]) -> CrateResult<Sent> {
+        let live = self.live_for(id)?;
+        if live.busy() {
+            let steer_id = live.add_steer(text);
+            let _ = steer_id;
+            let mut sess = live.session.lock().unwrap().clone();
+            let __seq = next_seq(&sess);
+            let mut __entry = Entry {
+                
+                kind: "queued".into(),
+                role: "user".into(),
+                content: text.to_string(),
+                in_context: false,
+                visible: true,
+                at: store::now_rfc3339(),
+                ..Default::default()
+            };
+            __entry.seq = __seq;
+            sess.entries.push(__entry);
+            *live.session.lock().unwrap() = sess.clone();
+            self.sessions.save(&sess)?;
+            self.publish(id, event::status_event(&live.status(), live.state.lock().unwrap().fill));
+            return Ok(Sent { seq: sess.entries.len() as i64, busy: true });
+        }
+        let attachments = self.read_attachments(files);
+        let entry = Entry {
+            seq: 0,
+            kind: "user".into(),
+            role: "user".into(),
+            content: text.to_string(),
+            attachments,
+            in_context: true,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        let seq = {
+            let mut sess = live.session.lock().unwrap();
+            let seq = next_seq(&sess);
+            let mut e = entry;
+            e.seq = seq;
+            sess.entries.push(e.clone());
+            if sess.title.is_empty() && !sess.named {
+                sess.title = store::title_from(text);
+            }
+            self.sessions.save(&sess)?;
+            self.publish(id, event::message_event(&e));
+            seq
+        };
+        live.cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut st = live.state.lock().unwrap();
+            st.busy = true;
+            st.started = Some(Instant::now());
+        }
+        let engine = self
+            .me
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .unwrap_or_else(|| panic!("engine dropped"));
+        let s_id = id.to_string();
+        let live2 = live.clone();
+        std::thread::spawn(move || {
+            engine.run_turn(&s_id, &live2);
+        });
+        Ok(Sent { seq, busy: true })
+    }
+
+    fn read_attachments(&self, paths: &[String]) -> Vec<store::Attachment> {
+        let mut out = Vec::new();
+        for p in paths {
+            let path = std::path::Path::new(p);
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.clone());
+            let mime = mime_of(&data, &name);
+            if mime.starts_with("image/") {
+                let id = self.files.put_bytes(&data).unwrap_or_default();
+                out.push(store::Attachment {
+                    path: p.clone(),
+                    kind: "image".into(),
+                    mime,
+                    bytes: data.len() as i64,
+                    file: id,
+                    ..Default::default()
+                });
+            } else {
+                let text = String::from_utf8_lossy(&data).to_string();
+                out.push(store::Attachment {
+                    path: p.clone(),
+                    kind: "text".into(),
+                    mime,
+                    bytes: data.len() as i64,
+                    content: text,
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    fn run_turn(self: &Arc<Self>, id: &str, live: &Arc<Live>) {
+        let result = self.run_turn_inner(id, live);
+        let mut st = live.state.lock().unwrap();
+        st.busy = false;
+        if let Err(msg) = result {
+            // A cancelled turn is a stop, not a failure.
+            let status = if matches!(msg.as_str(), "stopped") {
+                STATE_STOPPED.to_string()
+            } else {
+                let mut sess = live.session.lock().unwrap();
+                let __seq = next_seq(&sess);
+                let mut __entry = Entry {
+                    
+                    kind: "status".into(),
+                    role: "system".into(),
+                    content: msg.clone(),
+                    in_context: true,
+                    visible: true,
+                    at: store::now_rfc3339(),
+                    ..Default::default()
+                };
+                __entry.seq = __seq;
+                sess.entries.push(__entry);
+                STATE_FAILED.to_string()
+            };
+            st.status = status.clone();
+            drop(st);
+            let _ = self.save(live);
+            self.publish(id, event::error_event(&msg));
+            self.publish(id, event::done_event(false, &status, live.state.lock().unwrap().fill));
+            return;
+        }
+        let fill = st.fill;
+        st.status = STATE_FINAL.to_string();
+        st.busy = false;
+        drop(st);
+        let _ = self.save(live);
+        self.publish(id, event::status_event(STATE_IDLE, fill));
+        self.publish(id, event::done_event(false, STATE_IDLE, fill));
+    }
+
+    fn run_turn_inner(&self, id: &str, live: &Arc<Live>) -> std::result::Result<(), String> {
+        // Turn start: take the active agent once and hold it for the turn.
+        let cfg = self.cfg.config();
+        let Some(agent) = cfg.agent().cloned() else {
+            return Err("No agent configured: add one in /agent".to_string());
+        };
+        if agent.url.is_empty() || agent.model.is_empty() {
+            return Err("The active agent has no address or model: edit it in /agent".to_string());
+        }
+        {
+            let mut sess = live.session.lock().unwrap();
+            sess.agent = agent.id.clone();
+            sess.model = agent.model.clone();
+        }
+        let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
+        let back: Arc<dyn Backend> = backend::make(client.clone());
+        let runner = self.runner_for(live, &cfg);
+
+        // Undo snapshots reset per turn.
+        live.undo.lock().unwrap().clear();
+        let undo_buf = Arc::new(Mutex::new(Vec::<crate::agent::session::UndoItem>::new()));
+        let mut runner = runner;
+        {
+            let root = runner.root.clone();
+            let ub = undo_buf.clone();
+            runner.before_modify = Some(Arc::new(move |_rel: &str, path: &str| {
+                let before = std::fs::read(path).ok();
+                let existed = before.is_some();
+                ub.lock().unwrap().push(crate::agent::session::UndoItem {
+                    path: path.to_string(),
+                    before,
+                    existed,
+                });
+                let _ = &root;
+            }));
+        }
+
+        let max_calls = cfg.max_tool_calls.max(0);
+        let mut calls_made = 0i64;
+        let mut iteration = 0usize;
+        let mut last_status = STATE_PREFLIGHT.to_string();
+        loop {
+            if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            iteration += 1;
+            self.set_state(live, id, STATE_PREFLIGHT, true);
+            last_status = STATE_PREFLIGHT.to_string();
+
+            // Absorb a queued message into the running turn.
+            let steer = live.take_steer();
+            let (sess_snap, tool_names, messages) = {
+                let mut sess = live.session.lock().unwrap();
+                if let Some(st) = steer {
+                    let __seq = next_seq(&sess);
+                    let mut __entry = Entry {
+                        
+                        kind: "user".into(),
+                        role: "user".into(),
+                        content: st.text,
+                        in_context: true,
+                        visible: true,
+                        at: store::now_rfc3339(),
+                        ..Default::default()
+                    };
+                    __entry.seq = __seq;
+                    sess.entries.push(__entry);
+                }
+                let names = self.tool_names(&sess, &cfg, &agent);
+                let msgs = self.build_messages(&sess, &cfg, &agent, &names);
+                (sess.clone(), names, msgs)
+            };
+            let tool_defs = {
+                let mut defs = tools::schemas::tool_defs(&tool_names);
+                // MCP tools would be appended here when configured.
+                defs.retain(|d| tool_names.contains(&d.name));
+                defs
+            };
+
+            self.set_state(live, id, STATE_STREAMING, true);
+            last_status = STATE_STREAMING.to_string();
+            let req = ChatRequest {
+                model: agent.model.clone(),
+                messages,
+                tools: tool_defs,
+                effort: if sess_snap.effort.is_empty() {
+                    agent.effort.clone()
+                } else {
+                    sess_snap.effort.clone()
+                },
+                preserve_reasoning: agent.preserve_reasoning,
+                temperature: agent.temperature,
+                top_p: agent.top_p,
+                seed: agent.seed,
+                top_k: agent.top_k,
+                repeat_penalty: agent.repeat_penalty,
+                caps: llm::types::Caps::known_default(),
+                max_tokens: agent.max_tokens.unwrap_or(0),
+                session: id.to_string(),
+                request_id: format!("req-{}", now_ms()),
+            };
+            let cancel_flag = live.cancel.clone();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _ = &cancel_flag;
+            let turn_started = Instant::now();
+            let mut on_event = |ev: Event| {
+                match ev.kind {
+                    Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                    Some(EventKind::Reasoning) => self.publish(id, event::reasoning_event(&ev.text)),
+                    Some(EventKind::ToolCall) => {
+                        self.publish(id, event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments))
+                    }
+                    _ => {}
+                }
+            };
+            let result = back.chat(&req, &cancel, &mut on_event);
+            // Check cancel was requested during the stream.
+            if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("stopped".into());
+            }
+            let res = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    let mut usage = CallUsage::default();
+                    usage.stopped = e.kind == KIND_CANCELED;
+                    usage.total_ms = turn_started.elapsed().as_millis() as i64;
+                    self.record_call(live, id, &mut Vec::new(), &usage);
+                    return Err(if e.kind == KIND_CANCELED {
+                        "stopped".to_string()
+                    } else {
+                        e.message
+                    });
+                }
+            };
+            let mut usage = CallUsage {
+                reported: res.usage.is_some(),
+                prompt: res.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                completion: res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                cached: res.usage.as_ref().and_then(|u| u.cached_tokens),
+                total_ms: turn_started.elapsed().as_millis() as i64,
+                per_second: res
+                    .timings
+                    .as_ref()
+                    .map(|t| t.predicted_per_second)
+                    .unwrap_or(0.0),
+                ..Default::default()
+            };
+            let finish = res.finish_reason.clone();
+
+            // Append the assistant entry.
+            let assistant_entry = Entry {
+                seq: 0,
+                kind: "assistant".into(),
+                role: "assistant".into(),
+                content: res.content.clone(),
+                reasoning: res.reasoning.clone(),
+                tool_calls: res.tool_calls.clone(),
+                in_context: true,
+                visible: true,
+                at: store::now_rfc3339(),
+                ..Default::default()
+            };
+            let assistant_seq = {
+                let mut sess = live.session.lock().unwrap();
+                let mut e = assistant_entry.clone();
+                e.seq = next_seq(&sess);
+                e.usage = Some(usage.clone());
+                sess.entries.push(e.clone());
+                let seq = e.seq;
+                self.publish(id, event::message_event(&e));
+                seq
+            };
+            self.set_fill(live, id, &usage);
+            self.sessions.save_no_sync(&live.session.lock().unwrap()).ok();
+
+            if res.tool_calls.is_empty() {
+                // No tool calls: the turn ended on the reply.
+                let _ = assistant_seq;
+                let _ = finish;
+                break;
+            }
+
+            // Decide and execute each call in model order.
+            let mut refused_after_limit = false;
+            for (index, call) in res.tool_calls.iter().enumerate() {
+                if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("stopped".into());
+                }
+                if max_calls > 0 && calls_made >= max_calls {
+                    refused_after_limit = true;
+                    let out = prompts::budget_spent();
+                    self.append_tool_result(
+                        live,
+                        id,
+                        &assistant_seq,
+                        call,
+                        &out,
+                        None,
+                        false,
+                        None,
+                    );
+                    continue;
+                }
+                calls_made += 1;
+                self.set_state(live, id, STATE_DECIDING, true);
+                last_status = STATE_DECIDING.to_string();
+                let args = json::parse(&call.args).unwrap_or(Value::Null);
+                let project = sess_snap.project.clone();
+                let mut outcome_text = String::new();
+                let mut exit_code: Option<i64> = None;
+                let mut truncated = false;
+                let mut record: Option<PermissionRecord> = None;
+
+                // Session tools are answered by the agent itself.
+                let is_session_tool = matches!(
+                    call.name.as_str(),
+                    "todo_write"
+                        | "write_plan"
+                        | "exit_plan_mode"
+                        | "ask_user_question"
+                        | "remember"
+                        | "subagent"
+                        | "send_message"
+                        | "processes"
+                );
+                if is_session_tool {
+                    match self.run_session_tool(
+                        id,
+                        live,
+                        &call.name,
+                        &args,
+                        &cfg,
+                        &agent,
+                    ) {
+                        Ok(text) => outcome_text = text,
+                        Err(e) => outcome_text = format!("Error: {}", e),
+                    }
+                    // todo_write and write_plan are always allowed; others draw no card either.
+                    let perms_req = self.permission_request(&call.name, &args, &project, &project);
+                    record = Some(PermissionRecord {
+                        id: perms_req.id.clone(),
+                        tool: call.name.clone(),
+                        command: perms_req.command.clone(),
+                        path: perms_req.path.clone(),
+                        decision: perms::DECIDE_ONCE.into(),
+                        ..Default::default()
+                    });
+                } else {
+                    // Permission policy.
+                    let mode_eff = if sess_snap.routine_mode.is_empty() {
+                        cfg.mode.clone()
+                    } else {
+                        sess_snap.routine_mode.clone()
+                    };
+                    let cmd = args.str_or("command", "");
+                    let path_arg = args.str_or("path", "");
+                    let outside = runner.outside(&path_arg);
+                    let action = self.broker.evaluate(&project, &call.name, &cmd, &path_arg, outside, &mode_eff);
+                    let mut decision = perms::Decision {
+                        kind: perms::DECIDE_ONCE.into(),
+                        ..Default::default()
+                    };
+                    let mut perms_req = self.permission_request(&call.name, &args, &project, &project);
+                    perms_req.outside_hint(outside, &runner);
+                    if action == perms::ACTION_PROMPT {
+                        perms_req.prefix = default_prefix(&call.name, &cmd);
+                        self.publish(id, event::permission_event(&perms_req));
+                        live.state.lock().unwrap().status = STATE_DECIDING.into();
+                        match self.broker.ask(perms_req.clone(), &live.cancel) {
+                            Ok(d) => decision = d,
+                            Err(e) => {
+                                if e.to_string().contains("stopped") {
+                                    return Err("stopped".into());
+                                }
+                                decision.kind = perms::DECIDE_DENY.into();
+                                decision.reason = e.to_string();
+                            }
+                        }
+                        let mut done = event::permission_event(&perms_req);
+                        if let Value::Obj(ref mut f) = done {
+                            f.insert(0, ("type".to_string(), json::s("permission_done")));
+                            f.push(("decision".to_string(), json::s(&decision.kind)));
+                        }
+                        self.publish(id, done);
+                    }
+                    record = Some(perms::record_from(&perms_req, &decision));
+                    if decision.kind == perms::DECIDE_DENY {
+                        let reason = decision.reason.trim();
+                        let text = if reason.is_empty() {
+                            prompts::denial("")
+                        } else {
+                            prompts::denial(reason)
+                        };
+                        outcome_text = text;
+                    } else {
+                        self.set_state(live, id, STATE_EXECUTING, true);
+                        last_status = STATE_EXECUTING.to_string();
+                        for (k, v) in &runner.seen.lock().unwrap().clone() {
+                            let _ = (k, v);
+                        }
+                        match runner.execute(&call.name, &args, &live.cancel) {
+                            Ok(r) => {
+                                outcome_text = r.output;
+                                exit_code = r.exit_code;
+                                truncated = r.truncated;
+                            }
+                            Err(e) => outcome_text = format!("Error: {}", e),
+                        }
+                    }
+                }
+                self.append_tool_result(
+                    live,
+                    id,
+                    &assistant_seq,
+                    call,
+                    &outcome_text,
+                    record,
+                    truncated,
+                    exit_code,
+                );
+                let _ = index;
+            }
+            // Move undo snapshots onto the live session.
+            if !undo_buf.lock().unwrap().is_empty() {
+                live.undo.lock().unwrap().extend(undo_buf.lock().unwrap().drain(..));
+            }
+            if refused_after_limit {
+                // One more reply after the budget is spent ends the turn.
+                // Continue the loop so the model answers the refusals once;
+                // a further tool call ends it.
+                if iteration > 4 {
+                    break;
+                }
+            }
+            let _ = last_status;
+        }
+        // Undo snapshots from the last iteration too.
+        if !undo_buf.lock().unwrap().is_empty() {
+            live.undo.lock().unwrap().extend(undo_buf.lock().unwrap().drain(..));
+        }
+        Ok(())
+    }
+
+    fn record_call(&self, live: &Live, id: &str, _msgs: &mut Vec<Message>, usage: &CallUsage) {
+        let mut sess = live.session.lock().unwrap();
+        let __seq = next_seq(&sess);
+        let mut __entry = Entry {
+            
+            kind: "status".into(),
+            role: "assistant".into(),
+            usage: Some(usage.clone()),
+            in_context: false,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        __entry.seq = __seq;
+        sess.entries.push(__entry);
+        let _ = id;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_tool_result(
+        &self,
+        live: &Live,
+        id: &str,
+        _assistant_seq: &i64,
+        call: &ToolCall,
+        output: &str,
+        record: Option<PermissionRecord>,
+        truncated: bool,
+        exit_code: Option<i64>,
+    ) {
+        let mut sess = live.session.lock().unwrap();
+        let mut e = Entry {
+            seq: next_seq(&sess),
+            kind: "tool".into(),
+            role: "tool".into(),
+            content: output.to_string(),
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            permission: record,
+            truncated,
+            exit_code,
+            in_context: true,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        sess.entries.push(e.clone());
+        e.at = String::new();
+        self.publish(id, event::message_event(&e));
+        let snapshot = sess.clone();
+        drop(sess);
+        let _ = self.sessions.save_no_sync(&snapshot);
+    }
+
+    fn permission_request(&self, tool: &str, args: &Value, project: &str, session_id: &str) -> PermRequest {
+        let mut r = PermRequest {
+            session_id: session_id.to_string(),
+            project: project.to_string(),
+            tool: tool.to_string(),
+            args: json::write_compact(args),
+            command: args.str_or("command", ""),
+            path: args.str_or("path", ""),
+            ..Default::default()
+        };
+        if tool.starts_with("mcp__") {
+            let parts: Vec<&str> = tool.split("__").collect();
+            if parts.len() == 3 {
+                r.server = parts[1].to_string();
+                r.mcp_tool = parts[2].to_string();
+            }
+        }
+        r
+    }
+
+    fn runner_for(&self, live: &Live, cfg: &Config) -> Runner {
+        let sess = live.session.lock().unwrap();
+        let mut r = Runner::new(&sess.project, cfg);
+        r.spill = self
+            .sessions
+            .spill_dir(&sess.id)
+            .to_string_lossy()
+            .to_string();
+        r.hidden = self
+            .cfg
+            .paths()
+            .home
+            .to_string_lossy()
+            .to_string();
+        r
+    }
+
+    fn tool_names(&self, sess: &Session, cfg: &Config, agent: &config::Agent) -> Vec<String> {
+        let all: Vec<String> = match sess.toolset.as_str() {
+            config::TOOLSET_READONLY => vec!["read", "grep", "processes"]
+                .into_iter()
+                .map(|x| x.to_string())
+                .collect(),
+            config::TOOLSET_MINIMAL => vec!["read", "grep", "edit", "write", "bash", "todo_write"]
+                .into_iter()
+                .map(|x| x.to_string())
+                .collect(),
+            config::TOOLSET_CUSTOM => sess.tools.clone(),
+            _ => tools::schemas::ALL_TOOLS
+                .iter()
+                .map(|x| x.to_string())
+                .collect(),
+        };
+        let mut out = Vec::new();
+        let isolation = !sess.parent.is_empty();
+        for name in all {
+            if name == "web_search" && !cfg.search.enabled() {
+                continue;
+            }
+            if isolation && (name == "subagent" || name == "ask_user_question") {
+                continue;
+            }
+            if name == "subagent" && agent.calls.is_empty() {
+                continue;
+            }
+            if sess.mode == config::WORK_PLAN
+                && matches!(name.as_str(), "write" | "edit" | "bash" | "write_plan")
+                && name != "write_plan"
+            {
+                continue;
+            }
+            out.push(name);
+        }
+        if sess.mode == config::WORK_PLAN && !out.contains(&"write_plan".to_string()) {
+            out.push("write_plan".to_string());
+            out.push("exit_plan_mode".to_string());
+        }
+        out
+    }
+
+    fn build_messages(&self, sess: &Session, cfg: &Config, agent: &config::Agent, tool_names: &[String]) -> Vec<Message> {
+        let paths = self.cfg.paths();
+        let global_rules = std::fs::read_to_string(paths.home.join("AGENTS.md")).unwrap_or_default();
+        let rules_name = "AGENTS.md";
+        let rules = std::fs::read_to_string(std::path::Path::new(&sess.project).join(rules_name))
+            .unwrap_or_default();
+        let memory = if sess.memory.is_empty() {
+            self.cfg.memory().unwrap_or_default()
+        } else {
+            sess.memory.clone()
+        };
+        let briefs: Vec<prompts::AgentBrief> = cfg
+            .agents
+            .iter()
+            .filter(|a| a.enabled && a.id != agent.id && agent.calls.contains(&a.id))
+            .map(|a| prompts::AgentBrief {
+                name: a.name.clone(),
+                role: if a.description.is_empty() {
+                    a.instructions.lines().next().unwrap_or("").to_string()
+                } else {
+                    a.description.clone()
+                },
+                slots: a.concurrency,
+            })
+            .collect();
+        let sv = prompts::SystemVars {
+            project: sess.project.clone(),
+            os: std::env::consts::OS.to_string(),
+            date: today(),
+            can_ask: tool_names.iter().any(|t| t == "ask_user_question"),
+            can_message: tool_names.iter().any(|t| t == "send_message"),
+            can_search: tool_names.iter().any(|t| t == "web_search"),
+            agents: briefs,
+            subagent_wait: cfg.subagent_wait,
+            launcher: String::new(),
+            instructions: agent.instructions.clone(),
+            memory,
+            global_rules,
+            global_rules_path: paths.home.join("AGENTS.md").to_string_lossy().to_string(),
+            rules,
+            rules_name: rules_name.to_string(),
+            tools: tool_names.to_vec(),
+            not_all_tools: sess.toolset != config::TOOLSET_FULL,
+            mcp_servers: Vec::new(),
+        };
+        let mut out = vec![Message::text("system", &prompts::system(&sv))];
+        for e in &sess.entries {
+            if !e.in_context {
+                continue;
+            }
+            match e.kind.as_str() {
+                "user" => {
+                    let mut text = e.content.clone();
+                    for a in &e.attachments {
+                        if a.kind == "text" && !a.content.is_empty() {
+                            text.push_str("\n\n");
+                            text.push_str(&prompts::attachment(&a.path, &a.content));
+                        } else if a.kind == "image" && !a.file.is_empty() {
+                            text.push_str(&format!("\n\n[Image: {}]", a.path));
+                        }
+                    }
+                    out.push(Message::text("user", &text));
+                }
+                "assistant" => {
+                    out.push(Message::assistant(&e.content, &e.reasoning, e.tool_calls.clone()));
+                }
+                "tool" => {
+                    let mut text = e.content.clone();
+                    if !e.todo_note.is_empty() {
+                        text.push_str("\n\n");
+                        text.push_str(&e.todo_note);
+                    }
+                    out.push(Message::tool(&e.tool_call_id, &text));
+                }
+                "compaction" => {
+                    out.push(Message::text("user", &e.content));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Run one of the tools whose effect is on the session rather than the machine.
+    fn run_session_tool(
+        &self,
+        id: &str,
+        live: &Arc<Live>,
+        name: &str,
+        args: &Value,
+        cfg: &Config,
+        agent: &config::Agent,
+    ) -> std::result::Result<String, String> {
+        match name {
+            "todo_write" => {
+                let mut todos = Vec::new();
+                for item in args.get("todos").and_then(|t| t.as_arr()).unwrap_or(&[]) {
+                    todos.push(store::Todo {
+                        content: item.str_or("content", ""),
+                        status: item.str_or("status", "pending"),
+                    });
+                }
+                live.session.lock().unwrap().todos = todos.clone();
+                let _ = self.save(live);
+                self.publish(id, json::obj(vec![("type", json::s("todos"))]));
+                Ok(format!("{} todos", todos.len()))
+            }
+            "write_plan" => {
+                let plan = store::Plan {
+                    title: args.str_or("title", ""),
+                    goal: args.str_or("goal", ""),
+                    code: json::str_list(args, "code"),
+                    tests: json::str_list(args, "tests"),
+                    validation: json::str_list(args, "validation"),
+                    migration: args.str_or("migration", ""),
+                    risks: json::str_list(args, "risks"),
+                    steps: json::str_list(args, "steps"),
+                    execution: args
+                        .get("execution")
+                        .and_then(|e| e.as_arr())
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| {
+                                    (
+                                        x.opt_int("agent").unwrap_or(0),
+                                        x.str_or("label", ""),
+                                        x.str_or("goal", ""),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    open: json::str_list(args, "open"),
+                    preview: args.str_or("preview", ""),
+                };
+                live.session.lock().unwrap().draft = Some(plan);
+                let _ = self.save(live);
+                self.publish(id, json::obj(vec![("type", json::s("plan"))]));
+                Ok(format!(
+                    "{} written to the plan",
+                    args.str_or("title", "Plan")
+                ))
+            }
+            "exit_plan_mode" => {
+                let (title, text, exec) = {
+                    let mut sess = live.session.lock().unwrap();
+                    let draft = sess.draft.clone().unwrap_or_default();
+                    let pv = prompts::PlanVars {
+                        title: draft.title.clone(),
+                        goal: draft.goal.clone(),
+                        code: draft.code.clone(),
+                        tests: draft.tests.clone(),
+                        validation: draft.validation.clone(),
+                        migration: draft.migration.clone(),
+                        risks: draft.risks.clone(),
+                        steps: draft.steps.clone(),
+                        execution: draft
+                            .execution
+                            .iter()
+                            .map(|(a, l, g)| format!("Agent {}: {}: {}", a, l, g))
+                            .collect(),
+                        open: draft.open.clone(),
+                        preview: draft.preview.clone(),
+                    };
+                    let rendered = prompts::plan(&pv);
+                    let execution = draft.execution.len() > 1;
+                    sess.plan = Some(draft.clone());
+                    sess.mode = config::WORK_EXECUTE.into();
+                    let todos: Vec<store::Todo> = draft
+                        .steps
+                        .iter()
+                        .map(|s| store::Todo {
+                            content: s.clone(),
+                            status: "pending".into(),
+                        })
+                        .collect();
+                    if !todos.is_empty() {
+                        sess.todos = todos;
+                    }
+                    self.sessions.save(&sess).ok();
+                    (draft.title.clone(), rendered, execution)
+                };
+                self.publish(id, json::obj(vec![("type", json::s("compacted"))]));
+                self.publish(id, json::obj(vec![("type", json::s("mode")), ("mode", json::s("execute"))]));
+                Ok(prompts::plan_approved(&title, &text, exec))
+            }
+            "ask_user_question" => {
+                let qid = perms::new_request_id();
+                let q = Question {
+                    id: qid.clone(),
+                    session_id: id.to_string(),
+                    question: args.str_or("question", ""),
+                    options: json::str_list(args, "options"),
+                };
+                self.publish(id, event::question_event(&qid, &q.question, &q.options));
+                let ans = self.questions.ask(q, &live.cancel);
+                if let Some(a) = ans {
+                    self.publish(id, event::question_done_event(&qid, &a));
+                    Ok(a)
+                } else {
+                    Err("the question was cancelled".into())
+                }
+            }
+            "remember" => {
+                let note = args.str_or("note", "");
+                self.cfg.remember(&note).map_err(|e| e.to_string())?;
+                Ok(format!("Saved: {}", note))
+            }
+            "subagent" => {
+                let target = args.str_or("agent", "");
+                let task = args.str_or("task", "");
+                let wait = args.opt_bool("wait").unwrap_or(cfg.subagent_wait);
+                let cfg_full = self.cfg.config();
+                let caller = live.session.lock().unwrap().clone();
+                let target_agent = cfg_full
+                    .agents
+                    .iter()
+                    .find(|a| a.name == target || a.id == target)
+                    .cloned();
+                let Some(ta) = target_agent else {
+                    return Err(format!("No agent named {}", target));
+                };
+                if !ta.enabled || !agent.calls.contains(&ta.id) {
+                    return Err(format!("Agent {} cannot be reached from {}", target, agent.name));
+                }
+                let child = Session {
+                    id: store::new_id(),
+                    project: caller.project.clone(),
+                    agent: ta.id.clone(),
+                    parent: caller.id.clone(),
+                    model: ta.model.clone(),
+                    mode: config::WORK_EXECUTE.into(),
+                    toolset: config::TOOLSET_FULL.into(),
+                    created: store::now_rfc3339(),
+                    updated: store::now_rfc3339(),
+                    ..Default::default()
+                };
+                self.sessions.save(&child).map_err(|e| e.to_string())?;
+                let child_live = Arc::new(Live::new(child.clone()));
+                self.live.lock().unwrap().insert(child.id.clone(), child_live.clone());
+                // Run the child turn synchronously on the caller's thread.
+                self.start_child_turn(&child.id, &child_live, &ta, &task);
+                if wait {
+                    Ok(prompts::subagent_result(&ta.name, &self.child_result(&child.id)))
+                } else {
+                    Ok(format!("Started {} as {}", ta.name, child.id))
+                }
+            }
+            "send_message" => {
+                let to = args.str_or("to", "");
+                let text = args.str_or("text", "");
+                if to.is_empty() {
+                    return Err("send_message needs a to".into());
+                }
+                let sender = live.session.lock().unwrap().clone();
+                let engine = self;
+                if self.live_for(&to).is_ok() {
+                    let _ = engine.send(&to, &prompts::message(&sender.agent, &sender.id, &text), &[]);
+                    Ok(format!("Sent to {}", to))
+                } else {
+                    Err(format!("No session with handle {}", to))
+                }
+            }
+            "processes" => Ok("No background processes.".into()),
+            _ => Err(format!("No tool named {}", name)),
+        }
+    }
+
+    fn start_child_turn(&self, id: &str, live: &Arc<Live>, agent: &config::Agent, task: &str) {
+        {
+            let mut sess = live.session.lock().unwrap();
+            let __seq = next_seq(&sess);
+            let mut __entry = Entry {
+                
+                kind: "user".into(),
+                role: "user".into(),
+                content: task.to_string(),
+                in_context: true,
+                visible: true,
+                at: store::now_rfc3339(),
+                ..Default::default()
+            };
+            __entry.seq = __seq;
+            sess.entries.push(__entry);
+        }
+        // Run a compact synchronous turn for the child session.
+        let cfg = self.cfg.config();
+        let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
+        let back = backend::make(client);
+        let runner = self.runner_for(live, &cfg);
+        for _ in 0..8 {
+            let (names, msgs) = {
+                let sess = live.session.lock().unwrap();
+                let names = self.tool_names(&sess, &cfg, agent);
+                (names.clone(), self.build_messages(&sess, &cfg, agent, &names))
+            };
+            let mut defs = tools::schemas::tool_defs(&names);
+            defs.retain(|d| names.contains(&d.name));
+            let req = ChatRequest {
+                model: agent.model.clone(),
+                messages: msgs,
+                tools: defs,
+                effort: agent.effort.clone(),
+                preserve_reasoning: agent.preserve_reasoning,
+                temperature: agent.temperature,
+                top_p: agent.top_p,
+                seed: agent.seed,
+                top_k: agent.top_k,
+                repeat_penalty: agent.repeat_penalty,
+                caps: Caps::known_default(),
+                max_tokens: agent.max_tokens.unwrap_or(0),
+                session: id.to_string(),
+                request_id: String::new(),
+            };
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut on = |_ev: Event| {};
+            let Ok(res) = back.chat(&req, &cancel, &mut on) else {
+                break;
+            };
+            let mut sess = live.session.lock().unwrap();
+            let __seq = next_seq(&sess);
+            let mut __entry = Entry {
+                
+                kind: "assistant".into(),
+                role: "assistant".into(),
+                content: res.content.clone(),
+                reasoning: res.reasoning.clone(),
+                tool_calls: res.tool_calls.clone(),
+                in_context: true,
+                visible: true,
+                at: store::now_rfc3339(),
+                ..Default::default()
+            };
+            __entry.seq = __seq;
+            sess.entries.push(__entry);
+            if res.tool_calls.is_empty() {
+                break;
+            }
+            drop(sess);
+            for call in &res.tool_calls {
+                let args = json::parse(&call.args).unwrap_or(Value::Null);
+                let out = self
+                    .run_session_tool(id, live, &call.name, &args, &cfg, agent)
+                    .or_else(|_| runner.execute(&call.name, &args, &cancel).map(|r| r.output))
+                    .unwrap_or_else(|e| format!("Error: {}", e));
+                let mut sess = live.session.lock().unwrap();
+                let __seq = next_seq(&sess);
+                let mut __entry = Entry {
+                    
+                    kind: "tool".into(),
+                    role: "tool".into(),
+                    content: out,
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    in_context: true,
+                    visible: true,
+                    at: store::now_rfc3339(),
+                    ..Default::default()
+                };
+                __entry.seq = __seq;
+                sess.entries.push(__entry);
+            }
+        }
+        let _ = self.save(live);
+    }
+
+    fn child_result(&self, id: &str) -> String {
+        let sess = self.get(id).unwrap_or_default();
+        sess.entries
+            .iter()
+            .rev()
+            .find(|e| e.kind == "assistant" && !e.content.is_empty())
+            .map(|e| e.content.clone())
+            .unwrap_or_default()
+    }
+
+    /// Stop the running turn of a session.
+    pub fn stop(&self, id: &str) -> CrateResult<String> {
+        let live = self.live_for(id)?;
+        if !live.busy() {
+            return Err("No turn is running".into());
+        }
+        live.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.broker.cancel_session(id, perms::ERR_SESSION_CANCELED);
+        live.wait_idle(Duration::from_secs(5));
+        Ok(live.status())
+    }
+
+    /// Compact an idle session into one summary entry.
+    pub fn compact(&self, id: &str) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        if live.busy() {
+            return Err("Stop the turn before compacting".into());
+        }
+        let cfg = self.cfg.config();
+        let Some(agent) = cfg.agent().cloned() else {
+            return Err("No agent configured".into());
+        };
+        let (msgs, keep_from, last_user) = {
+            let sess = live.session.lock().unwrap();
+            let names = self.tool_names(&sess, &cfg, &agent);
+            let mut msgs = self.build_messages(&sess, &cfg, &agent, &names);
+            let last_user = msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            msgs.push(Message::text("user", &prompts::compact(false)));
+            let keep_from = (sess.entries.len() * 84) / 100;
+            (msgs, keep_from, last_user)
+        };
+        self.set_state(&live, id, STATE_COMPACTING, true);
+        let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
+        let back = backend::make(client);
+        let req = ChatRequest {
+            model: agent.model.clone(),
+            messages: msgs,
+            tools: Vec::new(),
+            effort: agent.effort.clone(),
+            preserve_reasoning: agent.preserve_reasoning,
+            temperature: agent.temperature,
+            top_p: agent.top_p,
+            seed: agent.seed,
+            top_k: agent.top_k,
+            repeat_penalty: agent.repeat_penalty,
+            caps: Caps::known_default(),
+            max_tokens: agent.max_tokens.unwrap_or(0),
+            session: id.to_string(),
+            request_id: String::new(),
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut on = |_ev: Event| {};
+        let res = back
+            .chat(&req, &cancel, &mut on)
+            .map_err(|e| e.to_string())?;
+        let summary = res.content.clone();
+        let keep_from = keep_from.min(live.session.lock().unwrap().entries.len());
+        let mut sess = live.session.lock().unwrap();
+        let mut kept_entries = Vec::new();
+        for (i, e) in sess.entries.iter_mut().enumerate() {
+            if i < keep_from {
+                e.in_context = false;
+            } else if e.in_context {
+                kept_entries.push(e.content.clone());
+            }
+        }
+        let kept = !kept_entries.is_empty();
+        let vars = prompts::CompactionVars {
+            summary: summary.clone(),
+            todos: sess
+                .todos
+                .iter()
+                .map(|t| format!("- [{}] {}", t.status, t.content))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            carry: String::new(),
+            last_user,
+            kept,
+        };
+        let seq = next_seq(&sess);
+        let __seq = next_seq(&sess);
+        let mut __entry = Entry {
+            seq,
+            kind: "compaction".into(),
+            role: "user".into(),
+            content: prompts::compaction(&vars),
+            usage: Some(CallUsage {
+                reported: res.usage.is_some(),
+                compaction: true,
+                prompt: res.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
+                completion: res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
+                ..Default::default()
+            }),
+            in_context: true,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        __entry.seq = __seq;
+        sess.entries.push(__entry);
+        sess.compactions += 1;
+        self.sessions.save(&sess)?;
+        drop(sess);
+        {
+            let mut st = live.state.lock().unwrap();
+            st.busy = false;
+            st.status = STATE_IDLE.into();
+        }
+        self.publish(id, json::obj(vec![("type", json::s("compacted"))]));
+        Ok(())
+    }
+
+    /// Rename a session; a typed title is never overwritten by the auto title.
+    pub fn rename(&self, id: &str, title: &str) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        let mut sess = live.session.lock().unwrap();
+        sess.title = title.trim().to_string();
+        sess.named = true;
+        self.sessions.save(&sess)?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        if live.busy() {
+            return Err("Session is busy".into());
+        }
+        self.sessions.delete(id)?;
+        self.live.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    /// Resend an older user message, optionally with new text.
+    pub fn resend(&self, id: &str, seq: i64, text: Option<String>) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        if live.busy() {
+            return Err("A turn is running".into());
+        }
+        let content = {
+            let mut sess = live.session.lock().unwrap();
+            let Some(idx) = sess.entries.iter().position(|e| e.seq == seq) else {
+                return Err("No message with that seq".into());
+            };
+            let new_text = text.clone().unwrap_or_else(|| sess.entries[idx].content.clone());
+            // Drop everything from this message onwards, then send it again.
+            sess.entries.truncate(idx);
+            new_text
+        };
+        self.send(id, &content, &[])?;
+        Ok(())
+    }
+
+    /// Undo file writes made in the last turn by restoring the saved copies.
+    pub fn undo(&self, id: &str) -> CrateResult<i64> {
+        let live = self.live_for(id)?;
+        let items = std::mem::take(&mut *live.undo.lock().unwrap());
+        let mut restored = 0i64;
+        for item in items.into_iter().rev() {
+            if item.existed {
+                if let Some(b) = item.before {
+                    if std::fs::write(&item.path, b).is_ok() {
+                        restored += 1;
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&item.path);
+                restored += 1;
+            }
+        }
+        if restored > 0 {
+            self.publish(id, json::obj(vec![
+                ("type", json::s("changed")),
+                ("undo", json::Value::Int(restored)),
+            ]));
+        }
+        Ok(restored)
+    }
+
+    pub fn answer_question(&self, session_id: &str, question_id: &str, text: &str) -> CrateResult<()> {
+        if self.questions.answer(question_id, text) {
+            Ok(())
+        } else {
+            let _ = session_id;
+            Err("That question is no longer pending".into())
+        }
+    }
+
+    pub fn pending_questions(&self, session_id: &str) -> Vec<Question> {
+        self.questions.pending(session_id)
+    }
+
+    pub fn delete_project_children(&self, id: &str) {
+        for c in self.sessions.children(id) {
+            let _ = self.sessions.delete(&c.id);
+            self.live.lock().unwrap().remove(&c.id);
+        }
+    }
+}
+
+trait RequestExt {
+    fn outside_hint(&mut self, outside: bool, runner: &Runner);
+}
+
+impl RequestExt for PermRequest {
+    fn outside_hint(&mut self, outside: bool, runner: &Runner) {
+        if outside && self.description.is_empty() {
+            self.description = format!("path is outside the project {}", runner.root);
+        }
+    }
+}
+
+fn default_prefix(tool: &str, command: &str) -> String {
+    match tool {
+        "bash" => command
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn next_seq(sess: &Session) -> i64 {
+    sess.entries.iter().map(|e| e.seq).max().unwrap_or(0) + 1
+}
+
+fn today() -> String {
+    store::now_rfc3339().chars().take(10).collect()
+}
+
+fn mime_of(data: &[u8], name: &str) -> String {
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return "image/png".into();
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg".into();
+    }
+    if data.starts_with(b"GIF8") {
+        return "image/gif".into();
+    }
+    if name.ends_with(".webp") {
+        return "image/webp".into();
+    }
+    if name.ends_with(".json") {
+        return "application/json".into();
+    }
+    if name.ends_with(".md") {
+        return "text/markdown".into();
+    }
+    if std::str::from_utf8(data).is_ok() {
+        "text/plain".into()
+    } else {
+        "application/octet-stream".into()
+    }
+}
