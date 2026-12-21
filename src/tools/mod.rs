@@ -1,10 +1,12 @@
-//! Tool execution: read, grep, write, edit, bash, web_search and web_fetch.
-//! The runner is bound to a symlink-resolved project root and enforces only
-//! the path guard; permissions are decided before a call reaches it.
+//! Tool execution: read, read_image, grep, write, edit, bash, web_search and
+//! web_fetch. The runner is bound to a symlink-resolved project root and
+//! enforces only the path guard; permissions are decided before a call reaches
+//! it.
 
 pub mod diag;
 pub mod fetch;
 pub mod find;
+pub mod image;
 pub mod path;
 pub mod read;
 pub mod replace;
@@ -31,6 +33,10 @@ pub struct Result_ {
     pub exit_code: Option<i64>,
     pub truncated: bool,
     pub is_error: bool,
+    /// Size of the file the result read, when it carries a picture.
+    pub bytes: Option<usize>,
+    /// A picture sent to the model with the output, none for text alone.
+    pub image: Option<image::Image>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +105,7 @@ impl Runner {
     ) -> std::result::Result<Result_, String> {
         match name {
             "read" => self.read_file(args),
+            "read_image" => self.read_image(args),
             "grep" => self.grep(args),
             "write" => self.write_file(args),
             "edit" => self.edit_file(args),
@@ -109,7 +116,10 @@ impl Runner {
                 output: String::new(),
                 ..Default::default()
             }),
-            _ => Err(format!("No tool named {}", name)),
+            _ => Err(format!(
+                "no tool named {}: use read, read_image, grep, web_search, web_fetch, write, edit, bash, processes, remember, schedule, todo_write, ask_user_question, write_plan, exit_plan_mode, subagent or send_message",
+                name
+            )),
         }
     }
 
@@ -140,11 +150,25 @@ impl Runner {
 
     /// A JSON result value, for the wire and the test helpers.
     pub fn result_json(r: &Result_) -> Value {
-        json::obj(vec![
+        let mut fields = vec![
             ("output", json::s(&r.output)),
             ("truncated", Value::Bool(r.truncated)),
             ("is_error", Value::Bool(r.is_error)),
-        ])
+        ];
+        if let Some(n) = r.bytes {
+            fields.push(("bytes", Value::Int(n as i64)));
+        }
+        if let Some(img) = &r.image {
+            fields.push((
+                "image",
+                json::obj(vec![
+                    ("path", json::s(&img.path)),
+                    ("mime", json::s(&img.mime)),
+                    ("bytes", Value::Int(img.bytes as i64)),
+                ]),
+            ));
+        }
+        json::obj(fields)
     }
 }
 

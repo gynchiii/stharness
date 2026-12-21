@@ -51,6 +51,45 @@ pub fn props(c: &Client, model: &str, cancel: &Cancel) -> Result<Props, ApiError
     Ok(p)
 }
 
+fn user_content(m: &Message) -> Value {
+    if m.parts.is_empty() {
+        return s(&m.content);
+    }
+    let mut out = Vec::new();
+    for p in &m.parts {
+        match p.kind.as_str() {
+            "text" => out.push(obj(vec![("type", s("input_text")), ("text", s(&p.text))])),
+            "image_url" => {
+                if let Some(u) = &p.image_url {
+                    out.push(obj(vec![
+                        ("type", s("input_image")),
+                        ("image_url", s(&u.url)),
+                    ]));
+                }
+            }
+            "file" => {
+                if let Some(f) = &p.file {
+                    out.push(obj(vec![
+                        ("type", s("input_file")),
+                        ("filename", s(&f.filename)),
+                        ("file_data", s(&f.file_data)),
+                    ]));
+                }
+            }
+            "video_url" => {
+                if let Some(u) = &p.video_url {
+                    out.push(obj(vec![
+                        ("type", s("input_video")),
+                        ("video_url", s(&u.url)),
+                    ]));
+                }
+            }
+            _ => {}
+        }
+    }
+    Value::Arr(out)
+}
+
 fn input_items(req: &ChatRequest) -> Value {
     let mut items = Vec::new();
     for m in &req.messages {
@@ -81,12 +120,15 @@ fn input_items(req: &ChatRequest) -> Value {
                     items.push(obj(vec![
                         ("type", s("function_call_output")),
                         ("call_id", s(&m.tool_call_id)),
-                        ("output", s(&m.content)),
+                        ("output", user_content(m)),
                     ]));
                 }
             }
             _ => {
-                items.push(obj(vec![("role", s(&m.role)), ("content", s(&m.content))]));
+                items.push(obj(vec![
+                    ("role", s(&m.role)),
+                    ("content", user_content(m)),
+                ]));
             }
         }
     }

@@ -4,6 +4,23 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.6 - 2026-12-21
+
+- `read_image` tool implemented: validates PNG/JPEG/GIF/WebP inside the project,
+  copies the bytes into the attachment file store, records `image`/`images`
+  metadata and sends pictures as `image_url` parts in user and tool messages.
+- TUI transcript fluidity: SSE frames are folded in place (including full tool
+  entries with attachments, permission, exit code and metadata), session
+  refreshes no longer run on every message/tool frame or every 3 seconds while
+  busy, and snapshots preserve streaming rows, expanded cards and pending state.
+- TUI crash fix: split multibyte UTF-8 input no longer over-consumes the key
+  buffer and panics the pending drain; SSE streams reconnect at the last event
+  id with replay.
+- Stop fixed: Esc twice cancels the live model stream instead of waiting for the
+  whole reply; queued messages render once and convert to steered rows in place.
+
+See [`docs/releases/v0.6.6.md`](docs/releases/v0.6.6.md) for the release notes.
+
 ## v0.6.5 - 2026-12-21
 
 - Finer 15x12 half-block pixel star rendered in 15x6 terminal cells: smaller

@@ -240,9 +240,8 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                     keys.push(Key::named("esc"));
                     i += 1;
                 } else if i + 1 == data.len() {
-                    // A lone ESC: the caller decides after a timeout.
-                    keys.push(Key::named("esc"));
-                    i += 1;
+                    // A lone ESC: leave it pending so the caller decides on timeout.
+                    break;
                 } else if data[i + 1] == 0x1b {
                     keys.push(Key::named("esc"));
                     i += 1;
@@ -287,23 +286,48 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                 i += 1;
             }
             _ => {
-                if let Ok(text) = std::str::from_utf8(&data[i..]) {
+                let rest = &data[i..];
+                if let Ok(text) = std::str::from_utf8(rest) {
                     let ch = text.chars().next().unwrap_or(' ');
                     keys.push(Key::ch(ch));
                     i += ch.len_utf8();
                 } else {
-                    // Read a valid prefix.
-                    let mut width = 1;
-                    while i + width <= data.len() && width <= 4 {
-                        if let Ok(t) = std::str::from_utf8(&data[i..i + width]) {
-                            let ch = t.chars().next().unwrap_or(' ');
-                            keys.push(Key::ch(ch));
-                            width = ch.len_utf8();
+                    // Consume one complete rune when the first char is valid but
+                    // something later is not. If the bytes end in the middle of
+                    // a multibyte rune, consume nothing and wait for the next
+                    // read so the caller never drains past the buffer length.
+                    let mut taken = 0usize;
+                    for width in 1..=4usize {
+                        if i + width > data.len() {
                             break;
                         }
-                        width += 1;
+                        if let Ok(t) = std::str::from_utf8(&data[i..i + width]) {
+                            if let Some(ch) = t.chars().next() {
+                                if ch.len_utf8() == width {
+                                    keys.push(Key::ch(ch));
+                                    taken = width;
+                                }
+                            }
+                            break;
+                        }
                     }
-                    i += width.max(1);
+                    if taken > 0 {
+                        i += taken;
+                    } else {
+                        let lead = data[i];
+                        let need = match lead {
+                            0x00..=0x7f => 1,
+                            0xc2..=0xdf => 2,
+                            0xe0..=0xef => 3,
+                            0xf0..=0xf4 => 4,
+                            _ => 0,
+                        };
+                        let rem = data.len() - i;
+                        if need > 0 && rem < need {
+                            break;
+                        }
+                        i += 1;
+                    }
                 }
             }
         }
@@ -371,6 +395,24 @@ mod tests {
         assert_eq!(keys[0].name, "shift-enter");
         let (keys, _) = parse(b"\x1b[115;5u");
         assert_eq!(keys[0].name, "ctrl-s");
+    }
+
+    #[test]
+    fn incomplete_multibyte_rune_stays_pending() {
+        // A split "é" (C3 A9) at the end of a read must not consume past the
+        // buffer: draining pending[..used] used to panic the TUI thread.
+        let (keys, used) = parse(&[0xc3]);
+        assert!(keys.is_empty());
+        assert_eq!(used, 0);
+        let (keys, used) = parse(&[0xf0, 0x9f, 0x98]);
+        assert!(keys.is_empty());
+        assert_eq!(used, 0);
+        let whole = "olá 🚀".as_bytes();
+        let (keys, used) = parse(whole);
+        assert_eq!(used, whole.len());
+        assert_eq!(keys.len(), 5);
+        assert_eq!(keys[2].rune, Some('á'));
+        assert_eq!(keys[4].rune, Some('🚀'));
     }
 
     #[test]
