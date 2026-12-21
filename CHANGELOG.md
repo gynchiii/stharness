@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to Stharness are documented here. Every release has a
+All notable changes to Stharness are documented here.
+
+## Unreleased
+
+- Default daemon port moved to `127.0.0.1:7333` so Stharness runs beside
+  quecto-harness on 7331 and ronto-harness on 7332 without collisions.
+ Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
@@ -130,7 +136,7 @@ NEKOPARA identity.
 - NEKOPARA dark warm default palette (`#463531` cocoa, `#e1b9c5` blush,
   `#f4dde5` pale pink) and the new `st` emblem.
 - Default daemon port `127.0.0.1:7332` with automatic fallback when the
-  configured port is busy, so Stharness can run beside ronto-harness on 7331.
+  configured port is busy, so Stharness can run beside ronto-harness.
 - `make install` into the first writable PATH directory and documented
   `stharness .` usage.
 - Documented release routine: work lands on `dev`, PRs target `main`, version

@@ -1073,9 +1073,9 @@ mod tests {
 
     #[test]
     fn parses_urls() {
-        let u = Url::parse("http://127.0.0.1:7331/api/state?x=1").unwrap();
+        let u = Url::parse("http://127.0.0.1:7333/api/state?x=1").unwrap();
         assert_eq!(u.host, "127.0.0.1");
-        assert_eq!(u.port, 7331);
+        assert_eq!(u.port, 7333);
         assert_eq!(u.path, "/api/state");
         assert_eq!(u.query_param("x").unwrap(), "1");
         let u = Url::parse("https://api.github.com/repos/a/b").unwrap();

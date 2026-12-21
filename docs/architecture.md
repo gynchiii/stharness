@@ -15,7 +15,7 @@ state and sessions directories with flock, open `config.json`, `allowlist.json`
 and `mcp.json`, scan the sessions directory into an index, open the attachment
 and paste stores, load or mint the token (32 random bytes, mode 0600), build
 the client pool, bind the port before printing anything (default
-`127.0.0.1:7332`, walking up when the port is busy unless `--listen` was given),
+`127.0.0.1:7333`, walking up when the port is busy unless `--listen` was given),
 start the engine, broker, MCP manager, routines watcher, server and SSE hub,
 write and print the URL file for local TUI clients.
 

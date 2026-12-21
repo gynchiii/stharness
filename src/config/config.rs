@@ -20,8 +20,9 @@ pub const TOOLSET_NAMES: &str = "full, minimal, readonly or custom";
 pub const WORK_PLAN: &str = "plan";
 pub const WORK_EXECUTE: &str = "execute";
 
-/// One past ronto-harness, so both daemons can run side by side.
-pub const DEFAULT_LISTEN: &str = "127.0.0.1:7332";
+/// One past ronto-harness (7332), which sits above quecto-harness (7331), so
+/// all three daemons can run side by side.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7333";
 pub const DEFAULT_CONCURRENCY: i64 = 1;
 pub const MAX_CONCURRENCY: i64 = 16;
 pub const MAX_DESCRIPTION: usize = 200;
@@ -1260,7 +1261,7 @@ mod tests {
     #[test]
     fn defaults_are_usable() {
         let c = defaults();
-        assert_eq!(c.listen, "127.0.0.1:7332");
+        assert_eq!(c.listen, "127.0.0.1:7333");
         assert_eq!(c.compact_at, 0.8);
         assert_eq!(c.max_tool_calls, 50);
         assert!(!c.search.enabled());
