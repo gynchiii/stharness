@@ -102,6 +102,21 @@ Nothing is written into a project folder.
 
 Full keybindings and slash commands are in [`docs/tui.md`](docs/tui.md).
 
+## Benchmark
+
+Measured on 2026-12-21 against a local model over loopback, with identical
+fixtures, prompts and executable checks for every harness. On the rigorous
+9-task suite (33 criteria, 3 trials) Stharness 0.6.7 passed 99/99 criteria in
+45.4 s mean wall time per suite with 230,902 prompt tokens; Ronto 0.6.0 passed
+98/99 in 51.6 s with 276,335 tokens, and OpenCode 2.6.5 with a clean
+provider-only profile passed 99/99 in 71.7 s with 390,664 tokens. On the
+moderate 6-task checkpoint all three passed 22/22; Stharness took 27.1 s versus
+39.3 s for Ronto and 54.5 s for OpenCode.
+
+The stripped LTO release is 3.65 MB, 3.5x smaller than Ronto and 64x smaller
+than OpenCode, with 2.66 ms CLI startup, 1.6 MB CLI peak RSS and 2.8 MB idle
+daemon RSS. Methodology, footprint and caveats are in [`BENCHMARK.md`](BENCHMARK.md).
+
 ## Releases
 
 Prebuilt archives (`darwin`/`linux`, `arm64`/`amd64`) and SHA-256
