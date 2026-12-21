@@ -1,27 +1,27 @@
-# Stharness website content brief (v0.6.2)
+# Stharness website content brief (v0.6.3)
 
-Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.2`).
+Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.3`).
 
 ## 1. Core positioning
 
-- **What Stharness is**: A terminal-first, local-AI-first coding agent written in Rust. One small binary (`3.6 MB` measured for `v0.6.2`), 3 direct crates (`libc`, `rustls`, `webpki-roots`), zero Node/Bun/Electron runtime, and a local background HTTP/SSE daemon. JSON, HTTP/1.1, SSE, TLS wrapping, termios, diff, template rendering, base64, SHA-256, gunzip and tar are hand-written in the crate.
+- **What Stharness is**: A terminal-first, local-AI-first coding agent written in Rust. One small binary (`3.6 MB` measured for `v0.6.3`), 3 direct crates (`libc`, `rustls`, `webpki-roots`), zero Node/Bun/Electron runtime, and a local background HTTP/SSE daemon. JSON, HTTP/1.1, SSE, TLS wrapping, termios, diff, template rendering, base64, SHA-256, gunzip and tar are hand-written in the crate.
 - **Core thesis**: Small and mid-sized local models do not need fine-tuning to compete with frontier setups; they need a lean, deterministic harness that protects KV cache prefixes, eliminates prompt bloat, and catches mistakes in code.
 - **Privacy and filesystem discipline**: Everything stays on the user's machine. Config, allowlists, sessions, undo snapshots, themes, and update cache live under `~/.stharness`. Nothing is ever written into the user's project folder.
 - **License and lineage**: MIT License. Transparent hard fork of `jesdga95/quecto-harness`, with upstream copyright and attribution preserved in `LICENSE` and `NOTICE`.
 
 ## 2. Visual identity and screenshots ready to reuse
 
-- **Wordmark**: `S T H A R N E S S` + `HARNESS` badge + pixel star emblem with a multitone half border (11x9, NEKOPARA identity).
-- **Default `stharness` TrueColor theme palette (NEKOPARA dark neutral slate and muted rose)**:
-  - Page / slate background: `#555154`
-  - Code background: `#3c3c41`
-  - Thought background: `#45454a`
-  - User card / composer background: `#646169`
-  - Card background: `#4b4b50` | Modal background: `#414146`
-  - Selection background: `#6b6871`
-  - Primary text: `#ebe3e7` | Subtle text: `#b3a8ad`
-  - Accent: `#cfa6b4` | Edge: `#c99dac` | Vivid: `#e0ccd4` | Mid: `#a98692` | Teal: `#7fa7a5` | Muted: `#858188`
-  - Mint OK: `#86b894` | Warn: `#d6b07d` | Error red: `#cc7287`
+- **Wordmark**: `S T H A R N E S S` + `HARNESS` badge + pixel star emblem with a multitone half border (11x6 compact, NEKOPARA identity).
+- **Default `stharness` TrueColor theme palette (NEKOPARA dark rose on near-black, Grok-inspired minimal TUI)**:
+  - Page background: `#121012`
+  - Code / tool background: `#191619`
+  - Thought background: `#161316`
+  - User prompt band / composer background: `#1e1a1e`
+  - Card background: `#1a171a` | Modal background: `#171517`
+  - Selection background: `#2a2328`
+  - Primary text: `#f1e8ec` | Subtle text: `#b8abb1`
+  - Accent: `#ea9fb7` | Edge: `#d98fa6` | Vivid: `#f7dbe4` | Mid: `#b57d8f` | Teal: `#7faeaa` | Muted: `#756a70`
+  - Mint OK: `#8fd3a0` | Warn: `#e6ba78` | Error red: `#ef7389`
 - **Built-in themes (9 total + custom `~/.stharness/themes/*.json` live preview)**: `stharness`, `quecto` (tribute theme), `basalt`, `cyberdeck`, `ghost`, `amber-crt`, `tokyo-night`, `synth-slate`, `catppuccin`.
 - **Screenshots** in `docs/screenshots/` (regenerated with `cargo run --example shot`):
   - `docs/screenshots/tui-home.png` (home screen with the pixel star emblem, NEKOPARA palette and composer frame)
@@ -103,12 +103,12 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **Why choose Stharness over OpenCode for local AI**:
   - Built specifically around `llama.cpp` and self-hosted inference servers (`/props`, safe autoload avoidance, slot budgets, KV-cache prefix stability).
   - **10x less uncached prefill** and **56% less total prompt token consumption**: on local 32K to 64K context windows, that doubles usable session length before compaction and drastically cuts time-to-first-token.
-  - **18.5x smaller binary, 6.7x faster startup, ~9x lower RAM**: a small Rust binary with 3 direct crates (measured: 3.6 MB for `v0.6.2`) instead of a 36-package Bun/TS/Rust monorepo.
+  - **18.5x smaller binary, 6.7x faster startup, ~9x lower RAM**: a small Rust binary with 3 direct crates (measured: 3.6 MB for `v0.6.3`) instead of a 36-package Bun/TS/Rust monorepo.
   - **Zero external SaaS required**: local `searxng` search + stdlib `web_fetch` + optional local headless browser bridge.
 - **Honest acknowledgement of OpenCode's niche**:
   - OpenCode excels if you want a broad multi-cloud provider marketplace (20+ hosted APIs), a desktop GUI app, persistent multi-language LSP servers, or editor ACP plugins. Stharness intentionally trades that surface area for speed, simplicity, auditability, and local-model token efficiency.
 
-## 5. Release timeline (`v0.2.0` to `v0.6.2`)
+## 5. Release timeline (`v0.2.0` to `v0.6.3`)
 
 - **`v0.2.0`**: 20 FPS smooth composer border animation with unified left-to-right pulses, Phase 1 prompt constraints audit (-411 tok/turn), local `searxng` provider, and stdlib `web_fetch`.
 - **`v0.3.0`**: Per-turn `/undo` snapshots under `~/.stharness`, automatic post-edit syntax diagnostics, `@file` fuzzy composer autocomplete, and MCP HTTP session-expiry auto-reconnect.
@@ -119,11 +119,12 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **`v0.6.0`**: Complete Rust port of ronto-harness as `stharness`: git panel and `/api/git/*`, full MCP client/manager (stdio + Streamable HTTP) and `/api/mcp`, complete TUI with slash menu Tab completion, `@file` mentions, drafts, overlays and NEKOPARA identity, Rust CI and cross-platform release archives with SHA-256 `checksums.txt`, verified `/update` + `stharness update` self-updater.
 - **`v0.6.1`**: Pixel star emblem with a multitone half border, input cursor bar inside the text row following every keystroke, and dock notices aligned to the composer margin.
 - **`v0.6.2`**: Completion footer Tok/s restored from measured generation time and turn usage cards; click-to-expand tool cards and long thoughts via SGR mouse; NEKOPARA rebalanced around a neutral `#555154` slate base with darker panels and muted rose accents.
+- **`v0.6.3`**: Compact 11x6 pixel star, dark rose NEKOPARA/Grok-inspired TUI revamp (near-black page, slim rounded prompt box with rose chevron, flat prompt bands, muted thoughts, right-aligned `[done]` tool status), kitty/xterm-encoded Ctrl+C quit fix, and immediate idle pane-resize repaint.
 
 ## 6. Quick install / CLI commands for website hero & docs
 
 ```sh
-# Download prebuilt static binary from GitHub Releases (v0.6.2+)
+# Download prebuilt static binary from GitHub Releases (v0.6.3+)
 # Assets: stharness_<ver>_darwin_arm64.tar.gz, darwin_amd64, linux_arm64, linux_amd64 + checksums.txt
 
 # Or build from source (Rust 1.82+, zero Node/frontend toolchain)

@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.3 - 2026-12-21
+
+- NEKOPARA dark rose revamp: near-black `#121012` page, dark `#191619`/`#1e1a1e`
+  surfaces, rose `#ea9fb7`/`#d98fa6` accents and soft blush `#f1e8ec` text in a
+  minimal Grok-inspired layout with slim rounded prompt box, flat prompt bands,
+  muted collapsed thoughts and right-aligned `[done]` tool status.
+- Compact 11x6 pixel star replaces the stretched 11x9 silhouette.
+- Ctrl+C quit fixed: decode kitty CSI-u and xterm modifyOtherKeys sequences and
+  keep the double-tap quit check global over overlays.
+- tmux pane resize fixed: idle size changes mark the frame dirty and repaint the
+  full new width and height immediately.
+
+See [`docs/releases/v0.6.3.md`](docs/releases/v0.6.3.md) for the release notes.
+
 ## v0.6.2 - 2026-12-21
 
 - Completion footer now shows Tok/s: model calls measure first-token and
