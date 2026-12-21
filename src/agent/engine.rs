@@ -1733,17 +1733,42 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Stop the running turn of a session.
+    /// Stop the running turn and its subagent turns. The turn thread clears
+    /// busy and publishes done; the API answers at once like ronto, so a slow
+    /// model or tool never keeps the stop request waiting.
     pub fn stop(&self, id: &str) -> CrateResult<String> {
         let live = self.live_for(id)?;
         if !live.busy() {
-            return Err("No turn is running".into());
+            return Ok(STATE_IDLE.into());
         }
         live.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.broker.cancel_session(id, perms::ERR_SESSION_CANCELED);
-        live.wait_idle(Duration::from_secs(5));
-        Ok(live.status())
+        let lives: Vec<(String, Arc<Live>, String)> = self
+            .live
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(cid, l)| {
+                let parent = l.session.lock().unwrap().parent.clone();
+                (cid.clone(), l.clone(), parent)
+            })
+            .collect();
+        let mut frontier = vec![id.to_string()];
+        let mut seen = vec![id.to_string()];
+        while let Some(parent) = frontier.pop() {
+            for (cid, clive, cparent) in &lives {
+                if cparent == &parent && !seen.contains(cid) {
+                    seen.push(cid.clone());
+                    frontier.push(cid.clone());
+                    clive
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.broker.cancel_session(cid, perms::ERR_SESSION_CANCELED);
+                }
+            }
+        }
+        Ok(STATE_STOPPED.into())
     }
 
     /// Compact an idle session into one summary entry.

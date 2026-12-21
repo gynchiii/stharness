@@ -67,7 +67,7 @@ impl Provider for Exa {
             .header("User-Agent", "stharness/0.1")
             .body(body.into_bytes());
         req.header_timeout = self.timeout;
-        let (status, _, raw) = http::fetch(&req).map_err(|e| e.message)?;
+        let (status, _, raw) = http::fetch_cancel(&req, cancel).map_err(|e| e.message)?;
         if cancel.load(Ordering::Relaxed) {
             return Err("search canceled".to_string().into());
         }

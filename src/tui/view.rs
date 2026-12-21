@@ -157,9 +157,10 @@ fn wrap_text(s: &str, w: usize) -> Vec<String> {
             let head: String = chars[..cut].iter().collect();
             if let Some(pos) = head.rfind(' ') {
                 if pos > 0 {
+                    // pos is a byte offset in head, which is a prefix of rest.
+                    // Slicing the char vector by it used to panic on accented text.
                     out.push(head[..pos].trim_end().to_string());
-                    let tail: String = chars[pos..].iter().collect();
-                    rest = tail.trim_start().to_string();
+                    rest = rest[pos..].trim_start().to_string();
                     continue;
                 }
             }
@@ -1481,7 +1482,7 @@ fn render_tool(
     th: &Theme,
 ) -> Vec<String> {
     let output = &it.output;
-    let failed = it.exit.map(|c| c != 0).unwrap_or(false) || output.starts_with("not run:");
+    let failed = it.exit.map(|c| c != 0).unwrap_or(false);
     let skipped = output.starts_with("not run:");
     let mut icon = format!("{}✓{}", th.ok, RESET);
     let (state_label, state_col) = if it.running {
@@ -1498,29 +1499,26 @@ fn render_tool(
     };
     let right = format!("{}[{}]{}", state_col, state_label, RESET);
     let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
-    let avail = w.saturating_sub(5).max(20);
-    let label_clip = clip_plain(&sanitize_text(&label), (avail / 3).max(6));
-    let detail_clip = if detail.is_empty() {
-        String::new()
-    } else {
-        clip_plain(&sanitize_text(&detail), (w / 4).max(6))
-    };
+    let avail = w.saturating_sub(5).max(1);
     let rw = width_of(&right);
-    let used = 2
-        + label_clip.chars().count()
-        + rw
-        + 1
-        + if detail_clip.is_empty() {
-            0
-        } else {
-            detail_clip.chars().count() + 1
-        };
-    let summary_budget = avail.saturating_sub(used).max(8);
-    let summary_clip = if summary.is_empty() {
-        String::new()
-    } else {
-        clip_plain(&sanitize_text(&summary), summary_budget)
-    };
+    // Reserve the icon, its space, the gap and the whole status badge first.
+    // The right side used to overflow by one cell and the frame clipped ']'.
+    let text_budget = avail.saturating_sub(2 + rw + 1);
+    let label_raw = sanitize_text(&label);
+    let summary_raw = sanitize_text(&summary);
+    let detail_raw = sanitize_text(&detail);
+    let label_cap = (avail / 3).max(6).min(text_budget);
+    let label_clip = clip_plain(&label_raw, label_cap);
+    let mut used = label_clip.chars().count();
+    let mut summary_clip = String::new();
+    if !summary_raw.is_empty() && text_budget > used + 1 {
+        summary_clip = clip_plain(&summary_raw, text_budget - used - 1);
+        used += 1 + summary_clip.chars().count();
+    }
+    let mut detail_clip = String::new();
+    if !detail_raw.is_empty() && text_budget > used + 1 {
+        detail_clip = clip_plain(&detail_raw, text_budget - used - 1);
+    }
     let mut head = format!("{} {}{}{}{}", icon, BOLD, th.accent, label_clip, RESET);
     if !summary_clip.is_empty() {
         head.push_str(&format!(" {}{}{}", th.text, summary_clip, RESET));
@@ -1529,11 +1527,11 @@ fn render_tool(
         head.push_str(&format!(" {}{}{}", th.muted, detail_clip, RESET));
     }
     let lw = width_of(&head);
-    let gap = avail.saturating_sub(lw + rw).max(1);
+    let gap = avail.saturating_sub(lw + rw);
     head.push_str(&" ".repeat(gap));
     head.push_str(&right);
     let mut out = vec![head];
-    if !output.is_empty() && (verb != "low" || it.expanded || failed) {
+    if !output.is_empty() && (verb != "low" || it.expanded || failed || skipped) {
         let body = lines_of(output);
         let limit = if verb == "high" { 40 } else { 8 };
         let mut show = body.len();
@@ -3325,5 +3323,60 @@ mod tests {
         assert!(frame.contains("ls -la"));
         assert!(frame.contains("a.txt"));
         assert!(frame.contains("exit code") || frame.contains("✓"));
+    }
+
+    #[test]
+    fn wrap_text_handles_multibyte_text_by_chars() {
+        let lines = wrap_text("éééé x", 5);
+        assert_eq!(lines, vec!["éééé", "x"]);
+        let long = format!("éééé {}", "x".repeat(120));
+        let wrapped = wrap_text(&long, 5);
+        assert_eq!(wrapped[0], "éééé");
+        assert_eq!(
+            wrapped
+                .iter()
+                .map(|l| l.chars().filter(|c| *c == 'x').count())
+                .sum::<usize>(),
+            120
+        );
+    }
+
+    #[test]
+    fn tool_status_badge_is_never_clipped() {
+        let long = "Confirm render entry point and keep status visible".repeat(6);
+        let args = json::write_compact(&json::obj(vec![
+            ("command", json::s(&long)),
+            ("description", json::s(&long)),
+        ]));
+        for width in [24usize, 40, 60, 100] {
+            for (running, exit, output, want) in [
+                (true, None, "", "[running]"),
+                (false, Some(0), "ok", "[done]"),
+                (false, Some(2), "bad", "[failed]"),
+                (false, None, "not run: nope", "[not run]"),
+            ] {
+                let mut m = Model::new(width, 30, "0.6.7", "");
+                m.session_id = "s1".into();
+                m.items.push(Item {
+                    kind: "tool".into(),
+                    role: "tool".into(),
+                    tool_name: "bash".into(),
+                    args: args.clone(),
+                    output: output.into(),
+                    exit,
+                    running,
+                    ..Default::default()
+                });
+                let (lines, _) = transcript(&m, width, &m.theme);
+                let hit = strip_ansi(&lines[0]);
+                assert!(
+                    hit.trim_end().ends_with(want),
+                    "width {} missing {} badge in {:?}",
+                    width,
+                    want,
+                    hit
+                );
+            }
+        }
     }
 }

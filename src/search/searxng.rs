@@ -43,7 +43,7 @@ impl Provider for SearXNG {
         };
         let mut req = ClientRequest::new("GET", &query).header("User-Agent", "stharness/0.1");
         req.header_timeout = self.timeout;
-        let (status, _, raw) = http::fetch(&req).map_err(|e| e.message)?;
+        let (status, _, raw) = http::fetch_cancel(&req, cancel).map_err(|e| e.message)?;
         if cancel.load(Ordering::Relaxed) {
             return Err("search canceled".to_string().into());
         }

@@ -34,7 +34,8 @@ impl Runner {
             .unwrap_or(DEFAULT_CHARS);
         let mut req = ClientRequest::new("GET", &url).header("User-Agent", "stharness/0.1");
         req.header_timeout = std::time::Duration::from_secs(20);
-        let (status, headers, body) = http::fetch(&req).map_err(|e| format!("web_fetch: {}", e))?;
+        let (status, headers, body) =
+            http::fetch_cancel(&req, cancel).map_err(|e| format!("web_fetch: {}", e))?;
         if status >= 400 {
             return Err(format!("web_fetch: the server answered {}", status));
         }

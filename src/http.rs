@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use crate::Result;
 
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
 // ---------- URL ----------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,8 +416,8 @@ impl BodyReader {
         idle: Duration,
         cancel: &AtomicBool,
     ) -> std::result::Result<usize, HttpError> {
-        // Poll in slices of the idle bound, checking cancel each time.
-        let _ = self.trans.set_timeout(Some(Duration::from_millis(200)));
+        // Poll in short slices of the idle bound, checking cancel each time.
+        let _ = self.trans.set_timeout(Some(CANCEL_POLL));
         let deadline = std::time::Instant::now() + idle;
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -548,9 +550,25 @@ impl BodyReader {
 /// Send one request on a fresh connection and return the response head plus a
 /// body reader.
 pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpError> {
+    let cancel = AtomicBool::new(false);
+    send_cancel(req, &cancel)
+}
+
+/// Like send, but polls the cancel flag while waiting for the response head,
+/// so Stop can abort a model that has not sent its first byte yet.
+pub fn send_cancel(
+    req: &ClientRequest,
+    cancel: &AtomicBool,
+) -> std::result::Result<ClientResponse, HttpError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(herr(HttpErrorKind::Canceled, "request canceled"));
+    }
     let url = Url::parse(&req.url).map_err(|m| herr(HttpErrorKind::Protocol, m))?;
     let mut trans = connect(&url, req.header_timeout)
         .map_err(|e| herr(HttpErrorKind::Connect, format!("{}", e)))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(herr(HttpErrorKind::Canceled, "request canceled"));
+    }
     let _ = trans.set_timeout(Some(req.header_timeout));
     let host = url.host_header();
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, url.target());
@@ -593,10 +611,16 @@ pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpErro
             .map_err(|e| herr(HttpErrorKind::Connect, format!("send body: {}", e)))?;
     }
 
-    // Read the head byte by byte until the blank line.
+    // Read the head byte by byte until the blank line. Poll in short slices
+    // and keep the whole wait bounded by the request header timeout.
+    let _ = trans.set_timeout(Some(CANCEL_POLL));
+    let head_deadline = std::time::Instant::now() + req.header_timeout;
     let mut head_buf = Vec::new();
     let mut one = [0u8; 1];
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(herr(HttpErrorKind::Canceled, "request canceled"));
+        }
         match trans.read(&mut one) {
             Ok(0) => {
                 return Err(herr(
@@ -616,13 +640,14 @@ pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpErro
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                let msg = if e.kind() == io::ErrorKind::TimedOut {
-                    "timed out waiting for the response"
-                } else {
-                    "timed out waiting for the response"
-                };
-                return Err(herr(HttpErrorKind::Timeout, msg));
+                if std::time::Instant::now() >= head_deadline {
+                    return Err(herr(
+                        HttpErrorKind::Timeout,
+                        "timed out waiting for the response",
+                    ));
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(herr(HttpErrorKind::Io, format!("read head: {}", e))),
         }
     }
@@ -677,10 +702,18 @@ pub fn fetch(
     req: &ClientRequest,
 ) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
     let cancel = AtomicBool::new(false);
-    let mut resp = send(req)?;
+    fetch_cancel(req, &cancel)
+}
+
+/// Like fetch, with a cancel flag that also interrupts the response head wait.
+pub fn fetch_cancel(
+    req: &ClientRequest,
+    cancel: &AtomicBool,
+) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
+    let mut resp = send_cancel(req, cancel)?;
     let status = resp.status;
     let headers = resp.headers.clone();
-    let body = resp.read_body(req.header_timeout, &cancel, 64 << 20)?;
+    let body = resp.read_body(req.header_timeout, cancel, 64 << 20)?;
     Ok((status, headers, body))
 }
 
@@ -1152,5 +1185,40 @@ mod tests {
         assert_eq!(err.kind, HttpErrorKind::Canceled);
         sd.store(true, Ordering::Relaxed);
         let _ = t.join();
+    }
+
+    #[test]
+    fn cancel_stops_waiting_for_response_head() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            while !done2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/slow", port);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let mut req = ClientRequest::new("GET", &url);
+        req.header_timeout = Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let err = match send_cancel(&req, &cancel) {
+            Ok(_) => panic!("response arrived after cancel"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, HttpErrorKind::Canceled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 }

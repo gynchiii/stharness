@@ -30,15 +30,14 @@ pub fn get_json(
     let mut req = ClientRequest::new("GET", url);
     req.header_timeout = c.first_event;
     req.headers = auth_headers(c, &[]);
-    let (status, _, body) =
-        http::fetch(&req).map_err(|e| classify(op, &c.base_url, model, 0, "", Some(&e)))?;
+    let (status, _, body) = http::fetch_cancel(&req, cancel)
+        .map_err(|e| classify(op, &c.base_url, model, 0, "", Some(&e)))?;
     let text = String::from_utf8_lossy(&body).to_string();
     if status < 200 || status > 299 {
         let mut e = classify(op, &c.base_url, model, status, &text, None);
         e.body = text.chars().take(8192).collect();
         return Err(e);
     }
-    let _ = cancel;
     json::parse(&text).map_err(|err| ApiError {
         kind: KIND_MALFORMED.into(),
         status,
@@ -65,8 +64,7 @@ pub fn post_json(
     req.headers
         .push(("Content-Type".into(), "application/json".into()));
     req.body = Some(body.as_bytes().to_vec());
-    let (status, headers, raw) =
-        http::fetch(&req).map_err(|e| classify(op, &c.base_url, model, 0, "", Some(&e)))?;
-    let _ = cancel;
+    let (status, headers, raw) = http::fetch_cancel(&req, cancel)
+        .map_err(|e| classify(op, &c.base_url, model, 0, "", Some(&e)))?;
     Ok((status, headers, String::from_utf8_lossy(&raw).to_string()))
 }
