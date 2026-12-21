@@ -19,19 +19,15 @@ impl Runner {
         if query_text.trim().is_empty() {
             return Err("web_search needs a query".into());
         }
-        let cfg = self
-            .search
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_default();
+        let cfg = self.search.lock().unwrap().clone().unwrap_or_default();
         if !cfg.enabled() {
             return Err("Web search is off: name a provider in Search settings".into());
         }
         let Some(account) = cfg.account().cloned() else {
             return Err("Web search is off: name a provider in Search settings".into());
         };
-        let Some(provider) = search::build(&cfg.provider, &account.url, &account.key, cfg.timeout) else {
+        let Some(provider) = search::build(&cfg.provider, &account.url, &account.key, cfg.timeout)
+        else {
             return Err(format!("No search provider named {}", cfg.provider));
         };
         let q = Query {
@@ -47,10 +43,19 @@ impl Runner {
         let res = provider.search(&q, cancel).map_err(|e| e.to_string())?;
         let mut out = String::new();
         for (i, h) in res.hits.iter().enumerate() {
-            out.push_str(&format!("[{}] {}\n{}\n{}\n\n", i + 1, h.title, h.url, h.body));
+            out.push_str(&format!(
+                "[{}] {}\n{}\n{}\n\n",
+                i + 1,
+                h.title,
+                h.url,
+                h.body
+            ));
         }
         if res.dropped > 0 {
-            out.push_str(&format!("{} hits had no address and were dropped\n", res.dropped));
+            out.push_str(&format!(
+                "{} hits had no address and were dropped\n",
+                res.dropped
+            ));
         }
         if out.is_empty() {
             out = "No results.\n".to_string();

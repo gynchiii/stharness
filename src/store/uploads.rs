@@ -11,8 +11,7 @@ pub struct Uploads {
 }
 
 pub fn open_uploads(dir: &std::path::Path) -> CrateResult<Uploads> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Create {}: {}", dir.display(), e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Create {}: {}", dir.display(), e))?;
     Ok(Uploads {
         dir: dir.to_path_buf(),
         mu: Mutex::new(()),
@@ -28,7 +27,10 @@ impl Uploads {
         let mut n = 1;
         while self.dir.join(&candidate).exists() {
             let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(&base);
-            let ext = base.rsplit_once('.').map(|(_, e)| format!(".{}", e)).unwrap_or_default();
+            let ext = base
+                .rsplit_once('.')
+                .map(|(_, e)| format!(".{}", e))
+                .unwrap_or_default();
             candidate = format!("{}-{}{}", stem, n, ext);
             n += 1;
         }
@@ -47,7 +49,13 @@ pub fn trim_name(name: &str) -> String {
     };
     let cleaned: String = base
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if cleaned.chars().count() > 80 {
         cleaned.chars().take(80).collect()

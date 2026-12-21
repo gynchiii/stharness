@@ -16,7 +16,10 @@ pub enum Val {
 
 impl Val {
     pub fn row(fields: Vec<(&str, Val)>) -> Val {
-        Val::StructList(vec![fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()])
+        Val::StructList(vec![fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()])
     }
     pub fn push(&mut self, row: Val) {
         if let (Val::StructList(rows), Val::StructList(new)) = (self, row) {
@@ -135,12 +138,7 @@ impl Template {
     }
 }
 
-fn render_nodes(
-    nodes: &[Node],
-    ctx: &Context,
-    dot: Option<&Dot>,
-    out: &mut String,
-) {
+fn render_nodes(nodes: &[Node], ctx: &Context, dot: Option<&Dot>, out: &mut String) {
     for node in nodes {
         match node {
             Node::Text(t) => out.push_str(t),

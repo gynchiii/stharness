@@ -22,7 +22,9 @@ impl Provider for SearXNG {
 
     fn search(&self, q: &Query, cancel: &AtomicBool) -> CrateResult<Results> {
         if q.text.trim().is_empty() {
-            return Err("The query is empty: say what to look for".to_string().into());
+            return Err("The query is empty: say what to look for"
+                .to_string()
+                .into());
         }
         let hits = if q.hits > 0 { q.hits } else { 10 };
         let query = format!(
@@ -31,7 +33,11 @@ impl Provider for SearXNG {
             Url::query_value(q.text.trim())
         );
         let query = if !q.since.trim().is_empty() {
-            format!("{}&time_range={}", query, Url::query_value(&time_range(&q.since)))
+            format!(
+                "{}&time_range={}",
+                query,
+                Url::query_value(&time_range(&q.since))
+            )
         } else {
             query
         };

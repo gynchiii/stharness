@@ -95,9 +95,8 @@ impl Store {
             )
             .into());
         }
-        let text = String::from_utf8(raw).map_err(|_| {
-            format!("{} is not UTF-8 text", path.display())
-        })?;
+        let text =
+            String::from_utf8(raw).map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         Ok(note_lines(&text))
     }
 
@@ -114,7 +113,8 @@ impl Store {
             )
             .into());
         }
-        crate::config::write_atomic(&self.paths().memory, data.as_bytes(), 0o600).map_err(|e| e.into())
+        crate::config::write_atomic(&self.paths().memory, data.as_bytes(), 0o600)
+            .map_err(|e| e.into())
     }
 }
 

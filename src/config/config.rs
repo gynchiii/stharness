@@ -20,6 +20,8 @@ pub const TOOLSET_NAMES: &str = "full, minimal, readonly or custom";
 pub const WORK_PLAN: &str = "plan";
 pub const WORK_EXECUTE: &str = "execute";
 
+/// One past ronto-harness, so both daemons can run side by side.
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7332";
 pub const DEFAULT_CONCURRENCY: i64 = 1;
 pub const MAX_CONCURRENCY: i64 = 16;
 pub const MAX_DESCRIPTION: usize = 200;
@@ -35,7 +37,10 @@ pub const DEFAULT_SEARCH_TIMEOUT_S: i64 = 20;
 pub const MAX_SEARCH_TIMEOUT_S: i64 = 120;
 
 pub fn valid_toolset(v: &str) -> bool {
-    matches!(v, TOOLSET_FULL | TOOLSET_MINIMAL | TOOLSET_READONLY | TOOLSET_CUSTOM)
+    matches!(
+        v,
+        TOOLSET_FULL | TOOLSET_MINIMAL | TOOLSET_READONLY | TOOLSET_CUSTOM
+    )
 }
 
 pub fn valid_work_mode(v: &str) -> bool {
@@ -275,7 +280,10 @@ impl File {
             f.push(("listen", s(x)));
         }
         if let Some(list) = &self.agents {
-            f.push(("agents", Value::Arr(list.iter().map(|a| a.to_json()).collect())));
+            f.push((
+                "agents",
+                Value::Arr(list.iter().map(|a| a.to_json()).collect()),
+            ));
         }
         if let Some(x) = &self.agent {
             f.push(("agent", s(x)));
@@ -343,7 +351,14 @@ impl File {
         }
         f.push((
             "projects",
-            Value::Arr(self.projects.clone().unwrap_or_default().iter().map(|p| s(p)).collect()),
+            Value::Arr(
+                self.projects
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| s(p))
+                    .collect(),
+            ),
         ));
         obj(f)
     }
@@ -522,7 +537,7 @@ fn is_executable_file(path: &str) -> bool {
 
 pub fn defaults() -> Config {
     Config {
-        listen: "127.0.0.1:7331".into(),
+        listen: DEFAULT_LISTEN.into(),
         agents: Vec::new(),
         agent_id: String::new(),
         mode: MODE_ASK.into(),
@@ -584,7 +599,10 @@ impl File {
             c.agent_id = a.clone();
         }
         if c.agent_by_id(&c.agent_id).is_none() && !c.agent_id.is_empty() {
-            note(format!("agent {} is not in the agent list", quote(&c.agent_id)));
+            note(format!(
+                "agent {} is not in the agent list",
+                quote(&c.agent_id)
+            ));
             c.agent_id.clear();
         }
         let enabled = match c.agent_by_id(&c.agent_id) {
@@ -690,7 +708,10 @@ impl File {
             let mut keep = Vec::new();
             for p in projects {
                 if !p.starts_with('/') {
-                    note(format!("project {} is not an absolute path, dropped", quote(p)));
+                    note(format!(
+                        "project {} is not an absolute path, dropped",
+                        quote(p)
+                    ));
                     continue;
                 }
                 let clean = clean_path(p);
@@ -804,10 +825,18 @@ fn resolve_agents(in_list: Option<&[FileAgent]>, note: &mut dyn FnMut(String)) -
         }
         if a.id.is_empty() {
             a.id = new_agent_id();
-            note(format!("agent {} had no id, using {}", quote(&a.name), a.id));
+            note(format!(
+                "agent {} had no id, using {}",
+                quote(&a.name),
+                a.id
+            ));
         }
         if seen.contains(&a.id) {
-            note(format!("agent {} repeats id {}, dropped", quote(&a.name), a.id));
+            note(format!(
+                "agent {} repeats id {}, dropped",
+                quote(&a.name),
+                a.id
+            ));
             continue;
         }
         seen.push(a.id.clone());
@@ -970,7 +999,11 @@ fn resolve_agents(in_list: Option<&[FileAgent]>, note: &mut dyn FnMut(String)) -
             if known.contains(id) {
                 keep.push(id.clone());
             } else {
-                note(format!("agent {} calls unknown agent {}, dropped", quote(&a.name), id));
+                note(format!(
+                    "agent {} calls unknown agent {}, dropped",
+                    quote(&a.name),
+                    id
+                ));
             }
         }
         a.calls = keep;
@@ -979,7 +1012,13 @@ fn resolve_agents(in_list: Option<&[FileAgent]>, note: &mut dyn FnMut(String)) -
 }
 
 fn cut_line(text: &str, n: usize) -> String {
-    let line = text.trim().split('\n').next().unwrap_or("").trim().to_string();
+    let line = text
+        .trim()
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if line.chars().count() > n {
         line.chars().take(n).collect::<String>().trim().to_string()
     } else {
@@ -1221,7 +1260,7 @@ mod tests {
     #[test]
     fn defaults_are_usable() {
         let c = defaults();
-        assert_eq!(c.listen, "127.0.0.1:7331");
+        assert_eq!(c.listen, "127.0.0.1:7332");
         assert_eq!(c.compact_at, 0.8);
         assert_eq!(c.max_tool_calls, 50);
         assert!(!c.search.enabled());

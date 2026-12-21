@@ -47,11 +47,12 @@ impl Runner {
         if text.as_bytes()[..text.len().min(8192)].contains(&0) {
             return Err("web_fetch: the page is binary, not HTML".into());
         }
-        let body_text = if ctype.contains("html") || text.contains("<html") || text.contains("<body") {
-            html_to_text(&text)
-        } else {
-            text
-        };
+        let body_text =
+            if ctype.contains("html") || text.contains("<html") || text.contains("<body") {
+                html_to_text(&text)
+            } else {
+                text
+            };
         let cut: String = body_text.chars().take(budget).collect();
         let was_cut = body_text.chars().count() > budget;
         let mut out = cut;
@@ -81,7 +82,11 @@ pub fn html_to_text(html: &str) -> String {
         if bytes[i] == b'<' {
             let rest = &lower[i..];
             if rest.starts_with("<script") || rest.starts_with("<style") {
-                let tag = if rest.starts_with("<script") { "</script>" } else { "</style>" };
+                let tag = if rest.starts_with("<script") {
+                    "</script>"
+                } else {
+                    "</style>"
+                };
                 if let Some(cut) = rest.find(tag) {
                     i += cut + tag.len();
                     continue;
@@ -134,7 +139,8 @@ mod tests {
 
     #[test]
     fn strips_tags_and_scripts() {
-        let html = "<html><body><h1>Hi</h1><script>bad()</script><p>World &amp; co</p></body></html>";
+        let html =
+            "<html><body><h1>Hi</h1><script>bad()</script><p>World &amp; co</p></body></html>";
         let text = html_to_text(html);
         assert!(text.contains("Hi"));
         assert!(text.contains("World & co"));

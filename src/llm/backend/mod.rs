@@ -29,8 +29,7 @@ pub trait Backend: Send + Sync {
         cancel: &Cancel,
         on: &mut dyn FnMut(Event),
     ) -> Result<ResultData, ApiError>;
-    fn answer_now(&self, model: &str, request_id: &str, cancel: &Cancel)
-        -> Result<(), ApiError>;
+    fn answer_now(&self, model: &str, request_id: &str, cancel: &Cancel) -> Result<(), ApiError>;
 }
 
 pub fn specs() -> Vec<Spec> {

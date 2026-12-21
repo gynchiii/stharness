@@ -11,8 +11,7 @@ pub struct Files {
 }
 
 pub fn open_files(dir: &std::path::Path) -> CrateResult<Files> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Create {}: {}", dir.display(), e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Create {}: {}", dir.display(), e))?;
     Ok(Files {
         dir: dir.to_path_buf(),
         mu: Mutex::new(()),
@@ -39,8 +38,7 @@ impl Files {
 
     pub fn remove(&self, id: &str) -> CrateResult<()> {
         let _g = self.mu.lock().unwrap();
-        std::fs::remove_file(self.dir.join(id))
-            .map_err(|e| format!("Remove {}: {}", id, e).into())
+        std::fs::remove_file(self.dir.join(id)).map_err(|e| format!("Remove {}: {}", id, e).into())
     }
 }
 

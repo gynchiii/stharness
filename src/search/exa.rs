@@ -24,7 +24,9 @@ impl Provider for Exa {
 
     fn search(&self, q: &Query, cancel: &AtomicBool) -> CrateResult<Results> {
         if q.text.trim().is_empty() {
-            return Err("The query is empty: say what to look for".to_string().into());
+            return Err("The query is empty: say what to look for"
+                .to_string()
+                .into());
         }
         let chars = if q.chars > 0 { q.chars } else { 4000 };
         let hits = if q.hits > 0 { q.hits } else { 10 };
@@ -36,8 +38,14 @@ impl Provider for Exa {
             ])
         } else {
             json::obj(vec![
-                ("text", json::obj(vec![("maxCharacters", json::i(per as i64))])),
-                ("highlights", json::obj(vec![("maxCharacters", json::i(per as i64))])),
+                (
+                    "text",
+                    json::obj(vec![("maxCharacters", json::i(per as i64))]),
+                ),
+                (
+                    "highlights",
+                    json::obj(vec![("maxCharacters", json::i(per as i64))]),
+                ),
             ])
         };
         let mut body_fields = vec![
@@ -64,7 +72,9 @@ impl Provider for Exa {
             return Err("search canceled".to_string().into());
         }
         if status == 401 {
-            return Err("Exa refused the API key: set it in Search settings".to_string().into());
+            return Err("Exa refused the API key: set it in Search settings"
+                .to_string()
+                .into());
         }
         if status == 402 {
             return Err("Exa refused the request: check the plan or the query budget".into());
@@ -72,7 +82,8 @@ impl Provider for Exa {
         if status != 200 {
             return Err(format!("Exa answered {}", status).into());
         }
-        let v = json::parse_bytes(&raw).map_err(|e| format!("Exa sent a reply that is not JSON: {}", e))?;
+        let v = json::parse_bytes(&raw)
+            .map_err(|e| format!("Exa sent a reply that is not JSON: {}", e))?;
         Ok(parse_results(&v, q.full, chars))
     }
 

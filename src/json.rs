@@ -206,10 +206,7 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.array(depth),
             Some(b'{') => self.object(depth),
             Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(_) => Err(JsonError(format!(
-                "unexpected byte at offset {}",
-                self.pos
-            ))),
+            Some(_) => Err(JsonError(format!("unexpected byte at offset {}", self.pos))),
             None => Err(JsonError("unexpected end of input".into())),
         }
     }
@@ -262,8 +259,7 @@ impl<'a> Parser<'a> {
                                     self.pos += 2;
                                     let lo = self.hex4()?;
                                     if (0xdc00..=0xdfff).contains(&lo) {
-                                        let cp =
-                                            0x10000 + (((hi - 0xd800) << 10) | (lo - 0xdc00));
+                                        let cp = 0x10000 + (((hi - 0xd800) << 10) | (lo - 0xdc00));
                                         out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
                                     } else {
                                         out.push('\u{fffd}');
@@ -309,8 +305,8 @@ impl<'a> Parser<'a> {
         }
         let chunk = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
             .map_err(|_| JsonError("bad unicode escape".into()))?;
-        let n = u32::from_str_radix(chunk, 16)
-            .map_err(|_| JsonError("bad unicode escape".into()))?;
+        let n =
+            u32::from_str_radix(chunk, 16).map_err(|_| JsonError("bad unicode escape".into()))?;
         self.pos += 4;
         Ok(n)
     }
@@ -382,12 +378,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     return Ok(Value::Arr(items));
                 }
-                _ => {
-                    return Err(JsonError(format!(
-                        "expected , or ] at offset {}",
-                        self.pos
-                    )))
-                }
+                _ => return Err(JsonError(format!("expected , or ] at offset {}", self.pos))),
             }
         }
     }
@@ -403,18 +394,12 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(JsonError(format!(
-                    "expected a key at offset {}",
-                    self.pos
-                )));
+                return Err(JsonError(format!("expected a key at offset {}", self.pos)));
             }
             let key = self.string()?;
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(JsonError(format!(
-                    "expected : at offset {}",
-                    self.pos
-                )));
+                return Err(JsonError(format!("expected : at offset {}", self.pos)));
             }
             self.pos += 1;
             let v = self.value(depth + 1)?;

@@ -71,13 +71,14 @@ impl Runner {
         let mut out = if replace_all && occurrences > 1 {
             format!(
                 "edited {}: {} of {} replacements applied, in {} places",
-                rel,
-                occurrences,
-                occurrences,
-                occurrences
+                rel, occurrences, occurrences, occurrences
             )
         } else if replace_all {
-            format!("edited {} in 1 place, at line {}", rel, line_of(&hay, &needle).unwrap_or(1))
+            format!(
+                "edited {} in 1 place, at line {}",
+                rel,
+                line_of(&hay, &needle).unwrap_or(1)
+            )
         } else {
             format!(
                 "edited {} at line {} (-{} +{})",
@@ -87,7 +88,9 @@ impl Runner {
                 count_lines(&repl)
             )
         };
-        if let Some(note) = crate::tools::diag::check_file(&rel, &path, written.as_bytes(), &self.root) {
+        if let Some(note) =
+            crate::tools::diag::check_file(&rel, &path, written.as_bytes(), &self.root)
+        {
             out.push('\n');
             out.push_str(&note);
         }

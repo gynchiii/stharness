@@ -47,7 +47,10 @@ pub fn chat_body(c: &Client, req: &ChatRequest, llama_fields: bool) -> Value {
             Value::Arr(req.messages.iter().map(|m| m.to_json()).collect()),
         ),
         ("stream", Value::Bool(true)),
-        ("stream_options", obj(vec![("include_usage", Value::Bool(true))])),
+        (
+            "stream_options",
+            obj(vec![("include_usage", Value::Bool(true))]),
+        ),
     ];
     if !req.tools.is_empty() {
         fields.push((
@@ -128,18 +131,24 @@ pub fn do_chat(
     let mut hreq = ClientRequest::new("POST", &url);
     hreq.header_timeout = c.first_event;
     hreq.headers = shared::auth_headers(c, extra);
-    hreq.headers.push(("Content-Type".into(), "application/json".into()));
-    hreq.headers.push(("Accept".into(), "text/event-stream".into()));
-    hreq.headers.push(("Cache-Control".into(), "no-store".into()));
+    hreq.headers
+        .push(("Content-Type".into(), "application/json".into()));
+    hreq.headers
+        .push(("Accept".into(), "text/event-stream".into()));
+    hreq.headers
+        .push(("Cache-Control".into(), "no-store".into()));
     hreq.body = Some(body.into_bytes());
-    let mut resp =
-        http::send(&hreq).map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
+    let mut resp = http::send(&hreq)
+        .map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
     let status = resp.status();
     if !(200..300).contains(&status) {
         let raw = stream::read_whole(&mut resp, cancel, c.idle, 8192)?;
         let text = String::from_utf8_lossy(&raw).to_string();
         let mut e = classify("chat", &c.base_url, &req.model, status, &text, None);
-        if let Some(ra) = resp.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()) {
+        if let Some(ra) = resp
+            .header("retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
             e.retry_after = std::time::Duration::from_secs(ra);
         }
         return Err(e);
@@ -154,18 +163,19 @@ pub fn do_chat(
         loop {
             let mut stop = false;
             let mut chunk_err: Option<ApiError> = None;
-            dropped += stream::read_sse(&mut resp, cancel, c.first_event, c.idle, &mut |payload| {
-                match dispatch_chat(&mut acc, payload, on) {
-                    Ok(done) => {
-                        stop = done;
-                        Ok(done)
+            dropped +=
+                stream::read_sse(&mut resp, cancel, c.first_event, c.idle, &mut |payload| {
+                    match dispatch_chat(&mut acc, payload, on) {
+                        Ok(done) => {
+                            stop = done;
+                            Ok(done)
+                        }
+                        Err(e) => {
+                            chunk_err = Some(e.clone());
+                            Err(e)
+                        }
                     }
-                    Err(e) => {
-                        chunk_err = Some(e.clone());
-                        Err(e)
-                    }
-                }
-            })?;
+                })?;
             acc.dropped += dropped;
             if stop || chunk_err.is_some() {
                 break;
@@ -283,7 +293,11 @@ impl Accum {
     }
 }
 
-fn dispatch_chat(acc: &mut Accum, payload: &str, on: &mut dyn FnMut(Event)) -> Result<bool, ApiError> {
+fn dispatch_chat(
+    acc: &mut Accum,
+    payload: &str,
+    on: &mut dyn FnMut(Event),
+) -> Result<bool, ApiError> {
     if payload.trim() == "[DONE]" {
         acc.done = true;
         return Ok(true);
@@ -313,7 +327,11 @@ fn dispatch_chat(acc: &mut Accum, payload: &str, on: &mut dyn FnMut(Event)) -> R
     if let Some(model) = v.opt_str("model") {
         let _ = model;
     }
-    let Some(choice) = v.get("choices").and_then(|c| c.as_arr()).and_then(|a| a.first()) else {
+    let Some(choice) = v
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+    else {
         return Ok(false);
     };
     if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {

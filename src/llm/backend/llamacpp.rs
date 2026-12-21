@@ -33,8 +33,8 @@ pub fn props_from_value(v: &Value) -> Props {
     let template = v.opt_str("chat_template").unwrap_or_default();
     let mut caps = Caps::known_default();
     caps.reasoning_effort = template.contains("reasoning_effort");
-    caps.preserve_reasoning = template.contains("reasoning_content")
-        || template.contains("keep_reasoning");
+    caps.preserve_reasoning =
+        template.contains("reasoning_content") || template.contains("keep_reasoning");
     p.caps = caps;
     p
 }
@@ -49,7 +49,11 @@ pub fn models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
                 id: p.model.clone(),
                 status: "loaded".into(),
                 ctx_hint: p.n_ctx,
-                ctx_source: if p.n_ctx > 0 { "props".into() } else { String::new() },
+                ctx_source: if p.n_ctx > 0 {
+                    "props".into()
+                } else {
+                    String::new()
+                },
                 efforts: efforts_for(&p.caps),
                 ..Default::default()
             }])
@@ -60,7 +64,11 @@ pub fn models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
                 id: p.model.clone(),
                 status: "loaded".into(),
                 ctx_hint: p.n_ctx,
-                ctx_source: if p.n_ctx > 0 { "props".into() } else { String::new() },
+                ctx_source: if p.n_ctx > 0 {
+                    "props".into()
+                } else {
+                    String::new()
+                },
                 efforts: efforts_for(&p.caps),
                 ..Default::default()
             }])

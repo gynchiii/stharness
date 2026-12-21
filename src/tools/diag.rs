@@ -7,12 +7,25 @@ use std::time::Duration;
 
 /// Run the matching checker on the file and return its note, if any.
 pub fn check_file(rel: &str, path: &str, data: &[u8], root: &str) -> Option<String> {
-    let ext = Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
     let _ = data;
     match ext {
         "json" => check_json(path),
         "sh" | "bash" => check_cmd("sh", &["-n", path], path, Duration::from_secs(2)),
-        "py" => check_cmd("python3", &["-B", "-c", "import ast,sys; ast.parse(open(sys.argv[1],'rb').read())", path], path, Duration::from_secs(3)),
+        "py" => check_cmd(
+            "python3",
+            &[
+                "-B",
+                "-c",
+                "import ast,sys; ast.parse(open(sys.argv[1],'rb').read())",
+                path,
+            ],
+            path,
+            Duration::from_secs(3),
+        ),
         "js" | "mjs" | "cjs" => check_cmd("node", &["--check", path], path, Duration::from_secs(3)),
         "go" => check_go(rel, path, root),
         _ => None,
@@ -44,7 +57,8 @@ fn check_go(rel: &str, path: &str, root: &str) -> Option<String> {
 }
 
 fn run_with_timeout(mut cmd: Command, timeout: Duration, path: &str) -> Option<String> {
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     let started = std::time::Instant::now();
     loop {

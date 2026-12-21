@@ -26,7 +26,11 @@ pub fn prepare(c: &Client, model: &str, cancel: &Cancel) -> Result<Ready, ApiErr
     match models.iter().find(|m| m.id == model) {
         Some(m) => Ok(Ready {
             n_ctx: m.ctx_hint,
-            source: if m.ctx_hint > 0 { m.ctx_source.clone() } else { String::new() },
+            source: if m.ctx_hint > 0 {
+                m.ctx_source.clone()
+            } else {
+                String::new()
+            },
             caps: Caps::default(),
             features: Features::default(),
         }),

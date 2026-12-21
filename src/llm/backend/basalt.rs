@@ -69,18 +69,17 @@ pub fn answer_now(
     }
     let body = format!("{{\"request_id\":\"{}\"}}", request_id);
     let url = format!("{}{}", c.base_url, ANSWER_NOW_PATH);
-    let (status, _, text) = shared::post_json(
-        c,
-        "answer_now",
-        model,
-        &url,
-        &body,
-        &[],
-        c.idle,
-        cancel,
-    )?;
+    let (status, _, text) =
+        shared::post_json(c, "answer_now", model, &url, &body, &[], c.idle, cancel)?;
     if !(200..300).contains(&status) {
-        return Err(classify("answer_now", &c.base_url, model, status, &text, None));
+        return Err(classify(
+            "answer_now",
+            &c.base_url,
+            model,
+            status,
+            &text,
+            None,
+        ));
     }
     Ok(())
 }

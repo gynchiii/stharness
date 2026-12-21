@@ -13,13 +13,19 @@ use crate::tools::truncate::truncate;
 use crate::tools::{Result_, Runner};
 
 impl Runner {
-    pub fn bash(&self, args: &Value, cancel: &Arc<AtomicBool>) -> std::result::Result<Result_, String> {
+    pub fn bash(
+        &self,
+        args: &Value,
+        cancel: &Arc<AtomicBool>,
+    ) -> std::result::Result<Result_, String> {
         let command = args.opt_str("command").unwrap_or_default();
         if command.trim().is_empty() {
             return Err("bash needs a command".into());
         }
         let timeout = Duration::from_secs_f64(
-            args.opt_float("timeout").filter(|t| *t > 0.0).unwrap_or(self.command_timeout.as_secs_f64()),
+            args.opt_float("timeout")
+                .filter(|t| *t > 0.0)
+                .unwrap_or(self.command_timeout.as_secs_f64()),
         );
         let mut cmd = Command::new(&self.shell);
         cmd.arg("-c")
@@ -121,7 +127,10 @@ impl Runner {
             out = format!("{}stopped by the user\n", kept);
             kept = out.clone();
         } else if timed_out {
-            kept.push_str(&format!("\nthe command was killed after {} seconds\n", timeout.as_secs()));
+            kept.push_str(&format!(
+                "\nthe command was killed after {} seconds\n",
+                timeout.as_secs()
+            ));
         }
         if let Some(c) = code {
             kept.push_str(&format!("exit code: {}\n", c));

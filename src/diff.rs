@@ -272,7 +272,10 @@ fn hunks(ops: &[Op], a: &[&str], b: &[&str]) -> Vec<RawHunk> {
         match op {
             Op::Equal => {
                 all.push(Positioned {
-                    line: Line { kind: Kind::Context, text: trim_eol(a[ai]) },
+                    line: Line {
+                        kind: Kind::Context,
+                        text: trim_eol(a[ai]),
+                    },
                     old_before: ai,
                     new_before: bi,
                 });
@@ -281,7 +284,10 @@ fn hunks(ops: &[Op], a: &[&str], b: &[&str]) -> Vec<RawHunk> {
             }
             Op::Delete => {
                 all.push(Positioned {
-                    line: Line { kind: Kind::Removed, text: trim_eol(a[ai]) },
+                    line: Line {
+                        kind: Kind::Removed,
+                        text: trim_eol(a[ai]),
+                    },
                     old_before: ai,
                     new_before: bi,
                 });
@@ -289,7 +295,10 @@ fn hunks(ops: &[Op], a: &[&str], b: &[&str]) -> Vec<RawHunk> {
             }
             Op::Insert => {
                 all.push(Positioned {
-                    line: Line { kind: Kind::Added, text: trim_eol(b[bi]) },
+                    line: Line {
+                        kind: Kind::Added,
+                        text: trim_eol(b[bi]),
+                    },
                     old_before: ai,
                     new_before: bi,
                 });
@@ -335,8 +344,16 @@ fn hunks(ops: &[Op], a: &[&str], b: &[&str]) -> Vec<RawHunk> {
         let first = &slice[0];
         let old_has = slice.iter().any(|p| p.line.kind != Kind::Added);
         let new_has = slice.iter().any(|p| p.line.kind != Kind::Removed);
-        let old_start = if old_has { first.old_before + 1 } else { first.old_before };
-        let new_start = if new_has { first.new_before + 1 } else { first.new_before };
+        let old_start = if old_has {
+            first.old_before + 1
+        } else {
+            first.old_before
+        };
+        let new_start = if new_has {
+            first.new_before + 1
+        } else {
+            first.new_before
+        };
         let lines: Vec<Line> = slice.iter().map(|p| p.line.clone()).collect();
         out.push((old_start, new_start, lines));
     }
@@ -398,8 +415,14 @@ mod tests {
         assert_eq!(r.hunks.len(), 1);
         let h = &r.hunks[0];
         assert_eq!(h.lines[0].kind, Kind::Context);
-        assert!(h.lines.iter().any(|l| l.kind == Kind::Removed && l.text == "b"));
-        assert!(h.lines.iter().any(|l| l.kind == Kind::Added && l.text == "B"));
+        assert!(h
+            .lines
+            .iter()
+            .any(|l| l.kind == Kind::Removed && l.text == "b"));
+        assert!(h
+            .lines
+            .iter()
+            .any(|l| l.kind == Kind::Added && l.text == "B"));
     }
 
     #[test]

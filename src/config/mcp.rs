@@ -121,7 +121,10 @@ fn resolve_server(name: &str, f: &FileMCPServer) -> MCPServer {
         }
     };
     if !valid_server_name(name) {
-        problem("The name may hold only letters, digits, - and _, up to 32.", &mut srv);
+        problem(
+            "The name may hold only letters, digits, - and _, up to 32.",
+            &mut srv,
+        );
     }
     match &f.kind {
         Some(t) => match t.as_str() {
@@ -151,14 +154,20 @@ fn resolve_server(name: &str, f: &FileMCPServer) -> MCPServer {
     if srv.transport == "http"
         && !(srv.url.starts_with("http://") || srv.url.starts_with("https://"))
     {
-        problem("An http server needs a url starting http:// or https://.", &mut srv);
+        problem(
+            "An http server needs a url starting http:// or https://.",
+            &mut srv,
+        );
     }
     if let Some(t) = f.timeout_s {
         if (1..=MAX_MCP_TIMEOUT_S).contains(&t) {
             srv.timeout = Duration::from_secs(t as u64);
         } else {
             problem(
-                &format!("Timeout {} is outside 1 to {} seconds.", t, MAX_MCP_TIMEOUT_S),
+                &format!(
+                    "Timeout {} is outside 1 to {} seconds.",
+                    t, MAX_MCP_TIMEOUT_S
+                ),
                 &mut srv,
             );
         }
@@ -265,12 +274,10 @@ fn file_server_json(f: &FileMCPServer) -> Value {
 }
 
 pub fn file_mcp_to_json(servers: &BTreeMap<String, FileMCPServer>) -> Value {
-    let servers_json = obj(
-        servers
-            .iter()
-            .map(|(name, f)| (name.as_str(), file_server_json(f)))
-            .collect(),
-    );
+    let servers_json = obj(servers
+        .iter()
+        .map(|(name, f)| (name.as_str(), file_server_json(f)))
+        .collect());
     obj(vec![("mcpServers", servers_json)])
 }
 

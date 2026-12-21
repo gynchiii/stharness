@@ -36,6 +36,14 @@ fn main() {
         format_utc(secs)
     });
     println!("cargo:rustc-env=STHARNESS_DATE={}", date);
+    let rustc = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "rustc unknown".to_string());
+    println!("cargo:rustc-env=STHARNESS_RUSTC={}", rustc);
 }
 
 fn format_utc(secs: u64) -> String {

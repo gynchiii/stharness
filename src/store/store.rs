@@ -144,7 +144,12 @@ impl Entry {
         if !self.meta.is_empty() {
             f.push((
                 "meta",
-                Value::Obj(self.meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+                Value::Obj(
+                    self.meta
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ),
             ));
         }
         obj(f)
@@ -327,11 +332,23 @@ impl Plan {
             ("title", s(&self.title)),
             ("goal", s(&self.goal)),
             ("code", Value::Arr(self.code.iter().map(|x| s(x)).collect())),
-            ("tests", Value::Arr(self.tests.iter().map(|x| s(x)).collect())),
-            ("validation", Value::Arr(self.validation.iter().map(|x| s(x)).collect())),
+            (
+                "tests",
+                Value::Arr(self.tests.iter().map(|x| s(x)).collect()),
+            ),
+            (
+                "validation",
+                Value::Arr(self.validation.iter().map(|x| s(x)).collect()),
+            ),
             ("migration", s(&self.migration)),
-            ("risks", Value::Arr(self.risks.iter().map(|x| s(x)).collect())),
-            ("steps", Value::Arr(self.steps.iter().map(|x| s(x)).collect())),
+            (
+                "risks",
+                Value::Arr(self.risks.iter().map(|x| s(x)).collect()),
+            ),
+            (
+                "steps",
+                Value::Arr(self.steps.iter().map(|x| s(x)).collect()),
+            ),
             (
                 "execution",
                 Value::Arr(
@@ -422,11 +439,25 @@ impl Session {
             f.push(("parent", s(&self.parent)));
         }
         f.push(("model", s(&self.model)));
-        f.push(("mode", s(if self.mode.is_empty() { "execute" } else { &self.mode })));
+        f.push((
+            "mode",
+            s(if self.mode.is_empty() {
+                "execute"
+            } else {
+                &self.mode
+            }),
+        ));
         if !self.effort.is_empty() {
             f.push(("effort", s(&self.effort)));
         }
-        f.push(("toolset", s(if self.toolset.is_empty() { "full" } else { &self.toolset })));
+        f.push((
+            "toolset",
+            s(if self.toolset.is_empty() {
+                "full"
+            } else {
+                &self.toolset
+            }),
+        ));
         if let Some(p) = &self.plan {
             f.push(("plan", p.to_json()));
         }
@@ -462,15 +493,24 @@ impl Session {
             ));
         }
         if !self.tools.is_empty() {
-            f.push(("tools", Value::Arr(self.tools.iter().map(|t| s(t)).collect())));
+            f.push((
+                "tools",
+                Value::Arr(self.tools.iter().map(|t| s(t)).collect()),
+            ));
         }
         if !self.routine_mode.is_empty() {
             f.push(("routine_mode", s(&self.routine_mode)));
         }
         if !self.memory.is_empty() {
-            f.push(("memory", Value::Arr(self.memory.iter().map(|m| s(m)).collect())));
+            f.push((
+                "memory",
+                Value::Arr(self.memory.iter().map(|m| s(m)).collect()),
+            ));
         }
-        f.push(("entries", Value::Arr(self.entries.iter().map(|e| e.to_json()).collect())));
+        f.push((
+            "entries",
+            Value::Arr(self.entries.iter().map(|e| e.to_json()).collect()),
+        ));
         obj(f)
     }
 
@@ -754,9 +794,7 @@ impl Sessions {
         let _lock = self.lock_for(id);
         match std::fs::remove_file(self.path(id)) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ERR_NOT_FOUND.into())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ERR_NOT_FOUND.into()),
             Err(e) => return Err(format!("Delete {}: {}", self.path(id).display(), e).into()),
         }
         let _ = std::fs::remove_dir_all(self.files_dir(id));

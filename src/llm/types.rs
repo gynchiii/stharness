@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::json::{self, obj, s, Value};
 use crate::http;
+use crate::json::{self, obj, s, Value};
 
 pub const EFFORT_AUTO: &str = "auto";
 pub const EFFORT_OFF: &str = "off";
@@ -139,7 +139,10 @@ impl Part {
         if let Some(f) = &self.file {
             fields.push((
                 "file",
-                obj(vec![("filename", s(&f.filename)), ("file_data", s(&f.file_data))]),
+                obj(vec![
+                    ("filename", s(&f.filename)),
+                    ("file_data", s(&f.file_data)),
+                ]),
             ));
         }
         if let Some(u) = &self.video_url {
@@ -194,7 +197,10 @@ impl Message {
     pub fn to_json(&self) -> Value {
         let mut fields = vec![("role", s(&self.role))];
         if !self.parts.is_empty() {
-            fields.push(("content", Value::Arr(self.parts.iter().map(|p| p.to_json()).collect())));
+            fields.push((
+                "content",
+                Value::Arr(self.parts.iter().map(|p| p.to_json()).collect()),
+            ));
         } else if !self.content.is_empty() {
             fields.push(("content", s(&self.content)));
         }
@@ -461,9 +467,14 @@ pub fn cut_off(reason: &str) -> bool {
 }
 
 pub fn unparsed_tool_call(text: &str) -> bool {
-    ["<tool_call>", "<function=", "[TOOL_CALLS]", "<|python_tag|>"]
-        .iter()
-        .any(|m| text.contains(m))
+    [
+        "<tool_call>",
+        "<function=",
+        "[TOOL_CALLS]",
+        "<|python_tag|>",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
 }
 
 // ---------- errors ----------
@@ -728,7 +739,12 @@ impl Pool {
 
 /// Key is the identity of a client: trimmed address, key and protocol.
 pub fn key(base_url: &str, token: &str, protocol: &str) -> String {
-    format!("{}\0{}\0{}", base_url.trim_end_matches('/'), token, protocol)
+    format!(
+        "{}\0{}\0{}",
+        base_url.trim_end_matches('/'),
+        token,
+        protocol
+    )
 }
 
 /// A cancel flag shared by a request.
@@ -760,8 +776,14 @@ mod tests {
 
     #[test]
     fn classifies_errors() {
-        assert_eq!(classify("chat", "http://m", "x", 401, "", None).kind, KIND_AUTH);
-        assert_eq!(classify("chat", "http://m", "x", 429, "", None).kind, KIND_BUSY);
+        assert_eq!(
+            classify("chat", "http://m", "x", 401, "", None).kind,
+            KIND_AUTH
+        );
+        assert_eq!(
+            classify("chat", "http://m", "x", 429, "", None).kind,
+            KIND_BUSY
+        );
         let e = classify("chat", "http://m", "x", 400, "ctx too long", None);
         assert_eq!(mark_overflow(e, |b| b.contains("ctx")).kind, KIND_OVERFLOW);
         assert!(unparsed_tool_call("hi <tool_call>"));

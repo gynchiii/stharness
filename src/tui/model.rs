@@ -1,0 +1,1170 @@
+//! The TUI's view state, folded from /api/state, session snapshots and SSE
+//! events.
+
+use std::collections::BTreeMap;
+
+use crate::json::{self, obj, s, Value};
+use crate::tui::theme::{self, Theme};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    None,
+    Help,
+    Themes {
+        index: usize,
+    },
+    Sessions {
+        index: usize,
+    },
+    Projects {
+        index: usize,
+    },
+    Agents {
+        index: usize,
+    },
+    Commands {
+        filter: String,
+        index: usize,
+    },
+    Viewer {
+        kind: String,
+        title: String,
+        subtitle: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
+    Mcp {
+        index: usize,
+    },
+    Drawer {
+        tab: usize,
+    },
+    Effort {
+        index: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentView {
+    pub path: String,
+    pub kind: String,
+    pub refused: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TurnFooter {
+    pub mode: String,
+    pub model: String,
+    pub ms: i64,
+    pub tok_per_s: f64,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Item {
+    pub kind: String,
+    pub role: String,
+    pub content: String,
+    pub tool_name: String,
+    pub tool_calls: Vec<(String, String)>,
+    pub reasoning: String,
+    pub id: String,
+    pub seq: i64,
+    pub args: String,
+    pub output: String,
+    pub exit: Option<i64>,
+    pub truncated: bool,
+    pub running: bool,
+    pub outcome: String,
+    pub agent: String,
+    pub steer: bool,
+    pub expanded: bool,
+    pub repeat: i64,
+    pub attachments: Vec<AttachmentView>,
+    pub footer: Option<TurnFooter>,
+}
+
+pub struct Model {
+    pub state: Value,
+    pub sessions: Vec<Value>,
+    pub session: Option<Value>,
+    pub items: Vec<Item>,
+    pub streaming: String,
+    pub reasoning: String,
+    pub busy: bool,
+    pub status: String,
+    pub fill: i64,
+    pub n_ctx: i64,
+    pub permission: Option<Value>,
+    pub question: Option<Value>,
+    pub input: String,
+    pub cursor: usize,
+    pub notice: Option<String>,
+    pub notice_err: bool,
+    pub answer_now: bool,
+    pub verbosity: String,
+    pub compact_at: f64,
+    pub overlay: Overlay,
+    pub themes: Vec<Theme>,
+    pub theme: Theme,
+    pub theme_index: usize,
+    pub theme_file: String,
+    pub themes_dir: String,
+    pub scroll: usize,
+    pub width: usize,
+    pub height: usize,
+    pub version: String,
+    pub project: String,
+    pub session_id: String,
+    pub tick: u64,
+    pub quit_armed: bool,
+    pub stop_armed: bool,
+    pub pending_theme_original: Option<String>,
+    pub streamed_marker: String,
+    pub slash_index: usize,
+    pub mention_index: usize,
+    pub project_files: Vec<String>,
+    pub mcp_servers: Vec<Value>,
+    pub home_dir: String,
+    pub drafts: BTreeMap<String, Value>,
+}
+
+impl Model {
+    pub fn new(width: usize, height: usize, version: &str, home_dir: &str) -> Model {
+        let themes_dir = if home_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/themes", home_dir)
+        };
+        let theme_file = if home_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/tui-theme", home_dir)
+        };
+        let themes = theme::load_themes(&themes_dir);
+        let mut active = themes[0].name.clone();
+        if !theme_file.is_empty() {
+            if let Ok(saved) = std::fs::read_to_string(&theme_file) {
+                let name = saved.trim().to_string();
+                if themes.iter().any(|t| t.name == name) {
+                    active = name;
+                }
+            }
+        }
+        let theme = theme::theme_by_name(&themes, &active);
+        let mut drafts: BTreeMap<String, Value> = BTreeMap::new();
+        if !home_dir.is_empty() {
+            if let Ok(raw) = std::fs::read_to_string(format!("{}/tui-drafts.json", home_dir)) {
+                if let Ok(Value::Obj(fields)) = json::parse(&raw) {
+                    for (k, v) in fields {
+                        let input = v.str_or("input", "");
+                        if !input.is_empty() {
+                            drafts.insert(k, v);
+                        }
+                    }
+                }
+            }
+        }
+        let verbosity = if home_dir.is_empty() {
+            "medium".to_string()
+        } else {
+            let raw = std::fs::read_to_string(format!("{}/tui-verbosity", home_dir))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            match raw.as_str() {
+                "low" | "medium" | "high" => raw,
+                _ => "medium".to_string(),
+            }
+        };
+        Model {
+            state: Value::Null,
+            sessions: Vec::new(),
+            session: None,
+            items: Vec::new(),
+            streaming: String::new(),
+            reasoning: String::new(),
+            busy: false,
+            status: "idle".into(),
+            fill: 0,
+            n_ctx: 0,
+            permission: None,
+            question: None,
+            input: String::new(),
+            cursor: 0,
+            notice: None,
+            notice_err: false,
+            answer_now: false,
+            verbosity,
+            compact_at: 0.8,
+            overlay: Overlay::None,
+            themes,
+            theme,
+            theme_index: 0,
+            theme_file,
+            themes_dir,
+            scroll: 0,
+            width,
+            height,
+            version: version.to_string(),
+            project: String::new(),
+            session_id: String::new(),
+            tick: 0,
+            quit_armed: false,
+            stop_armed: false,
+            pending_theme_original: None,
+            streamed_marker: String::new(),
+            slash_index: 0,
+            mention_index: 0,
+            project_files: Vec::new(),
+            mcp_servers: Vec::new(),
+            home_dir: home_dir.to_string(),
+            drafts,
+        }
+    }
+
+    pub fn draft_key(&self) -> String {
+        if !self.session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            format!("new:{}", self.project)
+        }
+    }
+
+    /// Stores the composer text for the current session and persists the map.
+    pub fn remember_draft(&mut self) {
+        let key = self.draft_key();
+        if self.input.is_empty() {
+            self.drafts.remove(&key);
+        } else {
+            self.drafts.insert(
+                key,
+                obj(vec![
+                    ("input", s(&self.input)),
+                    ("cursor", Value::Int(self.cursor as i64)),
+                ]),
+            );
+        }
+        self.save_drafts();
+    }
+
+    pub fn load_draft(&mut self) {
+        let key = self.draft_key();
+        let (input, cursor) = match self.drafts.get(&key) {
+            Some(v) => (
+                v.str_or("input", ""),
+                v.opt_int("cursor").unwrap_or(0).max(0) as usize,
+            ),
+            None => (String::new(), 0),
+        };
+        self.cursor = cursor.min(input.chars().count());
+        self.input = input;
+        self.slash_index = 0;
+        self.mention_index = 0;
+    }
+
+    fn save_drafts(&self) {
+        if self.home_dir.is_empty() {
+            return;
+        }
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        for (k, v) in &self.drafts {
+            fields.push((k.clone(), v.clone()));
+        }
+        let text = json::write_indent(&Value::Obj(fields)) + "\n";
+        let path = format!("{}/tui-drafts.json", self.home_dir);
+        let _ = std::fs::create_dir_all(&self.home_dir);
+        let tmp = format!("{}.tmp", path);
+        if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    pub fn apply_mcp(&mut self, v: Value) {
+        self.mcp_servers = v
+            .get("servers")
+            .and_then(|x| x.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+    }
+
+    pub fn effort(&self) -> String {
+        let inline = self
+            .session
+            .as_ref()
+            .map(|x| x.str_or("effort", ""))
+            .unwrap_or_default();
+        if !inline.is_empty() {
+            return inline;
+        }
+        let id = self.state.str_or("agent", "");
+        for a in self
+            .state
+            .get("agents")
+            .and_then(|x| x.as_arr())
+            .unwrap_or(&[])
+        {
+            if a.str_or("id", "") == id {
+                return a.str_or("effort", "");
+            }
+        }
+        String::new()
+    }
+
+    pub fn todos(&self) -> Vec<(String, String)> {
+        self.session
+            .as_ref()
+            .and_then(|x| x.get("todos"))
+            .and_then(|t| t.as_arr())
+            .map(|a| {
+                a.iter()
+                    .map(|t| (t.str_or("content", ""), t.str_or("status", "pending")))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn children(&self) -> Vec<Value> {
+        self.session
+            .as_ref()
+            .and_then(|x| x.get("children"))
+            .and_then(|t| t.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn select_theme(&mut self, name: &str) -> bool {
+        if let Some(idx) = self.themes.iter().position(|t| t.name == name) {
+            self.theme_index = idx;
+            self.theme = self.themes[idx].clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn save_theme(&self) {
+        if !self.theme_file.is_empty() {
+            let _ = std::fs::write(&self.theme_file, format!("{}\n", self.theme.name));
+        }
+    }
+
+    pub fn apply_state(&mut self, v: Value) {
+        let cfg = v.get("config").cloned().unwrap_or(Value::Null);
+        let projects: Vec<String> = v
+            .get("projects")
+            .and_then(|p| p.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(notes) = v.get("config_notes").and_then(|n| n.as_arr()) {
+            if let Some(first) = notes.first().and_then(|n| n.str()) {
+                let _ = first;
+            }
+        }
+        if self.project.is_empty() {
+            if let Some(first) = projects.first() {
+                self.project = first.clone();
+            }
+        }
+        let compact_at = cfg
+            .get("compact_at")
+            .and_then(|x| x.as_float())
+            .unwrap_or(0.8)
+            .clamp(0.05, 0.95);
+        self.compact_at = compact_at;
+        self.state = v;
+    }
+
+    pub fn mcp_count(&self) -> usize {
+        self.mcp_servers.len()
+    }
+
+    pub fn mcp_running(&self) -> usize {
+        self.mcp_servers
+            .iter()
+            .filter(|s| s.str_or("state", "") == "running")
+            .count()
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn apply_sessions(&mut self, v: Value) {
+        self.sessions = v
+            .get("sessions")
+            .and_then(|s| s.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+    }
+
+    pub fn apply_session(&mut self, v: Value) {
+        self.session_id = v.str_or("id", "");
+        let raw_state = v.str_or("state", "idle");
+        self.status = turn_status(&raw_state);
+        self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
+        self.fill = v.opt_int("fill").unwrap_or(0);
+        self.n_ctx = v.opt_int("n_ctx").unwrap_or(0);
+        self.permission = v
+            .get("pending")
+            .and_then(|p| p.as_arr())
+            .and_then(|a| a.last())
+            .cloned();
+        self.question = v
+            .get("question")
+            .cloned()
+            .filter(|q| !matches!(q, Value::Null));
+        let fallback_mode = v.str_or("mode", "execute");
+        let fallback_model = self.model_name_for(&v);
+        let entries: Vec<Value> = v
+            .get("entries")
+            .and_then(|e| e.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let mut items: Vec<Item> = Vec::new();
+        for e in &entries {
+            match e.str_or("kind", "").as_str() {
+                "user" => {
+                    let text = e.str_or("content", "");
+                    let atts = parse_attachments(e);
+                    if !text.is_empty() || !atts.is_empty() {
+                        items.push(Item {
+                            kind: "user".into(),
+                            role: "user".into(),
+                            content: text,
+                            id: format!("u{}", e.opt_int("seq").unwrap_or(0)),
+                            seq: e.opt_int("seq").unwrap_or(0),
+                            agent: e.str_or("from", ""),
+                            steer: meta_bool(e, "steer"),
+                            attachments: atts,
+                            ..Default::default()
+                        });
+                    }
+                }
+                "assistant" => {
+                    let reasoning = e.str_or("reasoning", "");
+                    let content = e.str_or("content", "");
+                    if !reasoning.is_empty() {
+                        items.push(Item {
+                            kind: "reasoning".into(),
+                            role: "assistant".into(),
+                            content: reasoning,
+                            id: format!("r{}", e.opt_int("seq").unwrap_or(0)),
+                            seq: e.opt_int("seq").unwrap_or(0),
+                            ..Default::default()
+                        });
+                    }
+                    if !content.is_empty() {
+                        items.push(Item {
+                            kind: "assistant".into(),
+                            role: "assistant".into(),
+                            content,
+                            id: format!("a{}", e.opt_int("seq").unwrap_or(0)),
+                            seq: e.opt_int("seq").unwrap_or(0),
+                            footer: turn_footer(e, &fallback_mode, &fallback_model),
+                            ..Default::default()
+                        });
+                    }
+                    let seq = e.opt_int("seq").unwrap_or(0);
+                    if let Some(calls) = e.get("tool_calls").and_then(|c| c.as_arr()) {
+                        for (i, c) in calls.iter().enumerate() {
+                            let f = c.get("function").cloned().unwrap_or(Value::Null);
+                            let mut id = c.str_or("id", "");
+                            if id.is_empty() {
+                                id = format!("call_{}_{}", seq, i);
+                            }
+                            items.push(Item {
+                                kind: "tool".into(),
+                                role: "tool".into(),
+                                id,
+                                seq,
+                                tool_name: f.str_or("name", ""),
+                                args: f.str_or("arguments", ""),
+                                running: true,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                "tool" => {
+                    let seq = e.opt_int("seq").unwrap_or(0);
+                    if let Some(p) = e.get("permission").filter(|p| !matches!(p, Value::Null)) {
+                        let decision = p.str_or("decision", "");
+                        if !decision.is_empty() && decision != "auto" && decision != "full" {
+                            items.push(Item {
+                                kind: "permission".into(),
+                                role: "system".into(),
+                                id: format!("perm_{}_{}", seq, p.str_or("id", "")),
+                                seq,
+                                content: p.str_or("command", ""),
+                                tool_name: p.str_or("tool", ""),
+                                outcome: decision,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    let call_id = e.str_or("tool_call_id", "");
+                    let content = e.str_or("content", "");
+                    let exit = e.opt_int("exit_code");
+                    let truncated = e.opt_bool("truncated").unwrap_or(false);
+                    if let Some(idx) = items.iter().rposition(|it| {
+                        it.kind == "tool" && it.id == call_id && !call_id.is_empty()
+                    }) {
+                        let it = &mut items[idx];
+                        it.output = content.clone();
+                        it.content = content;
+                        it.exit = exit;
+                        it.truncated = truncated;
+                        it.running = false;
+                    } else {
+                        items.push(Item {
+                            kind: "tool".into(),
+                            role: "tool".into(),
+                            id: call_id,
+                            seq,
+                            tool_name: e.str_or("tool_name", ""),
+                            content: content.clone(),
+                            output: content,
+                            exit,
+                            truncated,
+                            ..Default::default()
+                        });
+                    }
+                }
+                "compaction" => {
+                    let seq = e.opt_int("seq").unwrap_or(0);
+                    let before = e.get("meta").and_then(|m| m.opt_int("before")).unwrap_or(0);
+                    let after = e.get("meta").and_then(|m| m.opt_int("after")).unwrap_or(0);
+                    let mut label = "Compacted conversation".to_string();
+                    if before > 0 && after > 0 {
+                        label = format!(
+                            "Compacted {} -> {} tokens",
+                            fmt_tokens(before),
+                            fmt_tokens(after)
+                        );
+                    }
+                    let summary = one_line(&e.str_or("content", ""));
+                    if !summary.is_empty() {
+                        label = format!("{} · {}", label, summary);
+                    }
+                    items.push(Item {
+                        kind: "compaction".into(),
+                        role: "system".into(),
+                        id: format!("c{}", seq),
+                        seq,
+                        content: label,
+                        ..Default::default()
+                    });
+                }
+                "status" | "error" => {
+                    let outcome = if e.str_or("kind", "") == "error" {
+                        "error"
+                    } else {
+                        ""
+                    };
+                    append_status(&mut items, &e.str_or("content", ""), outcome);
+                }
+                _ => {}
+            }
+        }
+        self.items = items;
+        if !self.busy {
+            self.streaming.clear();
+            self.reasoning.clear();
+        }
+        self.session = Some(v);
+    }
+
+    /// Fold one SSE event into the model.
+    pub fn apply_event(&mut self, v: &Value) {
+        match v.str_or("type", "").as_str() {
+            "delta" => {
+                let text = v.str_or("text", "");
+                self.notice_err = false;
+                self.streaming.push_str(&text);
+                if let Some(last) = self.items.last_mut().filter(|it| it.kind == "assistant") {
+                    last.content.push_str(&text);
+                } else {
+                    self.items.push(Item {
+                        kind: "assistant".into(),
+                        role: "assistant".into(),
+                        content: text,
+                        ..Default::default()
+                    });
+                }
+            }
+            "reasoning" => {
+                let text = v.str_or("text", "");
+                self.notice_err = false;
+                self.reasoning.push_str(&text);
+                if let Some(last) = self.items.last_mut().filter(|it| it.kind == "reasoning") {
+                    last.content.push_str(&text);
+                } else {
+                    self.items.push(Item {
+                        kind: "reasoning".into(),
+                        role: "assistant".into(),
+                        content: text,
+                        ..Default::default()
+                    });
+                }
+            }
+            "tool_call" => {
+                let id = v.str_or("id", "");
+                let name = v.str_or("name", "");
+                let args = v.str_or("arguments", "");
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
+                {
+                    it.args.push_str(&args);
+                    if !name.is_empty() {
+                        it.tool_name = name;
+                    }
+                } else {
+                    self.items.push(Item {
+                        kind: "tool".into(),
+                        role: "tool".into(),
+                        id,
+                        tool_name: name,
+                        args,
+                        running: true,
+                        ..Default::default()
+                    });
+                }
+            }
+            "tool_start" => {
+                let id = v.str_or("id", "");
+                let name = v.str_or("name", "");
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
+                {
+                    it.running = true;
+                    if !name.is_empty() {
+                        it.tool_name = name;
+                    }
+                }
+            }
+            "tool_output" => {
+                let id = v.str_or("id", "");
+                let output = v.str_or("output", "");
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
+                {
+                    it.output = output.clone();
+                    it.content = output;
+                    it.exit = v.opt_int("exit_code");
+                    it.truncated = v.opt_bool("truncated").unwrap_or(false);
+                    it.running = false;
+                }
+            }
+            "message" => {
+                let kind = v.str_or("kind", "");
+                let text = if v.opt_str("text").is_some() {
+                    v.str_or("text", "")
+                } else {
+                    v.str_or("content", "")
+                };
+                if kind == "user" || kind.is_empty() {
+                    let seq = v.opt_int("seq").unwrap_or(0);
+                    if let Some(it) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| it.kind == "user" && it.seq == 0 && it.content == text)
+                    {
+                        it.seq = seq;
+                        it.steer = v.opt_bool("steer").unwrap_or(false);
+                    } else if !text.is_empty() {
+                        self.items.push(Item {
+                            kind: "user".into(),
+                            role: "user".into(),
+                            content: text,
+                            seq,
+                            agent: v.str_or("from", ""),
+                            steer: v.opt_bool("steer").unwrap_or(false),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            "status" => {
+                let raw = if v.opt_str("status").is_some() {
+                    v.str_or("status", "idle")
+                } else {
+                    v.str_or("state", "idle")
+                };
+                self.status = turn_status(&raw);
+                self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
+                if let Some(f) = v.opt_int("fill") {
+                    self.fill = f;
+                }
+                if self.status == "idle" && !self.busy {
+                    self.streaming.clear();
+                    self.reasoning.clear();
+                }
+            }
+            "permission" => {
+                self.permission = Some(v.clone());
+            }
+            "permission_done" => {
+                let id = v.str_or("id", "");
+                let mine = self
+                    .permission
+                    .as_ref()
+                    .and_then(|p| p.opt_str("id"))
+                    .unwrap_or_default();
+                if mine == id || id.is_empty() {
+                    self.permission = None;
+                }
+                let outcome = v.str_or("outcome", &v.str_or("decision", ""));
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| it.kind == "permission")
+                {
+                    it.outcome = outcome;
+                }
+            }
+            "question" => {
+                self.question = Some(v.clone());
+            }
+            "question_done" => {
+                let id = v.str_or("id", "");
+                let mine = self
+                    .question
+                    .as_ref()
+                    .and_then(|q| q.opt_str("id"))
+                    .unwrap_or_default();
+                if mine == id || id.is_empty() {
+                    self.question = None;
+                }
+            }
+            "usage" => {
+                if let Some(fill) = v.opt_int("fill") {
+                    self.fill = fill;
+                } else if let Some(p) = v.opt_int("prompt") {
+                    let c = v.opt_int("completion").unwrap_or(0);
+                    self.fill = p + c;
+                }
+                if let Some(n) = v.opt_int("n_ctx") {
+                    self.n_ctx = n;
+                }
+            }
+            "done" => {
+                self.busy = false;
+                self.status = "idle".into();
+                self.answer_now = false;
+                if self.notice_err {
+                    self.notice = None;
+                    self.notice_err = false;
+                }
+                if let Some(f) = v.opt_int("fill") {
+                    self.fill = f;
+                }
+                let mode_lc = self.mode().to_lowercase();
+                let model = if v.opt_str("model").is_some() {
+                    v.str_or("model", "")
+                } else {
+                    self.model_name()
+                };
+                let ms = v.opt_int("ms").unwrap_or(0);
+                let rate = v.opt_float("tok_per_s").unwrap_or(0.0);
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .take_while(|it| it.kind != "user")
+                    .find(|it| it.kind == "assistant")
+                {
+                    it.footer = Some(TurnFooter {
+                        mode: mode_lc.clone(),
+                        model,
+                        ms,
+                        tok_per_s: rate,
+                        at: "now".into(),
+                    });
+                }
+                self.streaming.clear();
+                self.reasoning.clear();
+            }
+            "compacted" => {
+                let before = v.opt_int("before").unwrap_or(0);
+                let after = v.opt_int("after").unwrap_or(0);
+                let mut label = "Compacted conversation".to_string();
+                if before > 0 && after > 0 {
+                    label = format!(
+                        "Compacted {} -> {} tokens",
+                        fmt_tokens(before),
+                        fmt_tokens(after)
+                    );
+                }
+                let summary = one_line(&v.str_or("summary", ""));
+                if !summary.is_empty() {
+                    label = format!("{} · {}", label, summary);
+                }
+                self.items.push(Item {
+                    kind: "compaction".into(),
+                    role: "system".into(),
+                    content: label,
+                    ..Default::default()
+                });
+            }
+            "status_entry" => {
+                let text = if v.opt_str("content").is_some() {
+                    v.str_or("content", "")
+                } else {
+                    v.str_or("text", "")
+                };
+                append_status(&mut self.items, &text, "");
+            }
+            "error" => {
+                self.notice = Some(v.str_or("message", ""));
+                self.notice_err = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        let byte_pos = self.byte_pos();
+        self.input.insert_str(byte_pos, text);
+        self.cursor += text.chars().count();
+    }
+
+    fn byte_pos(&self) -> usize {
+        self.input
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input.len())
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.byte_pos();
+        let prev = self.input[..end]
+            .char_indices()
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.input.replace_range(prev..end, "");
+        self.cursor -= 1;
+    }
+
+    pub fn delete(&mut self) {
+        let start = self.byte_pos();
+        if start >= self.input.len() {
+            return;
+        }
+        let ch = self.input[start..].chars().next().unwrap();
+        let end = start + ch.len_utf8();
+        self.input.replace_range(start..end, "");
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        let n = self.input.chars().count() as isize;
+        let next = (self.cursor as isize + delta).clamp(0, n);
+        self.cursor = next as usize;
+    }
+
+    pub fn delete_word_back(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut i = self.cursor;
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        let from = self.char_byte(&chars, i);
+        let to = self.char_byte(&chars, self.cursor);
+        self.input.replace_range(from..to, "");
+        self.cursor = i;
+    }
+
+    fn char_byte(&self, chars: &[char], idx: usize) -> usize {
+        chars.iter().take(idx).map(|c| c.len_utf8()).sum()
+    }
+
+    pub fn title(&self) -> String {
+        if let Some(t) = self
+            .session
+            .as_ref()
+            .map(|s| s.str_or("title", ""))
+            .filter(|t| !t.is_empty())
+        {
+            return t;
+        }
+        if let Some(u) = self.items.iter().find(|it| it.kind == "user") {
+            let text = one_line(&u.content);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        "New session".to_string()
+    }
+
+    fn model_name_for(&self, session: &Value) -> String {
+        let sm = session.str_or("model", "");
+        if !sm.is_empty() {
+            return sm;
+        }
+        let id = self.state.str_or("agent", "");
+        if let Some(a) = self
+            .state
+            .get("agents")
+            .and_then(|a| a.as_arr())
+            .and_then(|a| a.iter().find(|a| a.str_or("id", "") == id))
+        {
+            let m = a.str_or("model", "");
+            if !m.is_empty() {
+                return m;
+            }
+        }
+        self.state
+            .get("build")
+            .and_then(|m| m.str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    pub fn mode(&self) -> String {
+        let m = self
+            .session
+            .as_ref()
+            .map(|s| s.str_or("mode", "execute"))
+            .unwrap_or_else(|| "execute".into());
+        if m == "plan" {
+            "PLAN".into()
+        } else {
+            "EXECUTE".into()
+        }
+    }
+
+    pub fn permissions(&self) -> String {
+        let c = self
+            .state
+            .get("config")
+            .cloned()
+            .unwrap_or(json::Value::Null);
+        const DEFAULT_MODE: &str = "ask";
+        c.str_or("permissions", DEFAULT_MODE)
+    }
+
+    pub fn agent_name(&self) -> String {
+        let id = self.state.str_or("agent", "");
+        let agents = self
+            .state
+            .get("agents")
+            .and_then(|a| a.as_arr())
+            .unwrap_or(&[]);
+        for a in agents {
+            if a.str_or("id", "") == id {
+                return a.str_or("name", "");
+            }
+        }
+        String::new()
+    }
+
+    pub fn model_name(&self) -> String {
+        if let Some(s) = &self.session {
+            return self.model_name_for(s);
+        }
+        self.model_name_for(&Value::Null)
+    }
+
+    pub fn project_name(&self) -> String {
+        if self.project.is_empty() {
+            return String::new();
+        }
+        std::path::Path::new(&self.project)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.project.clone())
+    }
+}
+
+fn turn_status(s: &str) -> String {
+    match s {
+        "preflight" => "thinking".into(),
+        "deciding" => "waiting".into(),
+        "executing" => "running".into(),
+        "final" => "streaming".into(),
+        "stopped" | "failed" | "" => "idle".into(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_attachments(e: &Value) -> Vec<AttachmentView> {
+    e.get("attachments")
+        .and_then(|a| a.as_arr())
+        .map(|a| {
+            a.iter()
+                .map(|x| AttachmentView {
+                    path: x.str_or("path", ""),
+                    kind: x.str_or("kind", ""),
+                    refused: x.str_or("refused", ""),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn meta_bool(e: &Value, key: &str) -> bool {
+    e.get("meta")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.bool())
+        .unwrap_or(false)
+}
+
+fn turn_footer(e: &Value, mode: &str, fallback_model: &str) -> Option<TurnFooter> {
+    let u = e.get("usage")?;
+    let ms = u.opt_int("total_ms").unwrap_or(0);
+    let rate = u.opt_float("per_second").unwrap_or(0.0);
+    if ms == 0 && rate == 0.0 {
+        return None;
+    }
+    let mut model = u.str_or("model", "");
+    if model.is_empty() {
+        model = fallback_model.to_string();
+    }
+    Some(TurnFooter {
+        mode: if mode.is_empty() {
+            "execute".into()
+        } else {
+            mode.to_string()
+        },
+        model,
+        ms,
+        tok_per_s: rate,
+        at: e.str_or("at", ""),
+    })
+}
+
+fn append_status(items: &mut Vec<Item>, text: &str, outcome: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = items
+        .last_mut()
+        .filter(|it| it.kind == "status" && it.content == text && it.outcome == outcome)
+    {
+        if last.repeat < 2 {
+            last.repeat = 2;
+        } else {
+            last.repeat += 1;
+        }
+        return;
+    }
+    items.push(Item {
+        kind: "status".into(),
+        role: "system".into(),
+        content: text.to_string(),
+        outcome: outcome.to_string(),
+        repeat: 1,
+        ..Default::default()
+    });
+}
+
+fn fmt_tokens(n: i64) -> String {
+    if n >= 1000 {
+        format!("{:.1}K", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folds_snapshot_into_rich_items() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.state = json::parse(
+            r#"{"agent":"a1","agents":[{"id":"a1","name":"gyro","model":"m1"}],"config":{"permissions":"full","compact_at":0.8}}"#,
+        )
+        .unwrap();
+        let snap = json::parse(
+            r#"{
+              "id":"s1","project":"/tmp/p","title":"Faaala mestre","state":"final",
+              "fill":36800,"n_ctx":460000,
+              "entries":[
+                {"seq":1,"kind":"user","content":"Fala mestre","attachments":[{"path":"/tmp/image.png","kind":"image"}]},
+                {"seq":2,"kind":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},
+                {"seq":3,"kind":"tool","content":"a.txt","tool_call_id":"c1","tool_name":"bash","exit_code":0,"permission":{"id":"p1","tool":"bash","command":"ls","decision":"once"}},
+                {"seq":4,"kind":"assistant","content":"Pronto","reasoning":"pensando","usage":{"total_ms":5000,"per_second":12.5},"at":"2026-12-20T20:00:00Z"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        assert_eq!(m.title(), "Faaala mestre");
+        assert_eq!(m.status, "streaming");
+        assert!(m.busy);
+        assert_eq!(m.agent_name(), "gyro");
+        assert_eq!(m.model_name(), "m1");
+        let kinds: Vec<&str> = m.items.iter().map(|i| i.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec!["user", "tool", "permission", "reasoning", "assistant"]
+        );
+        assert_eq!(m.items[1].tool_name, "bash");
+        assert_eq!(m.items[1].output, "a.txt");
+        assert!(!m.items[1].running);
+        assert_eq!(m.items[2].outcome, "once");
+        let footer = m.items[4].footer.as_ref().unwrap();
+        assert_eq!(footer.model, "m1");
+        assert_eq!(footer.ms, 5000);
+        assert!((footer.tok_per_s - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn folds_stream_events_like_ronto() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.apply_event(&json::parse(r#"{"type":"reasoning","text":"hmm"}"#).unwrap());
+        m.apply_event(&json::parse(r#"{"type":"delta","text":"ola"}"#).unwrap());
+        assert_eq!(m.items.len(), 2);
+        assert_eq!(m.items[0].kind, "reasoning");
+        assert_eq!(m.items[1].kind, "assistant");
+        assert_eq!(m.items[1].content, "ola");
+        m.apply_event(&json::parse(r#"{"type":"delta","text":" mundo"}"#).unwrap());
+        assert_eq!(m.items[1].content, "ola mundo");
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","id":"c1","name":"read","arguments":"{\"path\":"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 3);
+        assert!(m.items[2].running);
+        m.apply_event(
+            &json::parse(r#"{"type":"tool_call","id":"c1","arguments":"\"a.txt\"}"}"#).unwrap(),
+        );
+        assert_eq!(m.items[2].args, "{\"path\":\"a.txt\"}");
+        m.apply_event(&json::parse(r#"{"type":"done","status":"idle","fill":100}"#).unwrap());
+        assert!(!m.busy);
+        assert_eq!(m.status, "idle");
+        assert_eq!(m.fill, 100);
+    }
+}

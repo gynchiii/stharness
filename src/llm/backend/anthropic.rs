@@ -31,7 +31,11 @@ pub fn models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
             out.push(Model {
                 id,
                 ctx_hint: hint,
-                ctx_source: if hint > 0 { "max_input_tokens".into() } else { String::new() },
+                ctx_source: if hint > 0 {
+                    "max_input_tokens".into()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             });
         }
@@ -50,7 +54,11 @@ pub fn detect(c: &Client, cancel: &Cancel) -> Result<Info, ApiError> {
     let list = models(c, cancel)?;
     Ok(Info {
         mode: MODE_LIST.into(),
-        model: if list.len() == 1 { list[0].id.clone() } else { String::new() },
+        model: if list.len() == 1 {
+            list[0].id.clone()
+        } else {
+            String::new()
+        },
         n_ctx: if list.len() == 1 { list[0].ctx_hint } else { 0 },
     })
 }
@@ -60,7 +68,11 @@ pub fn prepare(c: &Client, model: &str, cancel: &Cancel) -> Result<Ready, ApiErr
     match list.iter().find(|m| m.id == model) {
         Some(m) => Ok(Ready {
             n_ctx: m.ctx_hint,
-            source: if m.ctx_hint > 0 { m.ctx_source.clone() } else { String::new() },
+            source: if m.ctx_hint > 0 {
+                m.ctx_source.clone()
+            } else {
+                String::new()
+            },
             caps: Caps::known_default(),
             features: Features::default(),
         }),
@@ -101,7 +113,10 @@ fn body(req: &ChatRequest) -> Value {
                     ]));
                 }
                 if !blocks.is_empty() {
-                    messages.push(obj(vec![("role", s("assistant")), ("content", Value::Arr(blocks))]));
+                    messages.push(obj(vec![
+                        ("role", s("assistant")),
+                        ("content", Value::Arr(blocks)),
+                    ]));
                 }
             }
             "tool" => {
@@ -124,7 +139,14 @@ fn body(req: &ChatRequest) -> Value {
     }
     let mut fields = vec![
         ("model", s(&req.model)),
-        ("max_tokens", Value::Int(if req.max_tokens > 0 { req.max_tokens } else { 4096 })),
+        (
+            "max_tokens",
+            Value::Int(if req.max_tokens > 0 {
+                req.max_tokens
+            } else {
+                4096
+            }),
+        ),
         ("messages", Value::Arr(messages)),
         ("stream", Value::Bool(true)),
     ];
@@ -162,15 +184,23 @@ pub fn chat(
     let mut hreq = ClientRequest::new("POST", &url);
     hreq.header_timeout = c.first_event;
     hreq.headers = shared::auth_headers(c, &[("anthropic-version", ANTHROPIC_VERSION)]);
-    hreq.headers.push(("Content-Type".into(), "application/json".into()));
+    hreq.headers
+        .push(("Content-Type".into(), "application/json".into()));
     hreq.body = Some(wire.into_bytes());
-    let mut resp =
-        http::send(&hreq).map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
+    let mut resp = http::send(&hreq)
+        .map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
     let status = resp.status();
     if !(200..300).contains(&status) {
         let raw = stream::read_whole(&mut resp, cancel, c.idle, 8192)?;
         let text = String::from_utf8_lossy(&raw).to_string();
-        return Err(classify("chat", &c.base_url, &req.model, status, &text, None));
+        return Err(classify(
+            "chat",
+            &c.base_url,
+            &req.model,
+            status,
+            &text,
+            None,
+        ));
     }
     let mut acc = Acc::default();
     let _ = stream::read_sse(&mut resp, cancel, c.first_event, c.idle, &mut |payload| {

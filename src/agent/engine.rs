@@ -88,6 +88,7 @@ pub struct Engine {
     live: Mutex<HashMap<String, Arc<Live>>>,
     questions: QuestionBoard,
     me: Mutex<Option<Weak<Engine>>>,
+    mcp: Mutex<Option<Arc<crate::mcp::Manager>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,6 +122,7 @@ impl Engine {
             live: Mutex::new(HashMap::new()),
             questions: QuestionBoard::new(),
             me: Mutex::new(None),
+            mcp: Mutex::new(None),
         });
         *arc.me.lock().unwrap() = Some(Arc::downgrade(&arc));
         arc
@@ -128,6 +130,99 @@ impl Engine {
 
     pub fn set_publisher(&self, p: Arc<dyn Publisher>) {
         *self.publisher.lock().unwrap() = Some(p);
+    }
+
+    /// Gives the engine the MCP servers to offer. Called once, before any turn.
+    pub fn set_mcp(&self, m: Arc<crate::mcp::Manager>) {
+        *self.mcp.lock().unwrap() = Some(m);
+    }
+
+    /// The manager set_mcp gave, None when there is none.
+    pub fn mcp(&self) -> Option<Arc<crate::mcp::Manager>> {
+        self.mcp.lock().unwrap().clone()
+    }
+
+    fn mcp_offered(&self, sess: &Session, _cfg: &Config) -> Vec<crate::mcp::manager::Offered> {
+        let Some(m) = self.mcp() else {
+            return Vec::new();
+        };
+        let set = if sess.toolset.is_empty() {
+            config::TOOLSET_FULL
+        } else {
+            sess.toolset.as_str()
+        };
+        if set != config::TOOLSET_FULL && set != config::TOOLSET_CUSTOM {
+            return Vec::new();
+        }
+        let (offered, _notes) = m.tools(&sess.project, Duration::from_secs(30));
+        offered
+    }
+
+    fn tool_defs_for(
+        &self,
+        names: &[String],
+        offered: &[crate::mcp::manager::Offered],
+    ) -> Vec<ToolDef> {
+        let mut defs = tools::schemas::tool_defs(names);
+        for o in offered {
+            if names.iter().any(|n| n == &o.wire) {
+                defs.push(ToolDef {
+                    name: o.wire.clone(),
+                    description: o.description.clone(),
+                    parameters: o.schema.clone(),
+                });
+            }
+        }
+        defs.retain(|d| names.contains(&d.name));
+        defs
+    }
+
+    fn execute_mcp(
+        &self,
+        live: &Arc<Live>,
+        name: &str,
+        args: &Value,
+        cfg: &Config,
+    ) -> std::result::Result<tools::Result_, String> {
+        let Some(m) = self.mcp() else {
+            return Err(format!(
+                "no tool named {}: no MCP server offers it this turn",
+                name
+            ));
+        };
+        let offered = live
+            .mcp_tools
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| o.wire == name)
+            .cloned();
+        let Some(o) = offered else {
+            return Err(format!(
+                "no tool named {}: no MCP server offers it this turn",
+                name
+            ));
+        };
+        let (mode, project) = {
+            let s = live.session.lock().unwrap();
+            (s.mode.clone(), s.project.clone())
+        };
+        if mode == config::WORK_PLAN && !o.read_only {
+            return Err(format!("{} is not available in plan mode", name));
+        }
+        match m.call(&project, &o.server, &o.tool, args, cfg.command_timeout) {
+            Ok(r) => {
+                let (out, cut) =
+                    tools::truncate::truncate(&r.text, cfg.output_limit_bytes as usize);
+                Ok(tools::Result_ {
+                    output: out,
+                    exit_code: None,
+                    truncated: cut,
+                    is_error: r.is_error,
+                })
+            }
+            Err(e) => Err(e.message),
+        }
     }
 
     fn publish(&self, session_id: &str, ev: Value) {
@@ -234,7 +329,6 @@ impl Engine {
             let mut sess = live.session.lock().unwrap().clone();
             let __seq = next_seq(&sess);
             let mut __entry = Entry {
-                
                 kind: "queued".into(),
                 role: "user".into(),
                 content: text.to_string(),
@@ -247,8 +341,14 @@ impl Engine {
             sess.entries.push(__entry);
             *live.session.lock().unwrap() = sess.clone();
             self.sessions.save(&sess)?;
-            self.publish(id, event::status_event(&live.status(), live.state.lock().unwrap().fill));
-            return Ok(Sent { seq: sess.entries.len() as i64, busy: true });
+            self.publish(
+                id,
+                event::status_event(&live.status(), live.state.lock().unwrap().fill),
+            );
+            return Ok(Sent {
+                seq: sess.entries.len() as i64,
+                busy: true,
+            });
         }
         let attachments = self.read_attachments(files);
         let entry = Entry {
@@ -346,7 +446,6 @@ impl Engine {
                 let mut sess = live.session.lock().unwrap();
                 let __seq = next_seq(&sess);
                 let mut __entry = Entry {
-                    
                     kind: "status".into(),
                     role: "system".into(),
                     content: msg.clone(),
@@ -363,7 +462,10 @@ impl Engine {
             drop(st);
             let _ = self.save(live);
             self.publish(id, event::error_event(&msg));
-            self.publish(id, event::done_event(false, &status, live.state.lock().unwrap().fill));
+            self.publish(
+                id,
+                event::done_event(false, &status, live.state.lock().unwrap().fill),
+            );
             return;
         }
         let fill = st.fill;
@@ -426,12 +528,11 @@ impl Engine {
 
             // Absorb a queued message into the running turn.
             let steer = live.take_steer();
-            let (sess_snap, tool_names, messages) = {
+            let (sess_snap, tool_names, messages, offered) = {
                 let mut sess = live.session.lock().unwrap();
                 if let Some(st) = steer {
                     let __seq = next_seq(&sess);
                     let mut __entry = Entry {
-                        
                         kind: "user".into(),
                         role: "user".into(),
                         content: st.text,
@@ -443,16 +544,13 @@ impl Engine {
                     __entry.seq = __seq;
                     sess.entries.push(__entry);
                 }
+                let offered = self.mcp_offered(&sess, &cfg);
                 let names = self.tool_names(&sess, &cfg, &agent);
                 let msgs = self.build_messages(&sess, &cfg, &agent, &names);
-                (sess.clone(), names, msgs)
+                (sess.clone(), names, msgs, offered)
             };
-            let tool_defs = {
-                let mut defs = tools::schemas::tool_defs(&tool_names);
-                // MCP tools would be appended here when configured.
-                defs.retain(|d| tool_names.contains(&d.name));
-                defs
-            };
+            *live.mcp_tools.lock().unwrap() = offered.clone();
+            let tool_defs = self.tool_defs_for(&tool_names, &offered);
 
             self.set_state(live, id, STATE_STREAMING, true);
             last_status = STATE_STREAMING.to_string();
@@ -480,15 +578,14 @@ impl Engine {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let _ = &cancel_flag;
             let turn_started = Instant::now();
-            let mut on_event = |ev: Event| {
-                match ev.kind {
-                    Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
-                    Some(EventKind::Reasoning) => self.publish(id, event::reasoning_event(&ev.text)),
-                    Some(EventKind::ToolCall) => {
-                        self.publish(id, event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments))
-                    }
-                    _ => {}
-                }
+            let mut on_event = |ev: Event| match ev.kind {
+                Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                Some(EventKind::Reasoning) => self.publish(id, event::reasoning_event(&ev.text)),
+                Some(EventKind::ToolCall) => self.publish(
+                    id,
+                    event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
+                ),
+                _ => {}
             };
             let result = back.chat(&req, &cancel, &mut on_event);
             // Check cancel was requested during the stream.
@@ -548,7 +645,9 @@ impl Engine {
                 seq
             };
             self.set_fill(live, id, &usage);
-            self.sessions.save_no_sync(&live.session.lock().unwrap()).ok();
+            self.sessions
+                .save_no_sync(&live.session.lock().unwrap())
+                .ok();
 
             if res.tool_calls.is_empty() {
                 // No tool calls: the turn ended on the reply.
@@ -601,14 +700,7 @@ impl Engine {
                         | "processes"
                 );
                 if is_session_tool {
-                    match self.run_session_tool(
-                        id,
-                        live,
-                        &call.name,
-                        &args,
-                        &cfg,
-                        &agent,
-                    ) {
+                    match self.run_session_tool(id, live, &call.name, &args, &cfg, &agent) {
                         Ok(text) => outcome_text = text,
                         Err(e) => outcome_text = format!("Error: {}", e),
                     }
@@ -632,12 +724,15 @@ impl Engine {
                     let cmd = args.str_or("command", "");
                     let path_arg = args.str_or("path", "");
                     let outside = runner.outside(&path_arg);
-                    let action = self.broker.evaluate(&project, &call.name, &cmd, &path_arg, outside, &mode_eff);
+                    let action = self
+                        .broker
+                        .evaluate(&project, &call.name, &cmd, &path_arg, outside, &mode_eff);
                     let mut decision = perms::Decision {
                         kind: perms::DECIDE_ONCE.into(),
                         ..Default::default()
                     };
-                    let mut perms_req = self.permission_request(&call.name, &args, &project, &project);
+                    let mut perms_req =
+                        self.permission_request(&call.name, &args, &project, &project);
                     perms_req.outside_hint(outside, &runner);
                     if action == perms::ACTION_PROMPT {
                         perms_req.prefix = default_prefix(&call.name, &cmd);
@@ -675,7 +770,12 @@ impl Engine {
                         for (k, v) in &runner.seen.lock().unwrap().clone() {
                             let _ = (k, v);
                         }
-                        match runner.execute(&call.name, &args, &live.cancel) {
+                        let ran = if call.name.starts_with("mcp__") {
+                            self.execute_mcp(live, &call.name, &args, &cfg)
+                        } else {
+                            runner.execute(&call.name, &args, &live.cancel)
+                        };
+                        match ran {
                             Ok(r) => {
                                 outcome_text = r.output;
                                 exit_code = r.exit_code;
@@ -699,7 +799,10 @@ impl Engine {
             }
             // Move undo snapshots onto the live session.
             if !undo_buf.lock().unwrap().is_empty() {
-                live.undo.lock().unwrap().extend(undo_buf.lock().unwrap().drain(..));
+                live.undo
+                    .lock()
+                    .unwrap()
+                    .extend(undo_buf.lock().unwrap().drain(..));
             }
             if refused_after_limit {
                 // One more reply after the budget is spent ends the turn.
@@ -713,7 +816,10 @@ impl Engine {
         }
         // Undo snapshots from the last iteration too.
         if !undo_buf.lock().unwrap().is_empty() {
-            live.undo.lock().unwrap().extend(undo_buf.lock().unwrap().drain(..));
+            live.undo
+                .lock()
+                .unwrap()
+                .extend(undo_buf.lock().unwrap().drain(..));
         }
         Ok(())
     }
@@ -722,7 +828,6 @@ impl Engine {
         let mut sess = live.session.lock().unwrap();
         let __seq = next_seq(&sess);
         let mut __entry = Entry {
-            
             kind: "status".into(),
             role: "assistant".into(),
             usage: Some(usage.clone()),
@@ -772,7 +877,13 @@ impl Engine {
         let _ = self.sessions.save_no_sync(&snapshot);
     }
 
-    fn permission_request(&self, tool: &str, args: &Value, project: &str, session_id: &str) -> PermRequest {
+    fn permission_request(
+        &self,
+        tool: &str,
+        args: &Value,
+        project: &str,
+        session_id: &str,
+    ) -> PermRequest {
         let mut r = PermRequest {
             session_id: session_id.to_string(),
             project: project.to_string(),
@@ -800,12 +911,7 @@ impl Engine {
             .spill_dir(&sess.id)
             .to_string_lossy()
             .to_string();
-        r.hidden = self
-            .cfg
-            .paths()
-            .home
-            .to_string_lossy()
-            .to_string();
+        r.hidden = self.cfg.paths().home.to_string_lossy().to_string();
         r
     }
 
@@ -849,12 +955,24 @@ impl Engine {
             out.push("write_plan".to_string());
             out.push("exit_plan_mode".to_string());
         }
+        for o in self.mcp_offered(sess, cfg) {
+            if !out.contains(&o.wire) {
+                out.push(o.wire);
+            }
+        }
         out
     }
 
-    fn build_messages(&self, sess: &Session, cfg: &Config, agent: &config::Agent, tool_names: &[String]) -> Vec<Message> {
+    fn build_messages(
+        &self,
+        sess: &Session,
+        cfg: &Config,
+        agent: &config::Agent,
+        tool_names: &[String],
+    ) -> Vec<Message> {
         let paths = self.cfg.paths();
-        let global_rules = std::fs::read_to_string(paths.home.join("AGENTS.md")).unwrap_or_default();
+        let global_rules =
+            std::fs::read_to_string(paths.home.join("AGENTS.md")).unwrap_or_default();
         let rules_name = "AGENTS.md";
         let rules = std::fs::read_to_string(std::path::Path::new(&sess.project).join(rules_name))
             .unwrap_or_default();
@@ -895,7 +1013,16 @@ impl Engine {
             rules_name: rules_name.to_string(),
             tools: tool_names.to_vec(),
             not_all_tools: sess.toolset != config::TOOLSET_FULL,
-            mcp_servers: Vec::new(),
+            mcp_servers: {
+                let offered = self.mcp_offered(sess, cfg);
+                let mut names: Vec<String> = Vec::new();
+                for o in offered {
+                    if names.last().map(|x| x != &o.server).unwrap_or(true) {
+                        names.push(o.server);
+                    }
+                }
+                names
+            },
         };
         let mut out = vec![Message::text("system", &prompts::system(&sv))];
         for e in &sess.entries {
@@ -916,7 +1043,11 @@ impl Engine {
                     out.push(Message::text("user", &text));
                 }
                 "assistant" => {
-                    out.push(Message::assistant(&e.content, &e.reasoning, e.tool_calls.clone()));
+                    out.push(Message::assistant(
+                        &e.content,
+                        &e.reasoning,
+                        e.tool_calls.clone(),
+                    ));
                 }
                 "tool" => {
                     let mut text = e.content.clone();
@@ -1035,7 +1166,13 @@ impl Engine {
                     (draft.title.clone(), rendered, execution)
                 };
                 self.publish(id, json::obj(vec![("type", json::s("compacted"))]));
-                self.publish(id, json::obj(vec![("type", json::s("mode")), ("mode", json::s("execute"))]));
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("mode")),
+                        ("mode", json::s("execute")),
+                    ]),
+                );
                 Ok(prompts::plan_approved(&title, &text, exec))
             }
             "ask_user_question" => {
@@ -1075,7 +1212,10 @@ impl Engine {
                     return Err(format!("No agent named {}", target));
                 };
                 if !ta.enabled || !agent.calls.contains(&ta.id) {
-                    return Err(format!("Agent {} cannot be reached from {}", target, agent.name));
+                    return Err(format!(
+                        "Agent {} cannot be reached from {}",
+                        target, agent.name
+                    ));
                 }
                 let child = Session {
                     id: store::new_id(),
@@ -1091,11 +1231,17 @@ impl Engine {
                 };
                 self.sessions.save(&child).map_err(|e| e.to_string())?;
                 let child_live = Arc::new(Live::new(child.clone()));
-                self.live.lock().unwrap().insert(child.id.clone(), child_live.clone());
+                self.live
+                    .lock()
+                    .unwrap()
+                    .insert(child.id.clone(), child_live.clone());
                 // Run the child turn synchronously on the caller's thread.
                 self.start_child_turn(&child.id, &child_live, &ta, &task);
                 if wait {
-                    Ok(prompts::subagent_result(&ta.name, &self.child_result(&child.id)))
+                    Ok(prompts::subagent_result(
+                        &ta.name,
+                        &self.child_result(&child.id),
+                    ))
                 } else {
                     Ok(format!("Started {} as {}", ta.name, child.id))
                 }
@@ -1109,7 +1255,11 @@ impl Engine {
                 let sender = live.session.lock().unwrap().clone();
                 let engine = self;
                 if self.live_for(&to).is_ok() {
-                    let _ = engine.send(&to, &prompts::message(&sender.agent, &sender.id, &text), &[]);
+                    let _ = engine.send(
+                        &to,
+                        &prompts::message(&sender.agent, &sender.id, &text),
+                        &[],
+                    );
                     Ok(format!("Sent to {}", to))
                 } else {
                     Err(format!("No session with handle {}", to))
@@ -1125,7 +1275,6 @@ impl Engine {
             let mut sess = live.session.lock().unwrap();
             let __seq = next_seq(&sess);
             let mut __entry = Entry {
-                
                 kind: "user".into(),
                 role: "user".into(),
                 content: task.to_string(),
@@ -1143,13 +1292,18 @@ impl Engine {
         let back = backend::make(client);
         let runner = self.runner_for(live, &cfg);
         for _ in 0..8 {
-            let (names, msgs) = {
+            let (names, msgs, offered) = {
                 let sess = live.session.lock().unwrap();
+                let offered = self.mcp_offered(&sess, &cfg);
                 let names = self.tool_names(&sess, &cfg, agent);
-                (names.clone(), self.build_messages(&sess, &cfg, agent, &names))
+                (
+                    names.clone(),
+                    self.build_messages(&sess, &cfg, agent, &names),
+                    offered,
+                )
             };
-            let mut defs = tools::schemas::tool_defs(&names);
-            defs.retain(|d| names.contains(&d.name));
+            *live.mcp_tools.lock().unwrap() = offered.clone();
+            let defs = self.tool_defs_for(&names, &offered);
             let req = ChatRequest {
                 model: agent.model.clone(),
                 messages: msgs,
@@ -1174,7 +1328,6 @@ impl Engine {
             let mut sess = live.session.lock().unwrap();
             let __seq = next_seq(&sess);
             let mut __entry = Entry {
-                
                 kind: "assistant".into(),
                 role: "assistant".into(),
                 content: res.content.clone(),
@@ -1200,7 +1353,6 @@ impl Engine {
                 let mut sess = live.session.lock().unwrap();
                 let __seq = next_seq(&sess);
                 let mut __entry = Entry {
-                    
                     kind: "tool".into(),
                     role: "tool".into(),
                     content: out,
@@ -1377,7 +1529,9 @@ impl Engine {
             let Some(idx) = sess.entries.iter().position(|e| e.seq == seq) else {
                 return Err("No message with that seq".into());
             };
-            let new_text = text.clone().unwrap_or_else(|| sess.entries[idx].content.clone());
+            let new_text = text
+                .clone()
+                .unwrap_or_else(|| sess.entries[idx].content.clone());
             // Drop everything from this message onwards, then send it again.
             sess.entries.truncate(idx);
             new_text
@@ -1404,15 +1558,23 @@ impl Engine {
             }
         }
         if restored > 0 {
-            self.publish(id, json::obj(vec![
-                ("type", json::s("changed")),
-                ("undo", json::Value::Int(restored)),
-            ]));
+            self.publish(
+                id,
+                json::obj(vec![
+                    ("type", json::s("changed")),
+                    ("undo", json::Value::Int(restored)),
+                ]),
+            );
         }
         Ok(restored)
     }
 
-    pub fn answer_question(&self, session_id: &str, question_id: &str, text: &str) -> CrateResult<()> {
+    pub fn answer_question(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        text: &str,
+    ) -> CrateResult<()> {
         if self.questions.answer(question_id, text) {
             Ok(())
         } else {

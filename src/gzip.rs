@@ -38,7 +38,11 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Inflate a raw deflate stream.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut r = BitReader { data, pos: 0, bit: 0 };
+    let mut r = BitReader {
+        data,
+        pos: 0,
+        bit: 0,
+    };
     let mut out: Vec<u8> = Vec::new();
     loop {
         let last = r.bits(1)?;
@@ -211,7 +215,9 @@ fn dynamic_tables(r: &mut BitReader) -> Result<(Huffman, Huffman), String> {
     let hlit = r.bits(5)? as usize + 257;
     let hdist = r.bits(5)? as usize + 1;
     let hclen = r.bits(4)? as usize + 4;
-    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let order = [
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
     let mut cl = vec![0u8; 19];
     for i in 0..hclen {
         cl[order[i]] = r.bits(3)? as u8;
@@ -309,8 +315,9 @@ mod tests {
     #[test]
     fn inflates_a_fixed_huffman_member() {
         let raw = [
-            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9,
-            0x57, 0xc8, 0xc0, 0x4e, 0x72, 0x01, 0x00, 0x68, 0x02, 0x31, 0x66, 0x1e, 0x00, 0x00, 0x00,
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xcb, 0x48, 0xcd, 0xc9,
+            0xc9, 0x57, 0xc8, 0xc0, 0x4e, 0x72, 0x01, 0x00, 0x68, 0x02, 0x31, 0x66, 0x1e, 0x00,
+            0x00, 0x00,
         ];
         let out = gunzip(&raw).unwrap();
         assert_eq!(out, b"hello hello hello hello hello\n");

@@ -79,10 +79,7 @@ pub fn build(
             key: key.to_string(),
             timeout,
         })),
-        NAME_SEARXNG => Some(Box::new(crate::search::searxng::SearXNG {
-            base,
-            timeout,
-        })),
+        NAME_SEARXNG => Some(Box::new(crate::search::searxng::SearXNG { base, timeout })),
         _ => None,
     }
 }

@@ -61,12 +61,21 @@ impl Paths {
     /// alone, mode included.
     pub fn ensure_dirs(&self) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt;
-        for d in [&self.home, &self.sessions, &self.files, &self.uploads, &self.log] {
+        for d in [
+            &self.home,
+            &self.sessions,
+            &self.files,
+            &self.uploads,
+            &self.log,
+        ] {
             let mut b = std::fs::DirBuilder::new();
             b.mode(0o700);
             if let Err(e) = b.create(d) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(format!("Create {}: check the permissions on its parent", d.display()));
+                    return Err(format!(
+                        "Create {}: check the permissions on its parent",
+                        d.display()
+                    ));
                 }
             }
         }

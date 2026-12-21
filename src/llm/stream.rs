@@ -2,8 +2,8 @@
 //! counted and skipped; it never ends the stream.
 
 use crate::http::ClientResponse;
-use crate::llm::types::{ApiError, Cancel};
 use crate::llm::types::*;
+use crate::llm::types::{ApiError, Cancel};
 
 const MAX_FRAME_BYTES: usize = 1 << 20;
 
@@ -123,9 +123,7 @@ fn process_line(
             *has_data = false;
             *skipping = true;
         }
-    } else if line.starts_with(b"event:")
-        || line.starts_with(b"id:")
-        || line.starts_with(b"retry:")
+    } else if line.starts_with(b"event:") || line.starts_with(b"id:") || line.starts_with(b"retry:")
     {
         // Named fields this parser does not use.
     } else {
@@ -159,7 +157,9 @@ pub fn read_whole(
 }
 
 pub fn parse_usage(v: &crate::json::Value) -> Option<CapturedUsage> {
-    let prompt = v.opt_int("prompt_tokens").or_else(|| v.opt_int("input_tokens"))?;
+    let prompt = v
+        .opt_int("prompt_tokens")
+        .or_else(|| v.opt_int("input_tokens"))?;
     let completion = v
         .opt_int("completion_tokens")
         .or_else(|| v.opt_int("output_tokens"))

@@ -1,0 +1,92 @@
+# Stharness terminal UI
+
+`stharness` runs a terminal-first coding agent from a shell or a tmux pane.
+The TUI speaks the local daemon's HTTP API and SSE stream, reads nothing from
+session files directly, and adds no TUI framework beyond libc termios.
+
+## Launch
+
+```sh
+stharness                     # opens the TUI in the current directory
+stharness /path/to/repo       # opens the TUI in /path/to/repo
+stharness --session <id>      # attaches to a specific session
+stharness --home /path/state  # uses a custom state directory
+```
+
+## Interface
+
+- **Empty screen.** Centered split-axis `st` emblem in the NEKOPARA palette,
+  the `S T H A R N E S S` wordmark with the `HARNESS` badge, active agent,
+  model, version and the dashed composer box labelled `STHARNESS` at its top
+  right. Bottom footer shows the short project path and the primary shortcuts.
+- **Header and footer.** Compact title bar with `◆` title, branch/MCP status,
+  verbosity pill and permission policy (`IDGAF` for full auto); a thin rule
+  underneath. The composer's bottom line shows mode, model, reasoning effort
+  and the right-aligned context meter.
+- **Transcript.** Shaded thought rows and tool cards (command plus up to eight
+  output lines with `… N more lines`), framed user cards, markdown assistant
+  replies (fenced code blocks, headings, lists, inline code and emphasis),
+  per-turn completion telemetry and a bottom-anchored scroll window.
+- **Command palette.** `Ctrl+X` opens the grouped modal (Session, Model &
+  agent, Workspace & git, Harness settings, Appearance & system) with a filter
+  prompt, right-aligned shortcut badges, active-row highlight and `N/30`
+  overflow counter.
+- **Pinned dock.** Waiting permission and question cards stay pinned above the
+  composer: `y` Allow once, `a` Allow always, `d` Deny; `1`..`9` pick a
+  numbered question option.
+
+## Keybindings
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Send the message, run a slash command, or confirm a waiting card |
+| `Shift+Enter` | Insert a newline |
+| `Left`, `Right`, `Home`, `End` | Move the cursor inside the input |
+| `Backspace`, `Delete`, `Ctrl+W`, `Ctrl+U` | Edit the input |
+| `Up`, `Down`, `PageUp`, `PageDown`, wheel | Scroll the transcript |
+| `Shift+Tab`, `/mode` | Toggle Execute and Plan modes |
+| `Tab` | Complete the highlighted slash command or `@file` mention |
+| `Ctrl+N` | Start a new session |
+| `Ctrl+X` | Open the grouped command palette |
+| `Ctrl+S` | Switch session |
+| `Ctrl+G` | Open the Git status, diff and log viewer |
+| `Ctrl+T` | Activity drawer (todos, subagents, shells) |
+| `Ctrl+E` | Reasoning effort picker |
+| `Ctrl+C` (twice) | Confirm and quit the TUI |
+| `Esc` (twice while busy) | Confirm and stop the running turn |
+| `Esc` | Dismiss a notice or close a modal |
+
+## Slash commands
+
+| Command | Action |
+| --- | --- |
+| `/new`, `/sessions`, `/rename <title>` | Create, switch, rename sessions |
+| `/mode`, `/effort [level]`, `/perm [mode]` | Work mode, reasoning effort and permission policy |
+| `/stop`, `/compact`, `/undo`, `/resend` | Manage the running turn and its files |
+| `/context`, `/status` | Context fill, model, agent and policy summary |
+| `/diff`, `/git <action>`, `/log`, `/branches` | Git status/diff viewer, actions and history |
+| `/mcp` | Inspect MCP servers; Enter toggles, `t` tests a server |
+| `/memory`, `/allowlist` | Remembered notes and allowed command prefixes |
+| `/project [folder]`, `/agent` | Switch project or active agent |
+| `/theme [name]`, `/theme-export` | Pick a theme or export the active one |
+| `/update`, `/help`, `/quit` | Check updates, show keybindings or exit |
+
+Git viewer keys: `r` refresh, `i` initialize the repository, `↑↓`/`PgUp`/`PgDn`
+scroll, `Esc` close. Composer drafts are saved per session in
+`~/.stharness/tui-drafts.json`. Typing `/` opens the inline command menu with
+Tab completion; typing `@name` ranks project files and folders and Tab inserts
+`@relative/path`, which is sent as an attachment.
+
+## Themes
+
+Nine 24-bit TrueColor themes ship built in:
+
+`stharness` (default, NEKOPARA), `quecto`, `basalt`, `cyberdeck`, `ghost`,
+`amber-crt`, `tokyo-night`, `synth-slate`, `catppuccin`.
+
+Drop any `.json` file into `~/.stharness/themes/` to add or override a theme;
+omitted fields inherit from the default. `/theme-export` writes a complete
+starting template.
+
+Custom ASCII art placed in `~/.stharness/tui-banner.txt` is supported by the
+banner loader.

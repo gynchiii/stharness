@@ -5,6 +5,6 @@ pub mod files;
 pub mod store;
 pub mod uploads;
 
-pub use files::Files;
+pub use files::{open_files, Files};
 pub use store::*;
-pub use uploads::Uploads;
+pub use uploads::{open_uploads, Uploads};

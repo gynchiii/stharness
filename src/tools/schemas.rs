@@ -57,7 +57,10 @@ fn one(name: &str) -> Option<ToolDef> {
                 vec![
                     ("pattern", str_prop("Text to look for, or * to list files")),
                     ("name", str_prop("File name pattern, such as *.rs")),
-                    ("path", str_prop("Folder or file to search, default the project root")),
+                    (
+                        "path",
+                        str_prop("Folder or file to search, default the project root"),
+                    ),
                 ],
                 vec![],
             ),
@@ -100,7 +103,10 @@ fn one(name: &str) -> Option<ToolDef> {
                 vec![
                     ("query", str_prop("What to look for")),
                     ("hits", int_prop("How many results to ask for")),
-                    ("full", bool_prop("Ask for whole pages rather than excerpts")),
+                    (
+                        "full",
+                        bool_prop("Ask for whole pages rather than excerpts"),
+                    ),
                     ("since", str_prop("Oldest allowed date, YYYY-MM-DD")),
                 ],
                 vec!["query"],
@@ -171,7 +177,10 @@ fn one(name: &str) -> Option<ToolDef> {
             params(
                 vec![
                     ("question", str_prop("The question to ask")),
-                    ("options", obj(vec![("type", s("array")), ("items", str_prop("An option"))])),
+                    (
+                        "options",
+                        obj(vec![("type", s("array")), ("items", str_prop("An option"))]),
+                    ),
                 ],
                 vec!["question"],
             ),
@@ -197,24 +206,48 @@ fn one(name: &str) -> Option<ToolDef> {
                 vec!["to", "text"],
             ),
         ),
-        "exit_plan_mode" => (
-            prompts::tool_exit_plan_mode(),
-            params(vec![], vec![]),
-        ),
+        "exit_plan_mode" => (prompts::tool_exit_plan_mode(), params(vec![], vec![])),
         "write_plan" => (
             prompts::tool_write_plan(),
             params(
                 vec![
                     ("title", str_prop("Plan title")),
                     ("goal", str_prop("The goal and approach")),
-                    ("code", obj(vec![("type", s("array")), ("items", str_prop("A change"))])),
-                    ("tests", obj(vec![("type", s("array")), ("items", str_prop("A test"))])),
-                    ("steps", obj(vec![("type", s("array")), ("items", str_prop("A step"))])),
-                    ("validation", obj(vec![("type", s("array")), ("items", str_prop("A command"))])),
+                    (
+                        "code",
+                        obj(vec![("type", s("array")), ("items", str_prop("A change"))]),
+                    ),
+                    (
+                        "tests",
+                        obj(vec![("type", s("array")), ("items", str_prop("A test"))]),
+                    ),
+                    (
+                        "steps",
+                        obj(vec![("type", s("array")), ("items", str_prop("A step"))]),
+                    ),
+                    (
+                        "validation",
+                        obj(vec![("type", s("array")), ("items", str_prop("A command"))]),
+                    ),
                     ("migration", str_prop("Migration")),
-                    ("risks", obj(vec![("type", s("array")), ("items", str_prop("A risk"))])),
-                    ("execution", obj(vec![("type", s("array")), ("items", str_prop("An agent entry"))])),
-                    ("open", obj(vec![("type", s("array")), ("items", str_prop("An open question"))])),
+                    (
+                        "risks",
+                        obj(vec![("type", s("array")), ("items", str_prop("A risk"))]),
+                    ),
+                    (
+                        "execution",
+                        obj(vec![
+                            ("type", s("array")),
+                            ("items", str_prop("An agent entry")),
+                        ]),
+                    ),
+                    (
+                        "open",
+                        obj(vec![
+                            ("type", s("array")),
+                            ("items", str_prop("An open question")),
+                        ]),
+                    ),
                     ("preview", str_prop("Optional HTML preview")),
                 ],
                 vec!["title", "goal"],

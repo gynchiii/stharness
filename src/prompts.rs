@@ -94,7 +94,11 @@ pub struct SystemVars {
 }
 
 pub fn date_change(date: &str) -> String {
-    trim_end_ws(&render("date_change", DATE_CHANGE, &Context::new().s("Date", date)))
+    trim_end_ws(&render(
+        "date_change",
+        DATE_CHANGE,
+        &Context::new().s("Date", date),
+    ))
 }
 
 /// The shared head around the body. Plan rules arrive in the message sent in
@@ -173,7 +177,10 @@ pub fn plan(v: &PlanVars) -> String {
 }
 
 pub fn plan_continue(left: i64, total: i64, next: &str) -> String {
-    let ctx = Context::new().n("Left", left).n("Total", total).s("Next", next);
+    let ctx = Context::new()
+        .n("Left", left)
+        .n("Total", total)
+        .s("Next", next);
     trim_end_ws(&render("plan_continue", PLAN_CONTINUE, &ctx))
 }
 
@@ -186,7 +193,11 @@ pub fn plan_approved(title: &str, plan_text: &str, execution: bool) -> String {
 }
 
 pub fn plan_carried(plan_text: &str) -> String {
-    trim_end_ws(&render("plan_carried", PLAN_CARRIED, &Context::new().s("Plan", plan_text)))
+    trim_end_ws(&render(
+        "plan_carried",
+        PLAN_CARRIED,
+        &Context::new().s("Plan", plan_text),
+    ))
 }
 
 pub fn mode_plan(can_ask: bool, question: bool, can_search: bool, slots: usize) -> String {
@@ -240,11 +251,18 @@ pub fn denial(reason: &str) -> String {
 }
 
 pub fn todo_note(next: &str) -> String {
-    trim_end_ws(&render("todo_note", TODO_NOTE, &Context::new().s("Next", next)))
+    trim_end_ws(&render(
+        "todo_note",
+        TODO_NOTE,
+        &Context::new().s("Next", next),
+    ))
 }
 
 pub fn repeat(tool: &str, count: i64, firm: bool) -> String {
-    let ctx = Context::new().s("Tool", tool).n("Count", count).b("Firm", firm);
+    let ctx = Context::new()
+        .s("Tool", tool)
+        .n("Count", count)
+        .b("Firm", firm);
     trim_end_ws(&render("repeat", REPEAT, &ctx))
 }
 
@@ -362,13 +380,49 @@ mod tests {
     #[test]
     fn every_file_is_embedded_and_non_empty() {
         let all = [
-            DATE_CHANGE, SYSTEM, SYSTEM_EXECUTE, MODE_PLAN, MODE_EXECUTE, PLAN, PLAN_APPROVED,
-            PLAN_CARRIED, PLAN_CONTINUE, COMPACT, COMPACTION, MESSAGE, DENIAL, TODO_NOTE, REPEAT,
-            REREAD, SUBAGENT_RESULT, ATTACHMENT, NOT_SENT, BASH_MOVED, BASH_STARTED, BUDGET_SPENT,
-            NOT_RUN, OUTCOME_UNKNOWN, COMMIT_MESSAGE, TITLE, TOOL_READ, TOOL_READ_IMAGE, TOOL_GREP,
-            TOOL_WEB_SEARCH, TOOL_WEB_FETCH, TOOL_WRITE, TOOL_EDIT, TOOL_BASH, TOOL_PROCESSES,
-            TOOL_REMEMBER, TOOL_SCHEDULE, TOOL_TODO_WRITE, TOOL_ASK_USER_QUESTION, TOOL_SUBAGENT,
-            TOOL_SEND_MESSAGE, TOOL_EXIT_PLAN_MODE, TOOL_WRITE_PLAN,
+            DATE_CHANGE,
+            SYSTEM,
+            SYSTEM_EXECUTE,
+            MODE_PLAN,
+            MODE_EXECUTE,
+            PLAN,
+            PLAN_APPROVED,
+            PLAN_CARRIED,
+            PLAN_CONTINUE,
+            COMPACT,
+            COMPACTION,
+            MESSAGE,
+            DENIAL,
+            TODO_NOTE,
+            REPEAT,
+            REREAD,
+            SUBAGENT_RESULT,
+            ATTACHMENT,
+            NOT_SENT,
+            BASH_MOVED,
+            BASH_STARTED,
+            BUDGET_SPENT,
+            NOT_RUN,
+            OUTCOME_UNKNOWN,
+            COMMIT_MESSAGE,
+            TITLE,
+            TOOL_READ,
+            TOOL_READ_IMAGE,
+            TOOL_GREP,
+            TOOL_WEB_SEARCH,
+            TOOL_WEB_FETCH,
+            TOOL_WRITE,
+            TOOL_EDIT,
+            TOOL_BASH,
+            TOOL_PROCESSES,
+            TOOL_REMEMBER,
+            TOOL_SCHEDULE,
+            TOOL_TODO_WRITE,
+            TOOL_ASK_USER_QUESTION,
+            TOOL_SUBAGENT,
+            TOOL_SEND_MESSAGE,
+            TOOL_EXIT_PLAN_MODE,
+            TOOL_WRITE_PLAN,
         ];
         for text in all {
             assert!(!text.trim().is_empty());
@@ -400,8 +454,15 @@ mod tests {
         assert!(out.contains("Keep {{.X}} literal and win"));
         let mut w = v.clone();
         w.instructions = String::new();
-        let ctx = sys_ctx(&w, &w.global_rules.trim().to_string(), &w.rules.trim().to_string());
-        assert_eq!(render("system_execute", SYSTEM_EXECUTE, &ctx), render("system_execute", SYSTEM_EXECUTE, &ctx));
+        let ctx = sys_ctx(
+            &w,
+            &w.global_rules.trim().to_string(),
+            &w.rules.trim().to_string(),
+        );
+        assert_eq!(
+            render("system_execute", SYSTEM_EXECUTE, &ctx),
+            render("system_execute", SYSTEM_EXECUTE, &ctx)
+        );
     }
 
     #[test]

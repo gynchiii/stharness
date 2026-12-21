@@ -105,7 +105,10 @@ pub fn new_request_id() -> String {
     format!("req_{:016x}", h)
 }
 
-type Waiter = Arc<(Mutex<Option<std::result::Result<Decision, String>>>, Condvar)>;
+type Waiter = Arc<(
+    Mutex<Option<std::result::Result<Decision, String>>>,
+    Condvar,
+)>;
 
 pub type Emit = Arc<dyn Fn(&str, &Request) + Send + Sync>;
 
@@ -207,7 +210,10 @@ impl Broker {
             let mut st = self.state.lock().unwrap();
             st.wait.insert(r.id.clone(), waiter.clone());
             st.pending.insert(r.id.clone(), r.clone());
-            st.by_s.entry(r.session_id.clone()).or_default().push(r.id.clone());
+            st.by_s
+                .entry(r.session_id.clone())
+                .or_default()
+                .push(r.id.clone());
             let route = r.route().to_string();
             st.by_route.entry(route).or_default().push(r.id.clone());
         }
@@ -252,12 +258,18 @@ impl Broker {
         if d.kind == DECIDE_ALWAYS && !req.server.is_empty() {
             if let Err(e) = self.cfg.allow_mcp(&req.server, &req.mcp_tool) {
                 d.kind = DECIDE_ONCE.into();
-                d.note = format!("save mcp.json: {}: the tool ran, but the rule was not kept", e);
+                d.note = format!(
+                    "save mcp.json: {}: the tool ran, but the rule was not kept",
+                    e
+                );
             }
         } else if d.kind == DECIDE_ALWAYS {
             if let Err(e) = self.cfg.add_allow(&req.project, &d.prefix) {
                 d.kind = DECIDE_ONCE.into();
-                d.note = format!("save allowlist: {}: the command ran, but the rule was not kept", e);
+                d.note = format!(
+                    "save allowlist: {}: the command ran, but the rule was not kept",
+                    e
+                );
             }
         }
         let (lock, cv) = &*waiter;
@@ -350,10 +362,7 @@ pub fn has_operator(command: &str) -> bool {
 /// or after its links are followed.
 pub fn under_git(project: &str, path: &str) -> bool {
     let abs = std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-    if abs
-        .components()
-        .any(|c| c.as_os_str() == ".git")
-    {
+    if abs.components().any(|c| c.as_os_str() == ".git") {
         return true;
     }
     let real = std::fs::canonicalize(&abs).unwrap_or(abs);
@@ -406,12 +415,24 @@ mod tests {
         p.ensure_dirs().unwrap();
         let store = Arc::new(crate::config::store::open(p.clone()).unwrap());
         let b = Broker::new(store, None);
-        assert_eq!(b.evaluate("/p", "bash", "ls", "", false, "full"), ACTION_ALLOW);
-        assert_eq!(b.evaluate("/p", "bash", "ls", "", false, "ask"), ACTION_PROMPT);
+        assert_eq!(
+            b.evaluate("/p", "bash", "ls", "", false, "full"),
+            ACTION_ALLOW
+        );
+        assert_eq!(
+            b.evaluate("/p", "bash", "ls", "", false, "ask"),
+            ACTION_PROMPT
+        );
         assert_eq!(b.evaluate("/p", "read", "", "", false, "ask"), ACTION_ALLOW);
         assert_eq!(b.evaluate("/p", "read", "", "", true, "ask"), ACTION_PROMPT);
-        assert_eq!(b.evaluate("/p", "write", "", "/p/a", false, "allowlist"), ACTION_ALLOW);
-        assert_eq!(b.evaluate("/p", "bash", "ls; rm", "", false, "allowlist"), ACTION_PROMPT);
+        assert_eq!(
+            b.evaluate("/p", "write", "", "/p/a", false, "allowlist"),
+            ACTION_ALLOW
+        );
+        assert_eq!(
+            b.evaluate("/p", "bash", "ls; rm", "", false, "allowlist"),
+            ACTION_PROMPT
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -457,7 +478,15 @@ mod tests {
         .unwrap();
         let d = h.join().unwrap().unwrap();
         assert_eq!(d.kind, DECIDE_ONCE);
-        assert!(b.resolve(&id, Decision { kind: DECIDE_ONCE.into(), ..Default::default() }).is_err());
+        assert!(b
+            .resolve(
+                &id,
+                Decision {
+                    kind: DECIDE_ONCE.into(),
+                    ..Default::default()
+                }
+            )
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

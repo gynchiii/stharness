@@ -38,7 +38,8 @@ impl Runner {
         crate::config::write_atomic_nosync(&path, content.as_bytes(), perm)
             .map_err(|e| format!("write {}: {}", path_arg, e))?;
         self.note_file(&path);
-        let lines = content.matches('\n').count() + usize::from(!content.is_empty() && !content.ends_with('\n'));
+        let lines = content.matches('\n').count()
+            + usize::from(!content.is_empty() && !content.ends_with('\n'));
         let rel = self.rel(&path);
         let mut out = format!(
             "{} {} ({} bytes, {} lines)",

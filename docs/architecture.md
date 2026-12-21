@@ -1,0 +1,70 @@
+# Stharness: architecture summary
+
+Executive overview of the Rust port of ronto-harness. Module boundaries mirror
+the Go packages so each behaviour stays traceable to its origin.
+
+## 1. Overview and process model
+
+A single Rust binary built with Cargo. A bare `stharness` invocation (or
+`stharness <folder>`) opens the TUI and starts the local HTTP/SSE daemon in the
+background when none is listening. Subcommands: `serve`, `tui`,
+`service install|uninstall|status`, `update` and `version`.
+
+Startup (`stharness serve`): resolve paths and directories at 0700, lock the
+state and sessions directories with flock, open `config.json`, `allowlist.json`
+and `mcp.json`, scan the sessions directory into an index, open the attachment
+and paste stores, load or mint the token (32 random bytes, mode 0600), build
+the client pool, bind the port before printing anything (default
+`127.0.0.1:7332`, walking up when the port is busy unless `--listen` was given),
+start the engine, broker, MCP manager, routines watcher, server and SSE hub,
+write and print the URL file for local TUI clients.
+
+Shutdown on SIGINT/SIGTERM: cancel pending decisions, close the hub and remove
+the URL file.
+
+## 2. Module map
+
+| module | responsibility |
+| ------ | -------------- |
+| `json` | ordered JSON value, parser and writer |
+| `http` | HTTP/1.1 client and server on std::net and rustls, URL, cookies |
+| `term` | raw mode, window size and stdin poll over libc |
+| `base64`, `sha256`, `gzip`, `tar` | token and updater primitives |
+| `template` | the text/template subset prompts use |
+| `config` | config files, allowlist, mcp.json, memory, atomic write, locks |
+| `prompts` | markdown prompts included by name |
+| `diff` | line hunks with a cap and honest counts |
+| `llm` and `llm::backend` | protocol layer, SSE parser, client pool, five backends |
+| `search` | Exa and SearXNG providers |
+| `git` | git binary wrapper: status, diff hunks, log, show, branches, patch, actions |
+| `mcp` | JSON-RPC client, stdio and Streamable HTTP transports, lazy server manager |
+| `store` | session JSON files and attachment stores |
+| `tools` | read, grep, write, edit, bash, web_search, web_fetch, MCP calls and schemas (plus find_files for the @ picker) |
+| `perms` | permission broker that decides and blocks |
+| `agent` | turn order, session states, tool loop, compaction and undo |
+| `routines` | scheduled prompts |
+| `server` | HTTP routes (state, sessions, files, git, allowlist, agents, memory, routines, config, search, MCP), auth, origin check, SSE hub with a 512-event ring |
+| `service` | launchd plist and systemd unit as pure functions |
+| `update` | GitHub releases check, checksum verification, atomic replace |
+| `tui` | raw-terminal client with NEKOPARA theme and st emblem, slash menu, @ mentions, drafts, overlays (git, mcp, effort, drawer), SSE client |
+| `eval` | benchmark tasks, JSONL traces and compare |
+
+## 3. Concurrency
+
+std::thread plays the part of goroutines: one thread per turn, one thread per
+SSE subscriber and one per HTTP connection. State is held in Mutex/Condvar.
+Stop sets a cancel flag; HTTP body reads poll it every 200 ms.
+
+## 4. State directory
+
+Everything lives under `~/.stharness` (or `$STHARNESS_HOME`): `config.json`,
+`allowlist.json`, `mcp.json`, `memory.md`, `routines.json`, `sessions/`,
+`files/`, `uploads/`, `log/`, `themes/`, `tui-theme`, `token`, `url`,
+`update-check.json`. Nothing is written into a project folder.
+
+## 5. Identity
+
+The default theme `stharness` maps the NEKOPARA palette: page #463531,
+panels #555154 shades, muted #afa4ab shades, edge #e1b9c5, text #f4dde5.
+The emblem is a 14x5 split-axis `st` grid rendered as full-block cells; the
+wordmark is `S T H A R N E S S` with the `HARNESS` badge.

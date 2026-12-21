@@ -77,10 +77,7 @@ pub fn done_event(busy: bool, status: &str, fill: i64) -> Value {
 }
 
 pub fn error_event(message: &str) -> Value {
-    obj(vec![
-        ("type", s("error")),
-        ("message", s(message)),
-    ])
+    obj(vec![("type", s("error")), ("message", s(message))])
 }
 
 pub fn question_event(id: &str, question: &str, options: &[String]) -> Value {

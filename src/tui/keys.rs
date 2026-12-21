@@ -1,0 +1,251 @@
+//! Key parsing from the raw terminal byte stream: runes, named keys, SGR mouse
+//! and bracketed paste.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Key {
+    pub name: String,
+    pub rune: Option<char>,
+    pub paste: String,
+    pub x: usize,
+    pub y: usize,
+    pub button: i32,
+    pub down: bool,
+}
+
+impl Key {
+    pub fn named(name: &str) -> Key {
+        Key {
+            name: name.to_string(),
+            rune: None,
+            paste: String::new(),
+            x: 0,
+            y: 0,
+            button: 0,
+            down: false,
+        }
+    }
+    pub fn ch(c: char) -> Key {
+        Key {
+            name: if c.is_control() {
+                format!("ctrl-{}", (c as u8 + 96) as char)
+            } else {
+                c.to_string()
+            },
+            rune: Some(c),
+            paste: String::new(),
+            x: 0,
+            y: 0,
+            button: 0,
+            down: false,
+        }
+    }
+    pub fn is(&self, name: &str) -> bool {
+        if self.name == name {
+            return true;
+        }
+        if name.len() == 1 {
+            return self.rune == name.chars().next();
+        }
+        false
+    }
+}
+
+/// Parse one byte stream buffer into keys. Returns (keys, bytes consumed).
+pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
+    let mut keys = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        match b {
+            0x1b => {
+                if data.len() >= i + 2 && data[i + 1] == b'[' {
+                    // CSI sequence: find the final byte.
+                    let mut j = i + 2;
+                    while j < data.len() && !(0x40..=0x7e).contains(&data[j]) {
+                        j += 1;
+                    }
+                    if j >= data.len() {
+                        break; // incomplete: wait for more
+                    }
+                    let seq = String::from_utf8_lossy(&data[i + 2..=j]).to_string();
+                    let fin = data[j] as char;
+                    match fin {
+                        'A' => keys.push(Key::named("up")),
+                        'B' => keys.push(Key::named("down")),
+                        'C' => keys.push(Key::named("right")),
+                        'D' => keys.push(Key::named("left")),
+                        'H' => keys.push(Key::named("home")),
+                        'F' => keys.push(Key::named("end")),
+                        'Z' => keys.push(Key::named("shift-tab")),
+                        '~' => {
+                            let num = seq.trim_start_matches('[').trim_end_matches('~');
+                            match num {
+                                "1" | "7" => keys.push(Key::named("home")),
+                                "4" | "8" => keys.push(Key::named("end")),
+                                "5" => keys.push(Key::named("pageup")),
+                                "6" => keys.push(Key::named("pagedown")),
+                                "3" => keys.push(Key::named("delete")),
+                                "200" => {
+                                    // Bracketed paste start: read until end marker.
+                                    let rest = &data[j + 1..];
+                                    let end = rest.windows(6).position(|w| w == b"\x1b[201~");
+                                    if let Some(pos) = end {
+                                        let text =
+                                            String::from_utf8_lossy(&rest[..pos]).to_string();
+                                        keys.push(Key {
+                                            name: "paste".into(),
+                                            rune: None,
+                                            paste: text,
+                                            x: 0,
+                                            y: 0,
+                                            button: 0,
+                                            down: false,
+                                        });
+                                        i = j + 1 + pos + 6;
+                                        continue;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        'M' | 'm' => {
+                            // SGR mouse: \x1b[<btn;x;y M/m
+                            let body = seq.trim_start_matches('[').trim_start_matches('<');
+                            let parts: Vec<&str> = body.split(';').collect();
+                            if parts.len() == 3 {
+                                let btn = parts[0].parse().unwrap_or(0);
+                                let x = parts[1].parse().unwrap_or(0);
+                                let y = parts[2].parse().unwrap_or(0);
+                                let mut k =
+                                    Key::named(if (btn & 64) != 0 { "wheel" } else { "mouse" });
+                                k.button = btn;
+                                k.x = x;
+                                k.y = y;
+                                k.down = fin == 'M';
+                                keys.push(k);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i = j + 1;
+                } else if data.len() >= i + 2 && (data[i + 1] == b'r' || data[i + 1] == b'x') {
+                    keys.push(Key::named("esc"));
+                    i += 1;
+                } else if i + 1 == data.len() {
+                    // A lone ESC: the caller decides after a timeout.
+                    keys.push(Key::named("esc"));
+                    i += 1;
+                } else if data[i + 1] == 0x1b {
+                    keys.push(Key::named("esc"));
+                    i += 1;
+                } else {
+                    // Alt+key.
+                    let ch = data[i + 1] as char;
+                    let k = Key::ch(ch);
+                    keys.push(Key {
+                        name: format!("alt-{}", k.name),
+                        ..k
+                    });
+                    i += 2;
+                }
+            }
+            0x0d | 0x0a => {
+                keys.push(Key::named("enter"));
+                i += 1;
+            }
+            0x7f | 0x08 => {
+                keys.push(Key::named("backspace"));
+                i += 1;
+            }
+            b'\t' => {
+                keys.push(Key::named("tab"));
+                i += 1;
+            }
+            0x01..=0x1a => {
+                let letter = (b + 96) as char;
+                keys.push(Key {
+                    name: format!("ctrl-{}", letter),
+                    rune: Some(letter),
+                    paste: String::new(),
+                    x: 0,
+                    y: 0,
+                    button: 0,
+                    down: false,
+                });
+                i += 1;
+            }
+            b' ' => {
+                keys.push(Key::ch(' '));
+                i += 1;
+            }
+            _ => {
+                if let Ok(text) = std::str::from_utf8(&data[i..]) {
+                    let ch = text.chars().next().unwrap_or(' ');
+                    keys.push(Key::ch(ch));
+                    i += ch.len_utf8();
+                } else {
+                    // Read a valid prefix.
+                    let mut width = 1;
+                    while i + width <= data.len() && width <= 4 {
+                        if let Ok(t) = std::str::from_utf8(&data[i..i + width]) {
+                            let ch = t.chars().next().unwrap_or(' ');
+                            keys.push(Key::ch(ch));
+                            width = ch.len_utf8();
+                            break;
+                        }
+                        width += 1;
+                    }
+                    i += width.max(1);
+                }
+            }
+        }
+        if keys.len() > 64 {
+            break;
+        }
+    }
+    (keys, i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_arrows_and_runes() {
+        let (keys, used) = parse(b"\x1b[A\x1b[Bhi");
+        assert_eq!(used, 8);
+        assert_eq!(keys[0].name, "up");
+        assert_eq!(keys[1].name, "down");
+        assert_eq!(keys[2].rune, Some('h'));
+        assert_eq!(keys[3].rune, Some('i'));
+    }
+
+    #[test]
+    fn parses_ctrl_keys_and_enter() {
+        let (keys, _) = parse(b"\x03\r");
+        assert_eq!(keys[0].name, "ctrl-c");
+        assert_eq!(keys[1].name, "enter");
+        let (keys, _) = parse(b"\t\x1b[Z");
+        assert_eq!(keys[0].name, "tab");
+        assert_eq!(keys[1].name, "shift-tab");
+    }
+
+    #[test]
+    fn parses_bracketed_paste() {
+        let (keys, used) = parse(b"\x1b[200~hello world\x1b[201~x");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].paste, "hello world");
+        assert_eq!(keys[1].rune, Some('x'));
+        assert_eq!(used, 24);
+    }
+
+    #[test]
+    fn parses_sgr_mouse_wheel() {
+        let (keys, _) = parse(b"\x1b[<64;10;5M");
+        assert_eq!(keys[0].name, "wheel");
+        assert_eq!(keys[0].button, 64);
+        assert_eq!(keys[0].x, 10);
+    }
+}

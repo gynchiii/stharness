@@ -47,6 +47,7 @@ pub struct Live {
     pub cancel: Arc<AtomicBool>,
     pub undo: Mutex<Vec<UndoItem>>,
     pub question: Mutex<Option<String>>,
+    pub mcp_tools: Mutex<Vec<crate::mcp::manager::Offered>>,
 }
 
 impl Live {
@@ -60,6 +61,7 @@ impl Live {
             cancel: Arc::new(AtomicBool::new(false)),
             undo: Mutex::new(Vec::new()),
             question: Mutex::new(None),
+            mcp_tools: Mutex::new(Vec::new()),
         }
     }
 

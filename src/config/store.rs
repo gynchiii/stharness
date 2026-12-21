@@ -101,7 +101,10 @@ fn persist_allow(p: &Paths, allow: &BTreeMap<String, Vec<String>>) -> CrateResul
     let mut kept = Vec::new();
     for (k, v) in allow {
         if !v.is_empty() {
-            kept.push((k.as_str(), json::Value::Arr(v.iter().map(|x| json::s(x)).collect())));
+            kept.push((
+                k.as_str(),
+                json::Value::Arr(v.iter().map(|x| json::s(x)).collect()),
+            ));
         }
     }
     let text = json::write_indent(&json::obj(kept)) + "\n";
@@ -161,9 +164,7 @@ impl Store {
             if cmd == *p {
                 return Some(p.clone());
             }
-            if cmd.starts_with(p.as_str())
-                && cmd.len() > p.len()
-                && cmd.as_bytes()[p.len()] == b' '
+            if cmd.starts_with(p.as_str()) && cmd.len() > p.len() && cmd.as_bytes()[p.len()] == b' '
             {
                 return Some(p.clone());
             }
@@ -245,7 +246,11 @@ impl Store {
         Ok((cfg, stored))
     }
 
-    pub fn update_agent(&self, id: &str, f: impl FnOnce(&mut Agent)) -> CrateResult<(Config, Agent)> {
+    pub fn update_agent(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Agent),
+    ) -> CrateResult<(Config, Agent)> {
         let current = match self.config().agent_by_id(id) {
             Some(a) => a.clone(),
             None => return Err(NO_SUCH_AGENT.into()),
@@ -312,7 +317,11 @@ impl Store {
         let cfg = self.config();
         for a in &cfg.agents {
             if a.id != own && a.name.eq_ignore_ascii_case(name) {
-                return Err(format!("An agent named \"{}\" already exists: choose another name", a.name).into());
+                return Err(format!(
+                    "An agent named \"{}\" already exists: choose another name",
+                    a.name
+                )
+                .into());
             }
         }
         Ok(())
@@ -338,7 +347,9 @@ impl Store {
         let mut seen = Vec::new();
         for s in &servers {
             if seen.contains(&s.name) {
-                return Err(format!("Two servers are named {}: give each its own name", s.name).into());
+                return Err(
+                    format!("Two servers are named {}: give each its own name", s.name).into(),
+                );
             }
             seen.push(s.name.clone());
         }
@@ -378,7 +389,11 @@ impl Store {
     pub fn allow_mcp(&self, server: &str, tool: &str) -> CrateResult<()> {
         let mut held = self.inner.lock().unwrap();
         let Some(idx) = held.mcp.iter().position(|s| s.name == server) else {
-            return Err(format!("No MCP server is named {}: it may have been removed", server).into());
+            return Err(format!(
+                "No MCP server is named {}: it may have been removed",
+                server
+            )
+            .into());
         };
         if held.mcp[idx].allows(tool) {
             return Ok(());
@@ -441,15 +456,26 @@ pub fn resolve_project(path: &str) -> Result<String, String> {
         return Err("The path is empty: choose a folder".to_string());
     }
     let abs = std::path::absolute(path).map_err(|e| format!("Resolve {}: {}", path, e))?;
-    let real = std::fs::canonicalize(&abs)
-        .map_err(|_| format!("Open {}: no such folder, or it cannot be read", abs.display()))?;
-    let info = std::fs::metadata(&real)
-        .map_err(|_| format!("Open {}: no such folder, or it cannot be read", abs.display()))?;
+    let real = std::fs::canonicalize(&abs).map_err(|_| {
+        format!(
+            "Open {}: no such folder, or it cannot be read",
+            abs.display()
+        )
+    })?;
+    let info = std::fs::metadata(&real).map_err(|_| {
+        format!(
+            "Open {}: no such folder, or it cannot be read",
+            abs.display()
+        )
+    })?;
     if !info.is_dir() {
         return Err(format!("{} is a file: choose a folder", abs.display()));
     }
     if std::fs::read_dir(&real).is_err() {
-        return Err(format!("Read {}: check the permissions on the folder", real.display()));
+        return Err(format!(
+            "Read {}: check the permissions on the folder",
+            real.display()
+        ));
     }
     let _ = Path::new(&real);
     Ok(real.to_string_lossy().to_string())
@@ -498,7 +524,7 @@ mod tests {
         let s = open(p.clone()).unwrap();
         assert!(p.config.exists());
         assert!(p.allowlist.exists());
-        assert_eq!(s.config().listen, "127.0.0.1:7331");
+        assert_eq!(s.config().listen, "127.0.0.1:7332");
         let _ = std::fs::remove_dir_all(&p.home);
     }
 
@@ -509,7 +535,10 @@ mod tests {
         s.add_allow("/proj", "git status").unwrap();
         s.add_allow("/proj", "git").unwrap();
         assert_eq!(s.allowlist("/proj")[0], "git status");
-        assert_eq!(s.allow_match("/proj", "git status -s").unwrap(), "git status");
+        assert_eq!(
+            s.allow_match("/proj", "git status -s").unwrap(),
+            "git status"
+        );
         assert_eq!(s.allow_match("/proj", "git").unwrap(), "git");
         s.add_allow("/proj2", "git status").unwrap();
         assert!(s.allow_match("/proj2", "git statusfoo").is_none());
@@ -526,12 +555,16 @@ mod tests {
         a.url = "http://127.0.0.1:8080".into();
         let (cfg, stored) = s.add_agent(a).unwrap();
         assert_eq!(stored.id, cfg.agent_id);
-        assert!(s.add_agent({
-            let mut b = config::default_agent();
-            b.name = "gyro".into();
-            b
-        }).is_err());
-        let (_, renamed) = s.update_agent(&stored.id, |a| a.name = "Gyro2".into()).unwrap();
+        assert!(s
+            .add_agent({
+                let mut b = config::default_agent();
+                b.name = "gyro".into();
+                b
+            })
+            .is_err());
+        let (_, renamed) = s
+            .update_agent(&stored.id, |a| a.name = "Gyro2".into())
+            .unwrap();
         assert_eq!(renamed.name, "Gyro2");
         s.remove_agent(&stored.id).unwrap();
         assert!(s.config().agent_id.is_empty());

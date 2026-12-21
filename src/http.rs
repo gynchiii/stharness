@@ -49,7 +49,9 @@ impl Url {
             };
             (ip.to_string(), port)
         } else if let Some((h, p)) = hostport.rsplit_once(':') {
-            let port = p.parse::<u16>().map_err(|_| format!("bad port in {}", raw))?;
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| format!("bad port in {}", raw))?;
             (h.to_string(), port)
         } else {
             (hostport.to_string(), default_port(&scheme)?)
@@ -221,7 +223,9 @@ fn connect(url: &Url, timeout: Duration) -> Result<Box<dyn Transport>> {
             .map_err(|e| format!("TLS server name {}: {}", url.host, e))?;
         let conn = rustls::ClientConnection::new(Arc::new(config), name)
             .map_err(|e| format!("TLS connect {}: {}", url.host, e))?;
-        Ok(Box::new(Tls(Box::new(rustls::StreamOwned::new(conn, sock)))))
+        Ok(Box::new(Tls(Box::new(rustls::StreamOwned::new(
+            conn, sock,
+        )))))
     } else {
         Ok(Box::new(Plain(sock)))
     }
@@ -545,12 +549,8 @@ impl BodyReader {
 /// body reader.
 pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpError> {
     let url = Url::parse(&req.url).map_err(|m| herr(HttpErrorKind::Protocol, m))?;
-    let mut trans = connect(&url, req.header_timeout).map_err(|e| {
-        herr(
-            HttpErrorKind::Connect,
-            format!("{}", e),
-        )
-    })?;
+    let mut trans = connect(&url, req.header_timeout)
+        .map_err(|e| herr(HttpErrorKind::Connect, format!("{}", e)))?;
     let _ = trans.set_timeout(Some(req.header_timeout));
     let host = url.host_header();
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, url.target());
@@ -613,7 +613,9 @@ pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpErro
                     return Err(herr(HttpErrorKind::Protocol, "response head too large"));
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
                 let msg = if e.kind() == io::ErrorKind::TimedOut {
                     "timed out waiting for the response"
                 } else {
@@ -671,7 +673,9 @@ pub fn send(req: &ClientRequest) -> std::result::Result<ClientResponse, HttpErro
 }
 
 /// Read the whole body bounded by the request timeout.
-pub fn fetch(req: &ClientRequest) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
+pub fn fetch(
+    req: &ClientRequest,
+) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), HttpError> {
     let cancel = AtomicBool::new(false);
     let mut resp = send(req)?;
     let status = resp.status;
@@ -852,7 +856,9 @@ pub fn serve(listener: TcpListener, handler: Handler, shutdown: Arc<AtomicBool>)
 }
 
 fn handle_connection(stream: TcpStream, handler: Handler, shutdown: Arc<AtomicBool>) {
-    let mut reader = stream.try_clone().unwrap_or_else(|_| stream.try_clone().unwrap());
+    let mut reader = stream
+        .try_clone()
+        .unwrap_or_else(|_| stream.try_clone().unwrap());
     let mut pending: Vec<u8> = Vec::new();
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -864,7 +870,12 @@ fn handle_connection(stream: TcpStream, handler: Handler, shutdown: Arc<AtomicBo
             match reader.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => pending.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
                 Err(_) => break,
             }
         }
@@ -873,15 +884,16 @@ fn handle_connection(stream: TcpStream, handler: Handler, shutdown: Arc<AtomicBo
             match reader.read(&mut tmp) {
                 Ok(0) => return,
                 Ok(n) => pending.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue
+                }
                 Err(_) => return,
             }
         }
-        let end = pending
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .unwrap()
-            + 4;
+        let end = pending.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let head_text = String::from_utf8_lossy(&pending[..end]).to_string();
         pending.drain(..end);
         let mut lines = head_text.split("\r\n");
@@ -906,7 +918,9 @@ fn handle_connection(stream: TcpStream, handler: Handler, shutdown: Arc<AtomicBo
         };
         if let Some(expect) = hdr("expect") {
             if expect.eq_ignore_ascii_case("100-continue") {
-                let mut s = stream.try_clone().unwrap_or_else(|_| stream.try_clone().unwrap());
+                let mut s = stream
+                    .try_clone()
+                    .unwrap_or_else(|_| stream.try_clone().unwrap());
                 let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
                 let _ = s.flush();
             }
@@ -919,7 +933,12 @@ fn handle_connection(stream: TcpStream, handler: Handler, shutdown: Arc<AtomicBo
                 match reader.read(&mut tmp) {
                     Ok(0) => break,
                     Ok(n) => pending.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        continue
+                    }
                     Err(_) => break,
                 }
             }
@@ -1039,9 +1058,16 @@ mod tests {
         let sd2 = sd.clone();
         let handler: Handler = Arc::new(|req: &ServerRequest, out: &mut ResponseWriter| {
             if req.method == "POST" {
-                out.json(200, &format!("{{\"echo\":\"{}\"}}", String::from_utf8_lossy(&req.body)));
+                out.json(
+                    200,
+                    &format!("{{\"echo\":\"{}\"}}", String::from_utf8_lossy(&req.body)),
+                );
             } else {
-                out.respond(200, vec![("Content-Type".into(), "text/plain".into())], b"hello");
+                out.respond(
+                    200,
+                    vec![("Content-Type".into(), "text/plain".into())],
+                    b"hello",
+                );
             }
         });
         let t = std::thread::spawn(move || serve(listener, handler, sd2));
@@ -1064,7 +1090,10 @@ mod tests {
         let sd = Arc::new(AtomicBool::new(false));
         let sd2 = sd.clone();
         let handler: Handler = Arc::new(|_req: &ServerRequest, out: &mut ResponseWriter| {
-            out.start_stream(200, vec![("Content-Type".into(), "text/event-stream".into())]);
+            out.start_stream(
+                200,
+                vec![("Content-Type".into(), "text/event-stream".into())],
+            );
             out.write_chunk(b"data: one\n\n");
             out.write_chunk(b"data: two\n\n");
         });
@@ -1095,7 +1124,10 @@ mod tests {
         let sd = Arc::new(AtomicBool::new(false));
         let sd2 = sd.clone();
         let handler: Handler = Arc::new(|_req: &ServerRequest, out: &mut ResponseWriter| {
-            out.start_stream(200, vec![("Content-Type".into(), "text/event-stream".into())]);
+            out.start_stream(
+                200,
+                vec![("Content-Type".into(), "text/event-stream".into())],
+            );
             out.write_chunk(b"data: one\n\n");
             std::thread::sleep(Duration::from_millis(800));
         });
@@ -1109,10 +1141,11 @@ mod tests {
             c2.store(true, Ordering::Relaxed);
         });
         let mut buf = [0u8; 64];
-        assert!(resp
-            .next_chunk(&mut buf, Duration::from_secs(5), &cancel)
-            .unwrap()
-            > 0);
+        assert!(
+            resp.next_chunk(&mut buf, Duration::from_secs(5), &cancel)
+                .unwrap()
+                > 0
+        );
         let err = resp
             .next_chunk(&mut buf, Duration::from_secs(5), &cancel)
             .unwrap_err();

@@ -1,10 +1,10 @@
 //! The OpenAI Responses API: the conversation travels as input items and the
 //! reply arrives as named events.
 
+use crate::http::{self, ClientRequest};
 use crate::json::{self, obj, s, Value};
 use crate::llm::stream;
 use crate::llm::types::*;
-use crate::http::{self, ClientRequest};
 
 use super::{chat, shared};
 
@@ -32,7 +32,11 @@ pub fn prepare(c: &Client, model: &str, cancel: &Cancel) -> Result<Ready, ApiErr
     match list.iter().find(|m| m.id == model) {
         Some(m) => Ok(Ready {
             n_ctx: m.ctx_hint,
-            source: if m.ctx_hint > 0 { m.ctx_source.clone() } else { String::new() },
+            source: if m.ctx_hint > 0 {
+                m.ctx_source.clone()
+            } else {
+                String::new()
+            },
             caps: Caps::known_default(),
             features: Features::default(),
         }),
@@ -82,10 +86,7 @@ fn input_items(req: &ChatRequest) -> Value {
                 }
             }
             _ => {
-                items.push(obj(vec![
-                    ("role", s(&m.role)),
-                    ("content", s(&m.content)),
-                ]));
+                items.push(obj(vec![("role", s(&m.role)), ("content", s(&m.content))]));
             }
         }
     }
@@ -149,16 +150,25 @@ pub fn chat(
     let mut hreq = ClientRequest::new("POST", &url);
     hreq.header_timeout = c.first_event;
     hreq.headers = shared::auth_headers(c, &[]);
-    hreq.headers.push(("Content-Type".into(), "application/json".into()));
-    hreq.headers.push(("Accept".into(), "text/event-stream".into()));
+    hreq.headers
+        .push(("Content-Type".into(), "application/json".into()));
+    hreq.headers
+        .push(("Accept".into(), "text/event-stream".into()));
     hreq.body = Some(wire.into_bytes());
-    let mut resp =
-        http::send(&hreq).map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
+    let mut resp = http::send(&hreq)
+        .map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
     let status = resp.status();
     if !(200..300).contains(&status) {
         let raw = stream::read_whole(&mut resp, cancel, c.idle, 8192)?;
         let text = String::from_utf8_lossy(&raw).to_string();
-        return Err(classify("chat", &c.base_url, &req.model, status, &text, None));
+        return Err(classify(
+            "chat",
+            &c.base_url,
+            &req.model,
+            status,
+            &text,
+            None,
+        ));
     }
     let mut acc = Acc::default();
     let _ = stream::read_sse(&mut resp, cancel, c.first_event, c.idle, &mut |payload| {

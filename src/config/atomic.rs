@@ -4,6 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn write_atomic(path: impl AsRef<Path>, data: &[u8], perm: u32) -> Result<(), String> {
     write_atomic_inner(path.as_ref(), data, perm, true)
@@ -20,7 +23,14 @@ fn write_atomic_inner(path: &Path, data: &[u8], perm: u32, sync: bool) -> Result
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(".tmp-{}-{}-{}", base, std::process::id(), nanos));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{}-{}",
+        base,
+        std::process::id(),
+        nanos,
+        seq
+    ));
     let wrap = |e: std::io::Error| {
         format!(
             "Write {}: {}: check the permissions on the state directory",

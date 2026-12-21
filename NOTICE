@@ -1,0 +1,12 @@
+Stharness
+Copyright (c) 2026 Joey (gynchiii)
+
+Stharness is the Rust port of ronto-harness, which is a terminal-first hard
+fork of quecto-harness:
+  https://github.com/gynchiii/ronto
+  https://github.com/jesdga95/quecto-harness
+  Copyright (c) 2026 Jesus Gulfo (@jesdga95)
+  With upstream contributions by Harold Agudelo (@hagudelom)
+
+All projects are distributed under the MIT License. See LICENSE for the full
+license text and copyright notices.

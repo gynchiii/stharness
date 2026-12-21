@@ -45,14 +45,20 @@ impl Runner {
                 if rel.starts_with(".git/") || rel == ".git" {
                     continue;
                 }
-                let ft = match e.file_type() { Ok(f) => f, Err(_) => continue };
+                let ft = match e.file_type() {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
                 if ft.is_dir() {
                     stack.push(p);
                     continue;
                 }
                 if ft.is_symlink() {
                     let real = crate::tools::path::real_path(&p.to_string_lossy());
-                    if !crate::tools::path::within(std::path::Path::new(&self.root), std::path::Path::new(&real)) {
+                    if !crate::tools::path::within(
+                        std::path::Path::new(&self.root),
+                        std::path::Path::new(&real),
+                    ) {
                         continue;
                     }
                 }
@@ -122,7 +128,10 @@ impl Runner {
                     out.push_str(":\n");
                     last_file = file.to_string();
                 }
-                out.push_str(&format!("  {}\n", line.splitn(3, ':').nth(2).unwrap_or("").trim()));
+                out.push_str(&format!(
+                    "  {}\n",
+                    line.splitn(3, ':').nth(2).unwrap_or("").trim()
+                ));
                 shown += 1;
             }
         }
@@ -261,6 +270,92 @@ impl SimpleRegex {
         }
         !self.anchored_end || i == chars.len()
     }
+}
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "target",
+];
+
+/// Finds files under a project root matching every word of q, for the @
+/// mention popup and the files picker. Ranked by matches in the base name,
+/// then shortest path, then lexical order.
+pub fn find_files(root: &str, q: &str, limit: usize) -> Result<Vec<String>, String> {
+    let base = crate::tools::path::real_path(root);
+    let words: Vec<String> = q
+        .to_lowercase()
+        .split_whitespace()
+        .map(|w| w.to_string())
+        .collect();
+    let mut hits: Vec<(String, i32)> = Vec::new();
+    let mut scanned = 0usize;
+    let mut stack: Vec<(std::path::PathBuf, String)> =
+        vec![(std::path::PathBuf::from(&base), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut subdirs = Vec::new();
+        for e in entries {
+            let name = e.file_name().to_string_lossy().to_string();
+            let r = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel, name)
+            };
+            let ft = match e.file_type() {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
+                if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                subdirs.push((e.path(), r));
+                continue;
+            }
+            scanned += 1;
+            if scanned > 50_000 {
+                break;
+            }
+            let lower = r.to_lowercase();
+            let lname = name.to_lowercase();
+            let mut rank = 0i32;
+            let mut ok = true;
+            for w in &words {
+                if !lower.contains(w.as_str()) {
+                    ok = false;
+                    break;
+                }
+                if !lname.contains(w.as_str()) {
+                    rank += 1;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if !words.is_empty() && lname.starts_with(words[words.len() - 1].as_str()) {
+                rank -= 1;
+            }
+            hits.push((r, rank));
+        }
+        for (p, r) in subdirs.into_iter().rev() {
+            stack.push((p, r));
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then(a.0.len().cmp(&b.0.len()))
+            .then(a.0.cmp(&b.0))
+    });
+    Ok(hits.into_iter().take(limit).map(|h| h.0).collect())
 }
 
 #[cfg(test)]
