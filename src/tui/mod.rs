@@ -8,6 +8,7 @@ pub mod markdown;
 pub mod mentions;
 pub mod model;
 pub mod run;
+pub mod selection;
 pub mod theme;
 pub mod view;
 

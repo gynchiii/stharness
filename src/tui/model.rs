@@ -38,8 +38,13 @@ pub enum Overlay {
     },
     Drawer {
         tab: usize,
+        cursor: usize,
+        show_inactive: bool,
     },
     Effort {
+        index: usize,
+    },
+    Verbosity {
         index: usize,
     },
 }
@@ -131,6 +136,19 @@ pub struct Model {
     pub mcp_servers: Vec<Value>,
     pub home_dir: String,
     pub drafts: BTreeMap<String, Value>,
+    pub history: Vec<String>,
+    pub hist_idx: i64,
+    pub sel_anchor: Option<usize>,
+    pub chat_anchor: Option<(usize, usize)>,
+    pub chat_head: Option<(usize, usize)>,
+    pub chat_selecting: bool,
+    pub input_selecting: bool,
+    pub trans_plain: Vec<String>,
+    pub header_rows: usize,
+    pub view_rows: usize,
+    pub total_rows: usize,
+    pub box_top: usize,
+    pub box_rows: usize,
 }
 
 impl Model {
@@ -225,6 +243,19 @@ impl Model {
             mcp_servers: Vec::new(),
             home_dir: home_dir.to_string(),
             drafts,
+            history: Vec::new(),
+            hist_idx: -1,
+            sel_anchor: None,
+            chat_anchor: None,
+            chat_head: None,
+            chat_selecting: false,
+            input_selecting: false,
+            trans_plain: Vec::new(),
+            header_rows: 0,
+            view_rows: 0,
+            total_rows: 0,
+            box_top: 0,
+            box_rows: 0,
         }
     }
 
@@ -407,7 +438,45 @@ impl Model {
             .unwrap_or_default();
     }
 
+    pub fn input_sel(&self) -> Option<(usize, usize)> {
+        let anchor = self.sel_anchor?;
+        let n = self.input.chars().count();
+        let lo = anchor.min(self.cursor).min(n);
+        let hi = anchor.max(self.cursor).min(n);
+        if lo >= hi {
+            None
+        } else {
+            Some((lo, hi))
+        }
+    }
+
+    pub fn chat_sel(&self) -> Option<crate::tui::selection::ChatSel> {
+        let (ar, ac) = self.chat_anchor?;
+        let (hr, hc) = self.chat_head?;
+        crate::tui::selection::normalize_chat_sel(ar as i64, ac, hr as i64, hc)
+    }
+
+    pub fn clear_input_selection(&mut self) {
+        self.sel_anchor = None;
+        self.input_selecting = false;
+    }
+
+    pub fn clear_chat_selection(&mut self) {
+        self.chat_anchor = None;
+        self.chat_head = None;
+        self.chat_selecting = false;
+    }
+
+    pub fn chat_selection_text(&self) -> String {
+        crate::tui::selection::extract_chat_selection(&self.trans_plain, self.chat_sel())
+    }
+
     pub fn apply_session(&mut self, v: Value) {
+        let old_footers: HashMap<String, TurnFooter> = self
+            .items
+            .iter()
+            .filter_map(|it| it.footer.clone().map(|f| (format!("a{}", it.seq), f)))
+            .collect();
         self.session_id = v.str_or("id", "");
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
@@ -441,6 +510,36 @@ impl Model {
         let mut items: Vec<Item> = Vec::new();
         for e in &entries {
             push_entry_items(&mut items, e, &fallback_mode, &fallback_model);
+        }
+        let explicit_modes: HashMap<i64, bool> = entries
+            .iter()
+            .filter_map(|e| {
+                let seq = e.opt_int("seq").unwrap_or(0);
+                let has = e
+                    .get("meta")
+                    .and_then(|m| m.opt_str("mode"))
+                    .filter(|m| !m.is_empty())
+                    .is_some();
+                if has {
+                    Some((seq, true))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for it in items.iter_mut() {
+            if it.kind != "assistant" || it.footer.is_none() {
+                continue;
+            }
+            if explicit_modes.get(&it.seq).copied().unwrap_or(false) {
+                continue;
+            }
+            let key = format!("a{}", it.seq);
+            if let Some(old) = old_footers.get(&key) {
+                if let Some(f) = it.footer.as_mut() {
+                    f.mode = old.mode.clone();
+                }
+            }
         }
         for it in items.iter_mut() {
             if !it.id.is_empty() && expanded.get(&it.id).copied().unwrap_or(false) {
@@ -802,6 +901,30 @@ impl Model {
                     self.n_ctx = n;
                 }
             }
+            "todos" => {
+                if let Some(list) = v.get("todos").and_then(|t| t.as_arr()) {
+                    if let Some(Value::Obj(fields)) = self.session.as_mut() {
+                        let newv = Value::Arr(list.to_vec());
+                        if let Some(slot) = fields.iter_mut().find(|(k, _)| k == "todos") {
+                            slot.1 = newv;
+                        } else {
+                            fields.push(("todos".into(), newv));
+                        }
+                    }
+                }
+            }
+            "mode" => {
+                let mode = v.str_or("mode", "");
+                if !mode.is_empty() {
+                    if let Some(Value::Obj(fields)) = self.session.as_mut() {
+                        if let Some(slot) = fields.iter_mut().find(|(k, _)| k == "mode") {
+                            slot.1 = s(&mode);
+                        } else {
+                            fields.push(("mode".into(), s(&mode)));
+                        }
+                    }
+                }
+            }
             "done" => {
                 self.busy = false;
                 self.status = "idle".into();
@@ -879,9 +1002,71 @@ impl Model {
     }
 
     pub fn insert(&mut self, text: &str) {
+        self.delete_input_selection();
         let byte_pos = self.byte_pos();
         self.input.insert_str(byte_pos, text);
         self.cursor += text.chars().count();
+        self.hist_idx = -1;
+    }
+
+    pub fn delete_input_selection(&mut self) -> bool {
+        let Some((lo, hi)) = self.input_sel() else {
+            return false;
+        };
+        let chars: Vec<char> = self.input.chars().collect();
+        let start: usize = chars[..lo].iter().map(|c| c.len_utf8()).sum();
+        let end: usize = chars[..hi].iter().map(|c| c.len_utf8()).sum();
+        self.input.replace_range(start..end, "");
+        self.cursor = lo;
+        self.clear_input_selection();
+        self.hist_idx = -1;
+        true
+    }
+
+    pub fn recall_history(&mut self, dir: i64) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        if dir < 0 {
+            if self.hist_idx < 0 {
+                self.hist_idx = self.history.len() as i64 - 1;
+            } else if self.hist_idx > 0 {
+                self.hist_idx -= 1;
+            } else {
+                return false;
+            }
+        } else {
+            if self.hist_idx < 0 {
+                return false;
+            }
+            self.hist_idx += 1;
+            if self.hist_idx >= self.history.len() as i64 {
+                self.hist_idx = -1;
+            }
+        }
+        if self.hist_idx < 0 {
+            self.input.clear();
+            self.cursor = 0;
+        } else {
+            self.input = self.history[self.hist_idx as usize].clone();
+            self.cursor = self.input.chars().count();
+        }
+        self.clear_input_selection();
+        self.slash_index = 0;
+        self.mention_index = 0;
+        true
+    }
+
+    pub fn push_history(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.history.push(text.to_string());
+        if self.history.len() > 100 {
+            let drop = self.history.len() - 100;
+            self.history.drain(..drop);
+        }
+        self.hist_idx = -1;
     }
 
     fn byte_pos(&self) -> usize {
@@ -893,6 +1078,10 @@ impl Model {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
+        self.hist_idx = -1;
         if self.cursor == 0 {
             return;
         }
@@ -907,6 +1096,10 @@ impl Model {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_input_selection() {
+            return;
+        }
+        self.hist_idx = -1;
         let start = self.byte_pos();
         if start >= self.input.len() {
             return;
@@ -1236,8 +1429,11 @@ fn turn_footer(e: &Value, mode: &str, fallback_model: &str) -> Option<TurnFooter
             if model.is_empty() {
                 model = fallback_model.to_string();
             }
+            let meta_mode = m.str_or("mode", "");
             return Some(TurnFooter {
-                mode: if mode.is_empty() {
+                mode: if !meta_mode.is_empty() {
+                    meta_mode
+                } else if mode.is_empty() {
                     "execute".into()
                 } else {
                     mode.to_string()
@@ -1389,6 +1585,47 @@ mod tests {
         let f2 = m.items[3].footer.as_ref().unwrap();
         assert_eq!(f2.ms, 4400);
         assert!((f2.tok_per_s - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn switching_mode_keeps_historical_completion_labels() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        let snap = |mode: &str, meta: &str| {
+            json::parse(&format!(
+                r#"{{"id":"s3","project":"/tmp/p","mode":"{}","state":"idle","entries":[{{"seq":1,"kind":"user","content":"hi"}},{{"seq":2,"kind":"assistant","content":"hello","meta":{}}}]}}"#,
+                mode, meta
+            ))
+            .unwrap()
+        };
+        m.apply_session(snap("execute", r#"{"ms":1000,"tok_per_s":12,"model":"m"}"#));
+        assert_eq!(m.items[1].footer.as_ref().unwrap().mode, "execute");
+        // A refresh after switching to plan must not relabel the old reply.
+        m.apply_session(snap("plan", r#"{"ms":1000,"tok_per_s":12,"model":"m"}"#));
+        assert_eq!(m.items[1].footer.as_ref().unwrap().mode, "execute");
+        // An explicit mode stored on the entry wins over the session mode.
+        m.apply_session(snap(
+            "execute",
+            r#"{"ms":1000,"tok_per_s":12,"model":"m","mode":"plan"}"#,
+        ));
+        assert_eq!(m.items[1].footer.as_ref().unwrap().mode, "plan");
+    }
+
+    #[test]
+    fn todos_event_updates_session_todos() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.session = Some(
+            json::parse(r#"{"id":"s1","todos":[{"content":"old","status":"done"}]}"#).unwrap(),
+        );
+        m.apply_event(
+            &json::parse(r#"{"type":"todos","todos":[{"content":"new","status":"in_progress"}]}"#)
+                .unwrap(),
+        );
+        assert_eq!(
+            m.todos(),
+            vec![("new".to_string(), "in_progress".to_string())]
+        );
+        m.apply_event(&json::parse(r#"{"type":"todos","todos":[]}"#).unwrap());
+        assert!(m.todos().is_empty());
     }
 
     #[test]

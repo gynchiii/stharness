@@ -590,6 +590,9 @@ impl Engine {
         if !sess.model.is_empty() {
             fields.push(("model".to_string(), json::s(&sess.model)));
         }
+        if !sess.mode.is_empty() {
+            fields.push(("mode".to_string(), json::s(&sess.mode)));
+        }
         Some(Value::Obj(fields))
     }
 
@@ -611,6 +614,24 @@ impl Engine {
 
     fn run_turn(self: &Arc<Self>, id: &str, live: &Arc<Live>) {
         let started = Instant::now();
+        // A list whose every step is completed is cleared at the start of the
+        // next turn so an old plan never sticks in the activity strip.
+        {
+            let finished = {
+                let mut sess = live.session.lock().unwrap();
+                clear_finished_todos(&mut sess)
+            };
+            if finished {
+                let _ = self.save(live);
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("todos")),
+                        ("todos", Value::Arr(Vec::new())),
+                    ]),
+                );
+            }
+        }
         let result = self.run_turn_inner(id, live);
         let card = self.turn_card(live, started);
         self.note_card(live, &card);
@@ -703,6 +724,9 @@ impl Engine {
         let max_calls = cfg.max_tool_calls.max(0);
         let mut calls_made = 0i64;
         let mut iteration = 0usize;
+        let mut carry_rounds = 0i32;
+        let mut carry_stalled = 0i32;
+        let mut carry_done = -1i32;
         let mut last_status = STATE_PREFLIGHT.to_string();
         loop {
             if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -875,8 +899,20 @@ impl Engine {
                 .ok();
 
             if res.tool_calls.is_empty() {
-                // No tool calls: the turn ended on the reply.
+                // No tool calls: the turn ended on the reply unless an approved
+                // plan still has steps left and this turn is its kickoff.
                 let _ = assistant_seq;
+                if !llm::types::cut_off(&res.finish_reason)
+                    && self.carry_on(
+                        id,
+                        live,
+                        &mut carry_rounds,
+                        &mut carry_stalled,
+                        &mut carry_done,
+                    )
+                {
+                    continue;
+                }
                 let _ = finish;
                 break;
             }
@@ -1440,40 +1476,41 @@ impl Engine {
                 }
                 live.session.lock().unwrap().todos = todos.clone();
                 let _ = self.save(live);
-                self.publish(id, json::obj(vec![("type", json::s("todos"))]));
+                let list = Value::Arr(
+                    todos
+                        .iter()
+                        .map(|t| {
+                            json::obj(vec![
+                                ("content", json::s(&t.content)),
+                                ("status", json::s(&t.status)),
+                            ])
+                        })
+                        .collect(),
+                );
+                self.publish(
+                    id,
+                    json::obj(vec![("type", json::s("todos")), ("todos", list)]),
+                );
                 Ok(format!("{} todos", todos.len()))
             }
             "write_plan" => {
-                let plan = store::Plan {
-                    title: args.str_or("title", ""),
-                    goal: args.str_or("goal", ""),
-                    code: json::str_list(args, "code"),
-                    tests: json::str_list(args, "tests"),
-                    validation: json::str_list(args, "validation"),
-                    migration: args.str_or("migration", ""),
-                    risks: json::str_list(args, "risks"),
-                    steps: json::str_list(args, "steps"),
-                    execution: args
-                        .get("execution")
-                        .and_then(|e| e.as_arr())
-                        .map(|a| {
-                            a.iter()
-                                .map(|x| {
-                                    (
-                                        x.opt_int("agent").unwrap_or(0),
-                                        x.str_or("label", ""),
-                                        x.str_or("goal", ""),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    open: json::str_list(args, "open"),
-                    preview: args.str_or("preview", ""),
-                };
+                // Sections merge into the session draft so writing the plan in
+                // pieces keeps every earlier section.
+                let existing = live
+                    .session
+                    .lock()
+                    .unwrap()
+                    .draft
+                    .clone()
+                    .unwrap_or_default();
+                let plan = merge_plan(existing, args);
+                let plan_json = plan.to_json();
                 live.session.lock().unwrap().draft = Some(plan);
                 let _ = self.save(live);
-                self.publish(id, json::obj(vec![("type", json::s("plan"))]));
+                self.publish(
+                    id,
+                    json::obj(vec![("type", json::s("plan_draft")), ("plan", plan_json)]),
+                );
                 Ok(format!(
                     "{} written to the plan",
                     args.str_or("title", "Plan")
@@ -1504,29 +1541,63 @@ impl Engine {
                     let execution = draft.execution.len() > 1;
                     sess.plan = Some(draft.clone());
                     sess.mode = config::WORK_EXECUTE.into();
-                    let todos: Vec<store::Todo> = draft
-                        .steps
-                        .iter()
-                        .map(|s| store::Todo {
-                            content: s.clone(),
-                            status: "pending".into(),
-                        })
-                        .collect();
-                    if !todos.is_empty() {
-                        sess.todos = todos;
-                    }
+                    sess.todos = seed_todos(&draft);
                     self.sessions.save(&sess).ok();
                     (draft.title.clone(), rendered, execution)
                 };
-                self.publish(id, json::obj(vec![("type", json::s("compacted"))]));
+                // The approved plan starts its work with a kickoff message,
+                // like ronto's takeApproval, so execute mode continues it.
+                {
+                    let mut sess = live.session.lock().unwrap();
+                    let content = prompts::plan_approved(&title, &text, exec);
+                    let __seq = next_seq(&sess);
+                    let __entry = Entry {
+                        seq: __seq,
+                        kind: "user".into(),
+                        role: "user".into(),
+                        content,
+                        in_context: true,
+                        visible: true,
+                        at: store::now_rfc3339(),
+                        meta: vec![
+                            ("mode".into(), json::s(config::WORK_EXECUTE)),
+                            ("kickoff".into(), Value::Bool(true)),
+                        ],
+                        ..Default::default()
+                    };
+                    sess.entries.push(__entry.clone());
+                    self.sessions.save_no_sync(&sess).ok();
+                    self.publish(id, event::message_event(&__entry));
+                }
+                {
+                    let list = Value::Arr(
+                        live.session
+                            .lock()
+                            .unwrap()
+                            .todos
+                            .iter()
+                            .map(|t| {
+                                json::obj(vec![
+                                    ("content", json::s(&t.content)),
+                                    ("status", json::s(&t.status)),
+                                ])
+                            })
+                            .collect(),
+                    );
+                    self.publish(
+                        id,
+                        json::obj(vec![("type", json::s("todos")), ("todos", list)]),
+                    );
+                }
                 self.publish(
                     id,
                     json::obj(vec![
                         ("type", json::s("mode")),
                         ("mode", json::s("execute")),
+                        ("kickoff", Value::Bool(true)),
                     ]),
                 );
-                Ok(prompts::plan_approved(&title, &text, exec))
+                Ok("approved".into())
             }
             "ask_user_question" => {
                 let qid = perms::new_request_id();
@@ -1621,6 +1692,118 @@ impl Engine {
             "processes" => Ok("No background processes.".into()),
             _ => Err(format!("No tool named {}", name)),
         }
+    }
+
+    /// Sends a turn that ended short of its approved plan back to the next step.
+    fn carry_on(
+        &self,
+        id: &str,
+        live: &Live,
+        rounds: &mut i32,
+        stalled: &mut i32,
+        done_prev: &mut i32,
+    ) -> bool {
+        const MAX_CARRY_ROUNDS: i32 = 20;
+        const MAX_STALLED: i32 = 2;
+        let mut sess = live.session.lock().unwrap();
+        if sess.mode != config::WORK_EXECUTE || !sess.parent.is_empty() || sess.plan.is_none() {
+            return false;
+        }
+        if sess.todos.is_empty() {
+            return false;
+        }
+        let total = sess.todos.len() as i32;
+        let done = sess
+            .todos
+            .iter()
+            .filter(|t| t.status == "completed" || t.status == "done")
+            .count() as i32;
+        if done == total {
+            return false;
+        }
+        // Only a turn answering the approved plan's kickoff keeps carrying on.
+        let kickoff = sess
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.kind == "user"
+                    && !e
+                        .meta
+                        .iter()
+                        .any(|(k, v)| k == "continue" && *v == Value::Bool(true))
+            })
+            .map(|e| {
+                e.meta
+                    .iter()
+                    .any(|(k, v)| k == "kickoff" && *v == Value::Bool(true))
+            })
+            .unwrap_or(false);
+        if !kickoff {
+            return false;
+        }
+        if done > *done_prev {
+            *stalled = 0;
+        } else {
+            *stalled += 1;
+        }
+        *done_prev = done;
+        if *stalled >= MAX_STALLED || *rounds >= MAX_CARRY_ROUNDS {
+            return false;
+        }
+        *rounds += 1;
+        let next = sess
+            .todos
+            .iter()
+            .find(|t| t.status == "in_progress" || t.status == "running")
+            .or_else(|| {
+                sess.todos
+                    .iter()
+                    .find(|t| t.status != "completed" && t.status != "done")
+            })
+            .map(|t| t.content.clone())
+            .unwrap_or_default();
+        let left = total - done;
+        let content = prompts::plan_continue(left as i64, total as i64, &next);
+        let msg_seq = next_seq(&sess);
+        let msg = Entry {
+            seq: msg_seq,
+            kind: "user".into(),
+            role: "user".into(),
+            content,
+            in_context: true,
+            visible: false,
+            at: store::now_rfc3339(),
+            meta: vec![
+                ("mode".into(), json::s(config::WORK_EXECUTE)),
+                ("continue".into(), Value::Bool(true)),
+            ],
+            ..Default::default()
+        };
+        let note_text = format!("The plan has {} of {} steps left: carrying on", left, total);
+        let note = Entry {
+            seq: msg_seq + 1,
+            kind: "status".into(),
+            role: "system".into(),
+            content: note_text.clone(),
+            in_context: false,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        sess.entries.push(msg.clone());
+        sess.entries.push(note.clone());
+        self.sessions.save_no_sync(&sess).ok();
+        drop(sess);
+        self.publish(id, event::message_event(&msg));
+        self.publish(
+            id,
+            json::obj(vec![
+                ("type", json::s("status_entry")),
+                ("content", json::s(&note_text)),
+            ]),
+        );
+        true
     }
 
     fn start_child_turn(&self, id: &str, live: &Arc<Live>, agent: &config::Agent, task: &str) {
@@ -1924,6 +2107,7 @@ impl Engine {
                 .unwrap_or_else(|| sess.entries[idx].content.clone());
             // Drop everything from this message onwards, then send it again.
             sess.entries.truncate(idx);
+            restore_todos(&mut sess);
             new_text
         };
         self.send(id, &content, &[])?;
@@ -1931,6 +2115,13 @@ impl Engine {
     }
 
     /// Undo file writes made in the last turn by restoring the saved copies.
+    pub fn restore_todos_for(&self, id: &str) {
+        if let Ok(live) = self.live_for(id) {
+            let mut sess = live.session.lock().unwrap();
+            restore_todos(&mut sess);
+        }
+    }
+
     pub fn undo(&self, id: &str) -> CrateResult<i64> {
         let live = self.live_for(id)?;
         let items = std::mem::take(&mut *live.undo.lock().unwrap());
@@ -1985,6 +2176,128 @@ impl Engine {
     }
 }
 
+// restore_todos rewinds the todo list to the newest todo_write call among the
+// surviving entries, falling back to the approved plan's steps.
+fn restore_todos(sess: &mut store::Session) {
+    for i in (0..sess.entries.len()).rev() {
+        let e = &sess.entries[i];
+        if e.kind == "tool" && e.tool_name == "exit_plan_mode" {
+            if let Some(plan) = &sess.plan {
+                sess.todos = seed_todos(plan);
+                return;
+            }
+            continue;
+        }
+        if e.kind != "tool" || e.tool_name != "todo_write" {
+            continue;
+        }
+        let call_id = &e.tool_call_id;
+        let mut args: Option<String> = None;
+        for a in sess.entries.iter().rev() {
+            if a.kind != "assistant" {
+                continue;
+            }
+            if let Some(c) = a.tool_calls.iter().find(|c| c.id == *call_id) {
+                args = Some(c.args.clone());
+                break;
+            }
+        }
+        let Some(raw) = args else {
+            continue;
+        };
+        let Ok(v) = json::parse(&raw) else {
+            continue;
+        };
+        let Some(list) = v.get("todos").and_then(|t| t.as_arr()) else {
+            continue;
+        };
+        sess.todos = list
+            .iter()
+            .map(|t| store::Todo {
+                content: t.str_or("content", ""),
+                status: t.str_or("status", "pending"),
+            })
+            .collect();
+        return;
+    }
+    sess.todos.clear();
+}
+
+fn seed_todos(plan: &store::Plan) -> Vec<store::Todo> {
+    plan.steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| store::Todo {
+            content: s.clone(),
+            status: if i == 0 { "in_progress" } else { "pending" }.into(),
+        })
+        .collect()
+}
+
+fn clear_finished_todos(sess: &mut store::Session) -> bool {
+    let todos = &sess.todos;
+    let finished = !todos.is_empty()
+        && todos
+            .iter()
+            .all(|t| t.status == "done" || t.status == "completed");
+    if finished {
+        sess.todos.clear();
+    }
+    finished
+}
+
+fn merge_plan(existing: store::Plan, args: &Value) -> store::Plan {
+    let mut plan = existing;
+    if let Some(v) = args.get("title").and_then(|v| v.str()) {
+        plan.title = v.to_string();
+    }
+    if let Some(v) = args.get("goal").and_then(|v| v.str()) {
+        plan.goal = v.to_string();
+    }
+    if args.get("code").is_some() {
+        plan.code = json::str_list(args, "code");
+    }
+    if args.get("tests").is_some() {
+        plan.tests = json::str_list(args, "tests");
+    }
+    if args.get("validation").is_some() {
+        plan.validation = json::str_list(args, "validation");
+    }
+    if let Some(v) = args.get("migration").and_then(|v| v.str()) {
+        plan.migration = v.to_string();
+    }
+    if args.get("risks").is_some() {
+        plan.risks = json::str_list(args, "risks");
+    }
+    if args.get("steps").is_some() {
+        plan.steps = json::str_list(args, "steps");
+    }
+    if args.get("execution").is_some() {
+        plan.execution = args
+            .get("execution")
+            .and_then(|e| e.as_arr())
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        (
+                            x.opt_int("agent").unwrap_or(0),
+                            x.str_or("label", ""),
+                            x.str_or("goal", ""),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if args.get("open").is_some() {
+        plan.open = json::str_list(args, "open");
+    }
+    if let Some(v) = args.get("preview").and_then(|v| v.str()) {
+        plan.preview = v.to_string();
+    }
+    plan
+}
+
 trait RequestExt {
     fn outside_hint(&mut self, outside: bool, runner: &Runner);
 }
@@ -2030,5 +2343,91 @@ fn mime_of(data: &[u8], name: &str) -> String {
         "text/plain".into()
     } else {
         "application/octet-stream".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_todo_list_is_cleared_before_the_next_turn() {
+        let mut sess = store::Session {
+            todos: vec![
+                store::Todo {
+                    content: "a".into(),
+                    status: "completed".into(),
+                },
+                store::Todo {
+                    content: "b".into(),
+                    status: "done".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(clear_finished_todos(&mut sess));
+        assert!(sess.todos.is_empty());
+        sess.todos = vec![store::Todo {
+            content: "a".into(),
+            status: "in_progress".into(),
+        }];
+        assert!(!clear_finished_todos(&mut sess));
+        assert_eq!(sess.todos.len(), 1);
+    }
+
+    #[test]
+    fn plan_sections_merge_and_seed_first_step_in_progress() {
+        let draft = store::Plan {
+            title: "Ship".into(),
+            goal: "port".into(),
+            ..Default::default()
+        };
+        let args = json::parse(r#"{"tests":["cargo test"],"steps":["edit","test"]}"#).unwrap();
+        let merged = merge_plan(draft, &args);
+        assert_eq!(merged.title, "Ship");
+        assert_eq!(merged.goal, "port");
+        assert_eq!(merged.tests, vec!["cargo test"]);
+        let todos = seed_todos(&merged);
+        assert_eq!(todos.len(), 2);
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+    }
+
+    #[test]
+    fn restore_todos_rewinds_to_last_todo_write_or_plan() {
+        use crate::llm::types::ToolCall;
+        let mut sess = store::Session {
+            entries: vec![
+                store::Entry {
+                    seq: 2,
+                    kind: "assistant".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "todo_write".into(),
+                        args: r#"{"todos":[{"content":"one","status":"in_progress"},{"content":"two","status":"pending"}]}"#.into(),
+                    }],
+                    ..Default::default()
+                },
+                store::Entry {
+                    seq: 3,
+                    kind: "tool".into(),
+                    tool_name: "todo_write".into(),
+                    tool_call_id: "c1".into(),
+                    ..Default::default()
+                },
+            ],
+            todos: vec![store::Todo {
+                content: "stale".into(),
+                status: "done".into(),
+            }],
+            ..Default::default()
+        };
+        restore_todos(&mut sess);
+        assert_eq!(sess.todos.len(), 2);
+        assert_eq!(sess.todos[0].content, "one");
+        assert_eq!(sess.todos[0].status, "in_progress");
+        sess.entries.clear();
+        restore_todos(&mut sess);
+        assert!(sess.todos.is_empty());
     }
 }

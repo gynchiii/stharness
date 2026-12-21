@@ -188,14 +188,28 @@ fn lines_of(s: &str) -> Vec<String> {
 }
 
 pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
-    let (out, _) = render_frame(m);
+    let (out, _, _) = render_frame_meta(m);
     out_writer(out);
 }
 
-/// Renders the frame and also returns, for every terminal row, the transcript
-/// item index that owns it (-1 for chrome or gaps). Mouse click-to-expand maps
-/// a click row back through this owner list.
+#[derive(Debug, Clone, Default)]
+pub struct FrameMeta {
+    pub header_rows: usize,
+    pub view_rows: usize,
+    pub total_rows: usize,
+    pub trans_plain: Vec<String>,
+    pub box_top: usize,
+    pub box_rows: usize,
+}
+
+/// Renders the frame and returns, for every terminal row, the transcript item
+/// index that owns it (-1 for chrome or gaps).
 pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
+    let (s, r, _) = render_frame_meta(m);
+    (s, r)
+}
+
+pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     let h = m.height.max(10);
     let w = m.width.max(24);
     let th = &m.theme;
@@ -210,6 +224,10 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     let dock = dock_lines(m, w, left, th);
     let card = m.permission.is_some() || m.question.is_some();
     let (box_rows, cursor_row, cursor_col, cursor_visible) = composer_box(m, w, h, th, left, card);
+    let mut meta = FrameMeta {
+        box_rows: box_rows.len(),
+        ..Default::default()
+    };
     let header = if blank {
         Vec::new()
     } else {
@@ -240,10 +258,23 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
         let total = content.len();
         let max_start = total.saturating_sub(trans_rows);
         let start = max_start.saturating_sub(m.scroll).min(max_start);
+        meta.header_rows = header_len;
+        meta.view_rows = trans_rows;
+        meta.total_rows = total;
+        meta.trans_plain = content.iter().map(|s| strip_ansi(s)).collect();
+        let chat_sel = m.chat_sel();
         for i in 0..trans_rows {
             if start + i < total {
-                frame.push(content[start + i].clone());
-                let owner = owners.get(start + i).copied().unwrap_or(-1);
+                let idx = start + i;
+                let mut line = content[idx].clone();
+                if let Some(sel) = chat_sel {
+                    let line_w = meta.trans_plain[idx].chars().count();
+                    if let Some((lo, hi)) = sel.row_cols(idx, line_w) {
+                        line = crate::tui::selection::highlight_ansi_range(&line, lo, hi, th);
+                    }
+                }
+                frame.push(line);
+                let owner = owners.get(idx).copied().unwrap_or(-1);
                 row_items.push(owner);
             } else {
                 frame.push(String::new());
@@ -253,6 +284,7 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     }
     frame.extend(dock);
     let box_top = frame.len();
+    meta.box_top = box_top + 1;
     let has_box = !box_rows.is_empty();
     frame.extend(box_rows);
     if blank {
@@ -346,7 +378,7 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
             }
         }
     }
-    (out, row_map)
+    (out, row_map, meta)
 }
 
 fn write_line(s: &str, w: usize, page: &str) -> String {
@@ -860,39 +892,43 @@ fn composer_box(
     let max_vis = (h / 3).clamp(4, 14);
     let margin = " ".repeat(left);
 
-    let (rows, cursor_row0, cursor_col, total): (Vec<String>, usize, usize, usize) =
-        if m.input.is_empty() {
-            let ph = if m.question.is_some() {
-                "Type your custom answer and press Enter (Esc to go back)"
-            } else {
-                PLACEHOLDER
-            };
-            let mut wrapped = wrap_text(ph, inner.max(1));
-            if wrapped.is_empty() {
-                wrapped.push(String::new());
-            }
-            let total = wrapped.len();
-            (wrapped, 0, 0, total)
+    let (rows, line_starts, cursor_row0, cursor_col, total): (
+        Vec<String>,
+        Vec<usize>,
+        usize,
+        usize,
+        usize,
+    ) = if m.input.is_empty() {
+        let ph = if m.question.is_some() {
+            "Type your custom answer and press Enter (Esc to go back)"
         } else {
-            let layout = layout_input(&m.input, inner);
-            let (r, c) = cursor_in_layout(&layout, m.cursor);
-            let total = layout.len();
-            let vis = layout.len().min(max_vis);
-            let max_scroll = layout.len().saturating_sub(vis);
-            let mut sc = m.scroll.min(max_scroll);
-            if sc > r {
-                sc = r;
-            } else if r >= sc + vis {
-                sc = r + 1 - vis;
-            }
-            sc = sc.min(max_scroll);
-            let rows: Vec<String> = layout[sc..sc + vis]
-                .iter()
-                .map(|l| l.text.clone())
-                .collect();
-            let cr = r.saturating_sub(sc);
-            (rows, cr, c, total)
+            PLACEHOLDER
         };
+        let mut wrapped = wrap_text(ph, inner.max(1));
+        if wrapped.is_empty() {
+            wrapped.push(String::new());
+        }
+        let total = wrapped.len();
+        (wrapped, Vec::new(), 0, 0, total)
+    } else {
+        let layout = layout_input(&m.input, inner);
+        let (r, c) = cursor_in_layout(&layout, m.cursor);
+        let total = layout.len();
+        let vis = layout.len().min(max_vis);
+        let max_scroll = layout.len().saturating_sub(vis);
+        let mut sc = 0usize;
+        if r >= vis {
+            sc = r + 1 - vis;
+        }
+        sc = sc.min(max_scroll);
+        let rows: Vec<String> = layout[sc..sc + vis]
+            .iter()
+            .map(|l| l.text.clone())
+            .collect();
+        let starts: Vec<usize> = layout[sc..sc + vis].iter().map(|l| l.start).collect();
+        let cr = r.saturating_sub(sc);
+        (rows, starts, cr, c, total)
+    };
     let empty_input = m.input.is_empty();
     let animating = m.busy;
     let title = composer_title(m);
@@ -949,11 +985,16 @@ fn composer_box(
 
     let mut out: Vec<String> = Vec::new();
     out.push(top);
+    let input_sel = m.input_sel();
     for (i, r) in rows.iter().enumerate() {
+        let clipped = clip_plain(r, inner);
         let content = if empty_input {
-            format!("{}{}{}", th.muted, clip_plain(r, inner), RESET)
+            format!("{}{}{}", th.muted, clipped, RESET)
+        } else if let Some((lo, hi)) = input_sel {
+            let start = line_starts.get(i).copied().unwrap_or(0);
+            crate::tui::selection::style_input_selection(&clipped, start, lo, hi, th)
         } else {
-            format!("{}{}{}", th.text, clip_plain(r, inner), RESET)
+            format!("{}{}{}", th.text, clipped, RESET)
         };
         out.push(line(&content, (i + 1) as f64, i == 0));
     }
@@ -1031,19 +1072,19 @@ fn composer_box(
     );
     out.push(bottom);
 
-    let cursor_visible = empty_input || cursor_row0 < rows.len();
+    let cursor_visible = (empty_input || cursor_row0 < rows.len()) && input_sel.is_none();
     (out, cursor_row0, cursor_col, cursor_visible)
 }
 
 #[derive(Debug, Clone, Default)]
-struct InputLine {
-    text: String,
-    start: usize,
-    end: usize,
-    next: usize,
+pub struct InputLine {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub next: usize,
 }
 
-fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
+pub fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
     let w = w.max(1);
     let mut out: Vec<InputLine> = Vec::new();
     let mut pos = 0usize;
@@ -1111,7 +1152,7 @@ fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
     out
 }
 
-fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
+pub fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
     if lines.is_empty() {
         return (0, 0);
     }
@@ -1138,6 +1179,31 @@ fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
     }
     let last = lines.last().unwrap();
     (lines.len() - 1, last.text.chars().count())
+}
+
+pub fn rune_at_layout(lines: &[InputLine], row: usize, col: usize) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let row = row.min(lines.len() - 1);
+    let l = &lines[row];
+    let line_len = l.end.saturating_sub(l.start);
+    l.start + col.min(line_len)
+}
+
+pub fn composer_left(m: &Model) -> usize {
+    let w = m.width.max(24);
+    if empty(m) {
+        let bw = w.saturating_sub(4).min(84);
+        (w.saturating_sub(bw) / 2).max(1)
+    } else {
+        BOX_LEFT
+    }
+}
+
+pub fn composer_inner(m: &Model) -> usize {
+    let w = m.width.max(24);
+    w.saturating_sub(2 * composer_left(m) + 3).max(1)
 }
 
 fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
@@ -2973,40 +3039,96 @@ fn build_overlay(
             );
             Some((b, t, l, false))
         }
-        Overlay::Drawer { tab } => {
-            let tabs = ["Todos", "Agents", "Shells"];
+        Overlay::Drawer {
+            tab,
+            cursor,
+            show_inactive,
+        } => {
+            let todos = m.todos();
+            let todo_done = todos
+                .iter()
+                .filter(|(_, s)| s == "done" || s == "completed")
+                .count();
+            let kids_all = m.children();
+            let kid_active = |k: &Value| {
+                let s = k.str_or("state", "");
+                s != "" && s != "idle" && s != "stopped" && s != "failed"
+            };
+            let kids: Vec<Value> = kids_all
+                .iter()
+                .filter(|k| *show_inactive || kid_active(k))
+                .cloned()
+                .collect();
+            let active_kids = kids_all.iter().filter(|k| kid_active(k)).count();
+            let mut todo_tab = format!("Todos {}/{}", todo_done, todos.len());
+            if todos.is_empty() {
+                todo_tab = "Todos".into();
+            }
+            let mut sub_tab = "Subagents".to_string();
+            if active_kids > 0 {
+                sub_tab.push_str(&format!(" {}", active_kids));
+            } else if *show_inactive && !kids_all.is_empty() {
+                sub_tab.push_str(&format!(" {}", kids_all.len()));
+            }
+            let tabs = [todo_tab, sub_tab, "Shells".to_string()];
             let mut lines: Vec<String> = Vec::new();
             match *tab {
                 0 => {
-                    let todos = m.todos();
                     if todos.is_empty() {
-                        lines.push("No todos in this session".to_string());
+                        lines.push("No active todos".to_string());
                     }
-                    for (c, st) in todos {
+                    let start = cursor.saturating_sub(3).min(todos.len().saturating_sub(7));
+                    for (_i, (c, st)) in todos.iter().enumerate().skip(start).take(7) {
                         let mark = match st.as_str() {
-                            "completed" | "done" => "✓",
-                            "in_progress" | "running" => "…",
-                            _ => "·",
+                            "completed" | "done" => "[✓]",
+                            "in_progress" | "running" => "[▸]",
+                            _ => "[ ]",
                         };
                         lines.push(format!("{} {}", mark, c));
                     }
                 }
                 1 => {
-                    let kids = m.children();
                     if kids.is_empty() {
-                        lines.push("No subagents in this session".to_string());
+                        if !kids_all.is_empty() && !*show_inactive {
+                            lines.push(format!(
+                                "No active subagents ({} finished, press ctrl+a to show)",
+                                kids_all.len()
+                            ));
+                        } else {
+                            lines.push("No active subagents".to_string());
+                        }
                     }
-                    for k in kids {
-                        lines.push(format!(
-                            "{} {} {}",
-                            k.str_or("id", ""),
-                            k.str_or("title", ""),
-                            k.str_or("state", "")
-                        ));
+                    for (_i, k) in kids.iter().enumerate().take(7) {
+                        let dot = if kid_active(k) { "●" } else { "○" };
+                        let title = {
+                            let t = k.str_or("title", "");
+                            if t.is_empty() {
+                                k.str_or("id", "").to_string()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let agent = {
+                            let a = k.str_or("agent", "");
+                            if a.is_empty() {
+                                "agent".to_string()
+                            } else {
+                                a.to_string()
+                            }
+                        };
+                        let state = {
+                            let s = k.str_or("state", "");
+                            if s.is_empty() {
+                                "idle".to_string()
+                            } else {
+                                s.to_string()
+                            }
+                        };
+                        lines.push(format!("{} {} {} · {}", dot, title, agent, state));
                     }
                 }
                 _ => {
-                    lines.push("Background shells are listed by the processes tool".to_string());
+                    lines.push("No active background shells".to_string());
                 }
             }
             let sub = tabs
@@ -3031,14 +3153,15 @@ fn build_overlay(
                     active: false,
                 })
                 .collect();
+            let cur = (*cursor).min(items.len().saturating_sub(1));
             let (b, t, l) = palette_box(
                 "Activity",
                 false,
                 "",
                 &sub,
                 &items,
-                0,
-                "Tab/←→ switch · Esc close",
+                cur,
+                "tabs ←/→ · ↑↓ move · ctrl+a inactive · Esc close",
                 w,
                 h,
                 th,
@@ -3064,6 +3187,51 @@ fn build_overlay(
                 false,
                 "",
                 "Thinking budget for the next turns in this session",
+                &items,
+                cur,
+                "↑↓ move · Enter apply · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
+        Overlay::Verbosity { index } => {
+            let levels: [(&str, &str); 3] = [
+                (
+                    "low",
+                    "Minimal: hides thoughts and collapses tool output to one line",
+                ),
+                (
+                    "medium",
+                    "Balanced: collapsed thoughts and compact tool previews",
+                ),
+                (
+                    "high",
+                    "Full detail: expands thoughts and up to 40 lines of tool output",
+                ),
+            ];
+            let cur_level = if m.verbosity.is_empty() {
+                "medium"
+            } else {
+                m.verbosity.as_str()
+            };
+            let items: Vec<PaletteItem> = levels
+                .iter()
+                .map(|(l, hint)| PaletteItem {
+                    name: l.to_string(),
+                    badge: String::new(),
+                    category: String::new(),
+                    hint: hint.to_string(),
+                    active: *l == cur_level,
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Verbosity",
+                false,
+                "",
+                "Controls transcript detail (saved in tui-verbosity)",
                 &items,
                 cur,
                 "↑↓ move · Enter apply · Esc close",
