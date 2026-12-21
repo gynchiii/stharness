@@ -163,9 +163,10 @@ pub fn run(opt: Options) -> Result<(), String> {
             last_clock = Instant::now();
             m.tick = m.tick.wrapping_add(1);
             let (nw, nh) = crate::term::size(1, m.width, m.height);
-            if nw != m.width || nh != m.height {
-                m.width = nw;
-                m.height = nh;
+            if apply_terminal_size(&mut m, nw, nh) {
+                // A pane resize while idle must repaint right away, otherwise
+                // the old-width frame lingers until some unrelated event.
+                dirty = true;
             }
             if dirty || m.busy || m.overlay_changes_theme() {
                 if dirty || last_draw.elapsed() > Duration::from_millis(45) {
@@ -286,11 +287,8 @@ fn new_session(c: &Client, m: &mut Model) {
 }
 
 fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
-    if m.overlay != Overlay::None {
-        handle_overlay_key(c, m, &k, quit);
-        m.tick = m.tick.wrapping_add(1);
-        return;
-    }
+    // Global double-tap Ctrl+C quit: works over overlays and never clears the
+    // input or closes open cards on the first press, like ronto.
     if k.is("ctrl-c") {
         if m.quit_armed {
             *quit = true;
@@ -301,6 +299,11 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         return;
     }
     m.quit_armed = false;
+    if m.overlay != Overlay::None {
+        handle_overlay_key(c, m, &k, quit);
+        m.tick = m.tick.wrapping_add(1);
+        return;
+    }
     match k.name.as_str() {
         "esc" => {
             if m.busy {
@@ -515,6 +518,19 @@ pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     }
     item.expanded = !item.expanded;
     Some(idx as usize)
+}
+
+/// Applies terminal dimensions to the model; true when anything changed so the
+/// caller marks the frame dirty and repaints immediately (tmux pane resize bug).
+fn apply_terminal_size(m: &mut Model, width: usize, height: usize) -> bool {
+    let width = width.max(24);
+    let height = height.max(10);
+    if width == m.width && height == m.height {
+        return false;
+    }
+    m.width = width;
+    m.height = height;
+    true
 }
 
 fn toggle_plan(c: &Client, m: &mut Model) {
@@ -1695,11 +1711,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_resize_marks_frame_changed() {
+        let mut m = Model::new(60, 20, "0.6.0", "");
+        assert!(!apply_terminal_size(&mut m, 60, 20));
+        assert!(apply_terminal_size(&mut m, 100, 30));
+        assert_eq!((m.width, m.height), (100, 30));
+        assert!(!apply_terminal_size(&mut m, 100, 30));
+        let (frame, _) = view::render_frame(&m);
+        for row in 1..=30 {
+            assert!(
+                frame.contains(&format!("\x1b[{};1H\x1b[48;2;18;16;18m", row)),
+                "row {} was not repainted at the new size",
+                row
+            );
+        }
+    }
+
+    #[test]
     fn slash_recognises_commands() {
         let cmds = view::slash_commands();
         assert!(cmds.iter().any(|(c, _)| *c == "/theme"));
         assert!(cmds.iter().any(|(c, _)| *c == "/diff"));
         assert!(cmds.iter().any(|(c, _)| *c == "/mcp"));
+    }
+
+    #[test]
+    fn double_ctrl_c_arms_notice_then_quits_even_over_overlay() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.overlay = Overlay::Help;
+        let mut quit = false;
+        let kitty = |raw: &[u8]| keys::parse(raw).0.remove(0);
+        handle_key(&c, &mut m, kitty(b"\x1b[99;5u"), &mut quit);
+        assert!(!quit);
+        assert!(m.quit_armed);
+        assert_eq!(m.notice.as_deref(), Some("Press Ctrl+C again to quit"));
+        handle_key(&c, &mut m, kitty(b"\x1b[99;5u"), &mut quit);
+        assert!(quit);
     }
 
     #[test]

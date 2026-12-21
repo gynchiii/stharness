@@ -46,7 +46,7 @@ the URL file.
 | `server` | HTTP routes (state, sessions, files, git, allowlist, agents, memory, routines, config, search, MCP), auth, origin check, SSE hub with a 512-event ring |
 | `service` | launchd plist and systemd unit as pure functions |
 | `update` | GitHub releases check, checksum verification, atomic replace |
-| `tui` | raw-terminal client with NEKOPARA theme and st emblem, slash menu, @ mentions, drafts, overlays (git, mcp, effort, drawer), SSE client |
+| `tui` | raw-terminal client with dark rose NEKOPARA theme and compact pixel star emblem, slash menu, @ mentions, drafts, overlays (git, mcp, effort, drawer), SSE client |
 | `eval` | benchmark tasks, JSONL traces and compare |
 
 ## 3. Concurrency
@@ -64,8 +64,12 @@ Everything lives under `~/.stharness` (or `$STHARNESS_HOME`): `config.json`,
 
 ## 5. Identity
 
-The default theme `stharness` maps the NEKOPARA palette: neutral slate page
-#555154, darker panels #3c3c41 to #646169, muted #858188, edge #cfa6b4, text
-#ebe3e7, with cooler teal #7fa7a5 and deeper mint #86b894 accents.
-The emblem is an 11x9 pixel star rendered as full-block cells with a multitone half border; the
-wordmark is `S T H A R N E S S` with the `HARNESS` badge.
+The default theme `stharness` maps the NEKOPARA dark rose palette: near-black
+page #121012, panels #161316 to #1e1a1e, muted #756a70, edge #d98fa6, accent
+#ea9fb7, text #f1e8ec, with muted teal #7faeaa, mint #8fd3a0 and amber
+#e6ba78 accents. The layout borrows Grok's minimal dark chrome: a thin
+rounded prompt box with a rose chevron and slim pulsing border, flat prompt
+bands, muted collapsed thoughts and tool rows with right-aligned `[done]`
+status. The emblem is a compact 11x6 pixel star rendered as full-block cells
+with a multitone half border; the wordmark is `S T H A R N E S S` with the
+`HARNESS` badge.

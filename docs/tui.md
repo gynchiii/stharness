@@ -15,21 +15,26 @@ stharness --home /path/state  # uses a custom state directory
 
 ## Interface
 
-- **Empty screen.** Centered pixel star emblem with a multitone half border in the NEKOPARA palette,
-  the `S T H A R N E S S` wordmark with the `HARNESS` badge, active agent,
-  model, version and the dashed composer box labelled `STHARNESS` at its top
-  right. Bottom footer shows the short project path and the primary shortcuts.
-- **Header and footer.** Compact title bar with `◆` title, branch/MCP status,
-  verbosity pill and permission policy (`IDGAF` for full auto); a thin rule
-  underneath. The composer's bottom line shows mode, model, reasoning effort
-  and the right-aligned context meter.
-- **Transcript.** Shaded thought rows and tool cards (command plus up to eight
-  output lines with `… N more lines`), framed user cards, markdown assistant
-  replies (fenced code blocks, headings, lists, inline code and emphasis),
-  per-turn completion telemetry (mode, model, duration, Tok/s and age) and a
-  bottom-anchored scroll window. Clicking a tool card with more than eight
-  output lines, or a thought row longer than one wrapped line, expands it to
-  show the full content; clicking again folds it back, like ronto.
+- **Empty screen.** Centered compact 11x6 pixel star emblem with a multitone
+  half border in the dark rose NEKOPARA palette, the `S T H A R N E S S`
+  wordmark with the `HARNESS` badge, active agent, model, version and the slim
+  rounded composer box labelled `STHARNESS` at its top right. Bottom footer
+  shows the short project path and the primary shortcuts.
+- **Header and footer.** Understated title bar with a rose `◆`, title, MCP
+  status, verbosity and permission policy (`IDGAF` for full auto); a thin rule
+  underneath. The composer's inner meta line shows mode, model, reasoning
+  effort and the right-aligned context meter.
+- **Transcript.** Flat prompt bands with a rose `❯` chevron, minimal muted
+  collapsed thoughts, compact tool rows (name, summary, right-aligned `[done]`
+  status and up to eight output lines with `… N more lines`), markdown
+  assistant replies (fenced code blocks, headings, lists, inline code and
+  emphasis), per-turn completion telemetry (mode, model, duration, Tok/s and
+  age) and a bottom-anchored scroll window. Clicking a tool card with more than
+  eight output lines, or a thought row longer than one wrapped line, expands
+  it to show the full content; clicking again folds it back, like ronto.
+- **Composer.** A dark rounded prompt box with a thin pulsing border, rose `❯`
+  chevron, right-side `STHARNESS`/status label and compact `execute · model ·
+  effort` meta line.
 - **Command palette.** `Ctrl+X` opens the grouped modal (Session, Model &
   agent, Workspace & git, Harness settings, Appearance & system) with a filter
   prompt, right-aligned shortcut badges, active-row highlight and `N/30`

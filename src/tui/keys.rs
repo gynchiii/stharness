@@ -50,6 +50,96 @@ impl Key {
     }
 }
 
+/// Builds a key from a CSI-u / modifyOtherKeys codepoint and xterm modifier
+/// value. Both protocols encode modifiers as 1 + bitmask: shift 1, alt 2,
+/// ctrl 4. This is how modern terminals send Ctrl+C after `>1u`/`>4;2m`.
+fn modified_key(code: u32, mods: u32) -> Key {
+    let bits = mods.saturating_sub(1);
+    let shift = bits & 1 != 0;
+    let alt = bits & 2 != 0;
+    let ctrl = bits & 4 != 0;
+    let make = |name: String, rune: Option<char>| Key {
+        name,
+        rune,
+        paste: String::new(),
+        x: 0,
+        y: 0,
+        button: 0,
+        down: false,
+    };
+    match code {
+        13 | 10 => {
+            let name = match (ctrl, alt, shift) {
+                (false, false, true) => "shift-enter",
+                (false, true, false) => "alt-enter",
+                (true, false, false) => "ctrl-enter",
+                (false, false, false) => "enter",
+                _ => "enter",
+            };
+            make(name.into(), None)
+        }
+        9 => {
+            let name = if shift {
+                "shift-tab"
+            } else if alt {
+                "alt-tab"
+            } else {
+                "tab"
+            };
+            make(name.into(), None)
+        }
+        27 => make("esc".into(), None),
+        127 | 8 => make("backspace".into(), None),
+        32 => {
+            if ctrl {
+                make("ctrl-space".into(), Some(' '))
+            } else {
+                Key::ch(' ')
+            }
+        }
+        _ => {
+            let mut ch = char::from_u32(code).unwrap_or('?');
+            if shift && !ctrl && ch.is_ascii_lowercase() {
+                ch = ch.to_ascii_uppercase();
+            }
+            if ctrl && ch.is_ascii_alphabetic() {
+                let letter = ch.to_ascii_lowercase();
+                if alt {
+                    make(format!("ctrl-alt-{}", letter), Some(letter))
+                } else {
+                    make(format!("ctrl-{}", letter), Some(letter))
+                }
+            } else if alt {
+                let base = Key::ch(ch);
+                make(format!("alt-{}", base.name), base.rune)
+            } else {
+                Key::ch(ch)
+            }
+        }
+    }
+}
+
+fn parse_csi_u(body: &str) -> Option<Key> {
+    let mut parts = body.split(';');
+    let code: u32 = parts.next()?.parse().ok()?;
+    let mod_field = parts.next().unwrap_or("1");
+    let mods: u32 = mod_field
+        .split(':')
+        .next()
+        .unwrap_or("1")
+        .parse()
+        .unwrap_or(1);
+    Some(modified_key(code, mods))
+}
+
+fn parse_modify_other_keys(body: &str) -> Option<Key> {
+    let rest = body.strip_prefix("27;")?;
+    let mut parts = rest.split(';');
+    let mods: u32 = parts.next()?.parse().ok()?;
+    let code: u32 = parts.next()?.parse().ok()?;
+    Some(modified_key(code, mods))
+}
+
 /// Parse one byte stream buffer into keys. Returns (keys, bytes consumed).
 pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
     let mut keys = Vec::new();
@@ -79,35 +169,50 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                         'Z' => keys.push(Key::named("shift-tab")),
                         '~' => {
                             let num = seq.trim_start_matches('[').trim_end_matches('~');
-                            match num {
-                                "1" | "7" => keys.push(Key::named("home")),
-                                "4" | "8" => keys.push(Key::named("end")),
-                                "5" => keys.push(Key::named("pageup")),
-                                "6" => keys.push(Key::named("pagedown")),
-                                "3" => keys.push(Key::named("delete")),
-                                "200" => {
-                                    // Bracketed paste start: read until end marker.
-                                    let rest = &data[j + 1..];
-                                    let end = rest.windows(6).position(|w| w == b"\x1b[201~");
-                                    if let Some(pos) = end {
-                                        let text =
-                                            String::from_utf8_lossy(&rest[..pos]).to_string();
-                                        keys.push(Key {
-                                            name: "paste".into(),
-                                            rune: None,
-                                            paste: text,
-                                            x: 0,
-                                            y: 0,
-                                            button: 0,
-                                            down: false,
-                                        });
-                                        i = j + 1 + pos + 6;
-                                        continue;
-                                    } else {
-                                        break;
-                                    }
+                            if num.starts_with("27;") {
+                                if let Some(k) = parse_modify_other_keys(num) {
+                                    keys.push(k);
                                 }
-                                _ => {}
+                            } else {
+                                match num {
+                                    "1" | "7" => keys.push(Key::named("home")),
+                                    "4" | "8" => keys.push(Key::named("end")),
+                                    "5" => keys.push(Key::named("pageup")),
+                                    "6" => keys.push(Key::named("pagedown")),
+                                    "3" => keys.push(Key::named("delete")),
+                                    "200" => {
+                                        // Bracketed paste start: read until end marker.
+                                        let rest = &data[j + 1..];
+                                        let end = rest.windows(6).position(|w| w == b"\x1b[201~");
+                                        if let Some(pos) = end {
+                                            let text =
+                                                String::from_utf8_lossy(&rest[..pos]).to_string();
+                                            keys.push(Key {
+                                                name: "paste".into(),
+                                                rune: None,
+                                                paste: text,
+                                                x: 0,
+                                                y: 0,
+                                                button: 0,
+                                                down: false,
+                                            });
+                                            i = j + 1 + pos + 6;
+                                            continue;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        'u' => {
+                            let body = seq
+                                .trim_start_matches('[')
+                                .strip_suffix('u')
+                                .unwrap_or(seq.as_str());
+                            if let Some(k) = parse_csi_u(body) {
+                                keys.push(k);
                             }
                         }
                         'M' | 'm' => {
@@ -249,6 +354,23 @@ mod tests {
         assert_eq!(keys[0].button, 64);
         assert_eq!(keys[0].x, 10);
         assert_eq!(keys[0].y, 5);
+    }
+
+    #[test]
+    fn parses_kitty_and_modify_other_keys_ctrl_c() {
+        let (keys, used) = parse(b"\x1b[99;5u\x1b[99;5u");
+        assert_eq!(used, 14);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].name, "ctrl-c");
+        assert!(keys[0].is("ctrl-c"));
+        assert_eq!(keys[1].name, "ctrl-c");
+        let (keys, _) = parse(b"\x1b[27;5;99~");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "ctrl-c");
+        let (keys, _) = parse(b"\x1b[13;2u");
+        assert_eq!(keys[0].name, "shift-enter");
+        let (keys, _) = parse(b"\x1b[115;5u");
+        assert_eq!(keys[0].name, "ctrl-s");
     }
 
     #[test]
