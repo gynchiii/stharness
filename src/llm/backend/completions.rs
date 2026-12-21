@@ -244,10 +244,20 @@ fn normalise_finish(r: &str) -> String {
     }
 }
 
+fn append_once(dst: &mut String, piece: &str) {
+    // A server may resend the whole id or name on every fragment; a real
+    // streamed piece is only skipped when it equals what we already hold.
+    if piece.is_empty() || dst == piece {
+        return;
+    }
+    dst.push_str(piece);
+}
+
 struct Accum {
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
+    last_tool_idx: Option<usize>,
     finish_reason: String,
     usage: Option<CapturedUsage>,
     timings: Option<Timings>,
@@ -262,6 +272,7 @@ impl Accum {
             content: String::new(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
+            last_tool_idx: None,
             finish_reason: String::new(),
             usage: None,
             timings: None,
@@ -341,17 +352,28 @@ fn dispatch_chat(
                 on(Event::content(&c));
             }
         }
-        if let Some(r) = delta.opt_str("reasoning_content") {
+        let reasoning = delta
+            .opt_str("reasoning_content")
+            .filter(|s| !s.is_empty())
+            .or_else(|| delta.opt_str("reasoning"));
+        if let Some(r) = reasoning {
             if !r.is_empty() {
                 acc.reasoning.push_str(&r);
                 on(Event::reasoning(&r));
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_arr()) {
-            for (pos, call) in calls.iter().enumerate() {
-                let index = call.opt_int("index").map(|n| n as usize).unwrap_or(pos);
-                let id = call.str_or("id", "");
-                let (name, args_frag) = match call.get("function") {
+            for call in calls.iter() {
+                // An absent index reuses the last one seen, like Go's stream
+                // state when a server omits the index on fragments.
+                let index = call
+                    .opt_int("index")
+                    .map(|n| n.max(0) as usize)
+                    .or(acc.last_tool_idx)
+                    .unwrap_or(0);
+                acc.last_tool_idx = Some(index);
+                let id_frag = call.str_or("id", "");
+                let (name_frag, args_frag) = match call.get("function") {
                     Some(f) => (
                         f.str_or("name", ""),
                         match f.get("arguments") {
@@ -365,18 +387,17 @@ fn dispatch_chat(
                 while acc.tool_calls.len() <= index {
                     acc.tool_calls.push(ToolCall::default());
                 }
-                if !id.is_empty() {
-                    acc.tool_calls[index].id = id.clone();
-                }
-                if !name.is_empty() {
-                    acc.tool_calls[index].name = name.clone();
-                }
+                append_once(&mut acc.tool_calls[index].id, &id_frag);
+                append_once(&mut acc.tool_calls[index].name, &name_frag);
                 acc.tool_calls[index].args.push_str(&args_frag);
+                // Every fragment carries the stable call id and name so the
+                // transcript appends arguments to one row, never one row per
+                // token fragment.
                 on(Event {
                     kind: Some(EventKind::ToolCall),
                     index,
-                    id,
-                    name,
+                    id: acc.tool_calls[index].id.clone(),
+                    name: acc.tool_calls[index].name.clone(),
                     arguments: args_frag,
                     ..Default::default()
                 });
@@ -398,4 +419,74 @@ pub fn with_model(base: &str, path: &str, model: &str) -> String {
         return format!("{}{}", base, path);
     }
     format!("{}{}?model={}", base, path, Url::query_value(model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_fragments_keep_stable_id_name_and_index() {
+        let mut acc = Accum::new();
+        let mut calls = Vec::<Event>::new();
+        let mut on = |ev: Event| {
+            if matches!(ev.kind, Some(EventKind::ToolCall)) {
+                calls.push(ev);
+            }
+        };
+        dispatch_chat(
+            &mut acc,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"bash","arguments":"{\"command\":\""}}]}}],"model":"m"}"#,
+            &mut on,
+        )
+        .unwrap();
+        dispatch_chat(
+            &mut acc,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"git show"}}]}}]}"#,
+            &mut on,
+        )
+        .unwrap();
+        // Some builds resend the whole id/name on later fragments.
+        dispatch_chat(
+            &mut acc,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"bash","arguments":" --stat\"}"}}]}}]}"#,
+            &mut on,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 3);
+        for ev in &calls {
+            assert_eq!(ev.id, "call_b");
+            assert_eq!(ev.name, "bash");
+            assert_eq!(ev.index, 0);
+        }
+        assert_eq!(acc.tool_calls[0].args, r#"{"command":"git show --stat"}"#);
+        assert_eq!(acc.tool_calls[0].id, "call_b");
+        assert_eq!(acc.tool_calls[0].name, "bash");
+    }
+
+    #[test]
+    fn absent_index_reuses_last_tool_call() {
+        let mut acc = Accum::new();
+        let mut calls = Vec::<Event>::new();
+        let mut on = |ev: Event| {
+            if matches!(ev.kind, Some(EventKind::ToolCall)) {
+                calls.push(ev);
+            }
+        };
+        dispatch_chat(
+            &mut acc,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_z","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#,
+            &mut on,
+        )
+        .unwrap();
+        dispatch_chat(
+            &mut acc,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"a.txt\"}"}}]}}]}"#,
+            &mut on,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|ev| ev.id == "call_z" && ev.index == 1));
+        assert_eq!(acc.tool_calls[1].args, r#"{"path":"a.txt"}"#);
+    }
 }

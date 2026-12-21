@@ -304,6 +304,8 @@ fn dispatch(acc: &mut Acc, v: &Value, on: &mut dyn FnMut(Event)) {
             on(Event {
                 kind: Some(EventKind::ToolCall),
                 index,
+                id: acc.calls[index].id.clone(),
+                name: acc.calls[index].name.clone(),
                 arguments: d,
                 ..Default::default()
             });

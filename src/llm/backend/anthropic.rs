@@ -297,7 +297,8 @@ struct Acc {
     content: String,
     reasoning: String,
     calls: Vec<ToolCall>,
-    blocks: Vec<(usize, String)>, // (index, kind)
+    blocks: Vec<(usize, String)>,     // (block index, kind)
+    call_blocks: Vec<(usize, usize)>, // (block index, calls index)
     finish_reason: String,
     usage: Option<CapturedUsage>,
     chunks: usize,
@@ -344,11 +345,13 @@ fn dispatch(acc: &mut Acc, v: &Value, on: &mut dyn FnMut(Event)) {
                 if bt == "tool_use" {
                     let id = block.str_or("id", "");
                     let name = block.str_or("name", "");
+                    let call_index = acc.calls.len();
                     acc.calls.push(ToolCall {
                         id: id.clone(),
                         name: name.clone(),
                         args: String::new(),
                     });
+                    acc.call_blocks.push((index, call_index));
                     on(Event {
                         kind: Some(EventKind::ToolCall),
                         index,
@@ -378,12 +381,27 @@ fn dispatch(acc: &mut Acc, v: &Value, on: &mut dyn FnMut(Event)) {
                     }
                     "input_json_delta" => {
                         if let Some(t) = delta.opt_str("partial_json") {
-                            if let Some(call) = acc.calls.last_mut() {
-                                call.args.push_str(&t);
-                            }
+                            let ci = match acc
+                                .call_blocks
+                                .iter()
+                                .rev()
+                                .find(|(block, _)| *block == index)
+                                .map(|(_, ci)| *ci)
+                            {
+                                Some(ci) => ci,
+                                None => {
+                                    acc.calls.push(ToolCall::default());
+                                    let ci = acc.calls.len() - 1;
+                                    acc.call_blocks.push((index, ci));
+                                    ci
+                                }
+                            };
+                            acc.calls[ci].args.push_str(&t);
                             on(Event {
                                 kind: Some(EventKind::ToolCall),
                                 index,
+                                id: acc.calls[ci].id.clone(),
+                                name: acc.calls[ci].name.clone(),
                                 arguments: t,
                                 ..Default::default()
                             });

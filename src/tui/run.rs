@@ -308,10 +308,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         "esc" => {
             if m.busy {
                 if m.stop_armed {
-                    m.stop_armed = false;
-                    if let Err(e) = c.stop(&m.session_id) {
-                        m.notice = Some(e);
-                    }
+                    request_stop(c, m);
                 } else {
                     m.stop_armed = true;
                     m.notice = Some("Press Esc again to stop the turn".into());
@@ -615,15 +612,19 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
         return false;
     }
     if text.starts_with('/') {
+        // Clear the composer before running the command so keys typed while a
+        // stop request is in flight cannot append into the command and resend
+        // it as chat text.
+        m.input.clear();
+        m.cursor = 0;
+        m.slash_index = 0;
         match run_slash(c, m, &text) {
-            SlashOutcome::Handled => {
-                m.input.clear();
-                m.cursor = 0;
-                m.slash_index = 0;
-                return false;
-            }
+            SlashOutcome::Handled => return false,
             SlashOutcome::Quit => return true,
-            SlashOutcome::NotSlash => {}
+            SlashOutcome::NotSlash => {
+                m.input = text.clone();
+                m.cursor = m.input.chars().count();
+            }
         }
     }
     let files = mention_files(m, &text);
@@ -655,6 +656,25 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
         Err(e) => m.notice = Some(e),
     }
     false
+}
+
+/// Requests that the daemon stop the running turn without blocking the TUI
+/// main loop; the done event clears the notice and busy state when it lands.
+fn request_stop(c: &Client, m: &mut Model) {
+    m.stop_armed = false;
+    if m.session_id.is_empty() {
+        return;
+    }
+    if !m.busy {
+        m.notice = Some("No turn is running".into());
+        return;
+    }
+    let client = c.clone();
+    let id = m.session_id.clone();
+    std::thread::spawn(move || {
+        let _ = client.stop(&id);
+    });
+    m.notice = Some("Stopping turn...".into());
 }
 
 fn mention_files(m: &Model, text: &str) -> Vec<String> {
@@ -781,13 +801,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                 }
             }
         }
-        "/stop" => {
-            if !m.session_id.is_empty() {
-                if let Err(e) = c.stop(&m.session_id) {
-                    m.notice = Some(e);
-                }
-            }
-        }
+        "/stop" => request_stop(c, m),
         "/compact" => {
             if !m.session_id.is_empty() {
                 if let Err(e) = c.compact(&m.session_id) {
@@ -1835,5 +1849,24 @@ mod tests {
         let files = mention_files(&m, "read @a.txt and a@b.com");
         assert_eq!(files, vec!["a.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_command_is_async_and_clears_the_composer() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.input = "/stop".into();
+        m.cursor = 5;
+        let key = keys::parse(b"\r").0.remove(0);
+        let mut quit = false;
+        let started = Instant::now();
+        handle_key(&c, &mut m, key, &mut quit);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(!quit);
+        assert!(m.input.is_empty());
+        assert_eq!(m.notice.as_deref(), Some("Stopping turn..."));
+        assert!(!m.stop_armed);
     }
 }
