@@ -216,7 +216,7 @@ mod tests {
             home: "/Users/x/.stharness".into(),
             log: "/Users/x/.stharness/log".into(),
             path_env: "/opt:/usr/bin".into(),
-            listen: "127.0.0.1:7331".into(),
+            listen: "127.0.0.1:7333".into(),
         }
     }
 
@@ -228,7 +228,7 @@ mod tests {
         assert!(plist.contains("--listen"));
         let unit = unit_text(&spec(), "linux");
         assert!(unit.contains(
-            "ExecStart=/opt/stharness serve --home /Users/x/.stharness --listen 127.0.0.1:7331"
+            "ExecStart=/opt/stharness serve --home /Users/x/.stharness --listen 127.0.0.1:7333"
         ));
         assert!(unit.contains("Environment=PATH=/opt:/usr/bin"));
     }

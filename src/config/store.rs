@@ -524,7 +524,7 @@ mod tests {
         let s = open(p.clone()).unwrap();
         assert!(p.config.exists());
         assert!(p.allowlist.exists());
-        assert_eq!(s.config().listen, "127.0.0.1:7332");
+        assert_eq!(s.config().listen, "127.0.0.1:7333");
         let _ = std::fs::remove_dir_all(&p.home);
     }
 

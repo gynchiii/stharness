@@ -128,7 +128,7 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
     let listener = match std::net::TcpListener::bind(&listen_addr) {
         Ok(l) => l,
         Err(e) if !explicit && e.kind() == std::io::ErrorKind::AddrInUse => {
-            // The configured port is taken (for example by ronto on 7331): walk
+            // The configured port is taken (for example by ronto on 7332): walk
             // up until one binds, so a stale config never strands the TUI.
             let mut found = None;
             for bump in 1..=10 {

@@ -24,9 +24,10 @@ make install
 
 Running `stharness` opens the terminal UI in the current folder. If no local
 daemon is listening yet, `stharness` starts one in the background
-automatically on `127.0.0.1:7332` (one past ronto-harness on 7331, so both can
-run side by side; if the configured port is busy it walks up to the next free
-one) and writes its logs to `~/.stharness/log/`. `make install` copies
+automatically on `127.0.0.1:7333` (one past ronto-harness on 7332 and
+quecto-harness on 7331, so all three can run side by side; if the configured
+port is busy it walks up to the next free one) and writes its logs to
+`~/.stharness/log/`. `make install` copies
 `stharness` and `stharness-eval` into the first writable bin directory on
 PATH (`/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin`; override with
 `PREFIX=...`).
