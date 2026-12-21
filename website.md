@@ -1,6 +1,6 @@
-# Stharness website content brief (v0.6.4)
+# Stharness website content brief (v0.6.5)
 
-Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.4`).
+Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.5`).
 
 ## 1. Core positioning
 
@@ -11,7 +11,7 @@ Source-of-truth brief for updating the Stharness website. Every metric below was
 
 ## 2. Visual identity and screenshots ready to reuse
 
-- **Wordmark**: `S T H A R N E S S` + `HARNESS` badge + pixel star emblem with a multitone half border (11x6 compact, NEKOPARA identity).
+- **Wordmark**: lowercase `stharness` alone below the pixel star emblem (no `HARNESS` badge), star is a compact 15x12 pixel grid rendered in 15x6 terminal cells with a multitone half border (NEKOPARA identity).
 - **Default `stharness` TrueColor theme palette (NEKOPARA dark rose on near-black, Grok-inspired minimal TUI)**:
   - Page background: `#121012`
   - Code / tool background: `#191619`
@@ -108,7 +108,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **Honest acknowledgement of OpenCode's niche**:
   - OpenCode excels if you want a broad multi-cloud provider marketplace (20+ hosted APIs), a desktop GUI app, persistent multi-language LSP servers, or editor ACP plugins. Stharness intentionally trades that surface area for speed, simplicity, auditability, and local-model token efficiency.
 
-## 5. Release timeline (`v0.2.0` to `v0.6.4`)
+## 5. Release timeline (`v0.2.0` to `v0.6.5`)
 
 - **`v0.2.0`**: 20 FPS smooth composer border animation with unified left-to-right pulses, Phase 1 prompt constraints audit (-411 tok/turn), local `searxng` provider, and stdlib `web_fetch`.
 - **`v0.3.0`**: Per-turn `/undo` snapshots under `~/.stharness`, automatic post-edit syntax diagnostics, `@file` fuzzy composer autocomplete, and MCP HTTP session-expiry auto-reconnect.
@@ -121,11 +121,12 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **`v0.6.2`**: Completion footer Tok/s restored from measured generation time and turn usage cards; click-to-expand tool cards and long thoughts via SGR mouse; NEKOPARA rebalanced around a neutral `#555154` slate base with darker panels and muted rose accents.
 - **`v0.6.3`**: Compact 11x6 pixel star, dark rose NEKOPARA/Grok-inspired TUI revamp (near-black page, slim rounded prompt box with rose chevron, flat prompt bands, muted thoughts, right-aligned `[done]` tool status), kitty/xterm-encoded Ctrl+C quit fix, and immediate idle pane-resize repaint.
 - **`v0.6.4`**: Pixel star silhouette refined into a faithful compact 11x6 five-point star with tapered shoulders, horizontal arms, tapered body and two separated bottom legs, keeping the multitone half border.
+- **`v0.6.5`**: Finer 15x12 half-block pixel star with richer side borders and balanced legs/tips, input region unified with the general page background, and home hero reduced to lowercase `stharness` below the star with the `HARNESS` badge removed.
 
 ## 6. Quick install / CLI commands for website hero & docs
 
 ```sh
-# Download prebuilt static binary from GitHub Releases (v0.6.4+)
+# Download prebuilt static binary from GitHub Releases (v0.6.5+)
 # Assets: stharness_<ver>_darwin_arm64.tar.gz, darwin_amd64, linux_arm64, linux_amd64 + checksums.txt
 
 # Or build from source (Rust 1.82+, zero Node/frontend toolchain)
