@@ -469,17 +469,7 @@ fn hero_block(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     for row in theme::render_st_logo(th) {
         out.push(center(&row, w));
     }
-    let mark = format!(
-        "{}{}{}{}  {}{}{}{}",
-        BOLD,
-        th.text,
-        theme::WORDMARK,
-        RESET,
-        th.bg_select,
-        th.accent,
-        theme::BADGE,
-        RESET
-    );
+    let mark = format!("{}{}{}{}", BOLD, th.text, theme::WORDMARK, RESET);
     out.push(String::new());
     out.push(center(&mark, w));
     let agent = m.agent_name();
@@ -859,9 +849,11 @@ fn composer_box(
     h: usize,
     th: &Theme,
     left: usize,
-    card: bool,
+    _card: bool,
 ) -> (Vec<String>, usize, usize, bool) {
-    let bg = if card { &th.bg_card } else { &th.bg_user };
+    // The input area stays on the general page background, with no special
+    // panel fill; only the thin border and chevron mark it out.
+    let bg = &th.page;
     let inner = w.saturating_sub(2 * left + 3).max(1);
     let box_w = w.saturating_sub(2 * left).max(12);
     let max_vis = (h / 3).clamp(4, 14);
@@ -3103,9 +3095,10 @@ mod tests {
         let mut m = Model::new(100, 30, "0.6.0", "");
         let mut frame = String::new();
         render(&m, |s| frame = s);
-        assert!(frame.contains('\u{2588}'));
-        assert!(frame.contains("S T H A R N E S S"));
-        assert!(frame.contains("HARNESS"));
+        assert!(frame.contains('\u{2588}') || frame.contains('\u{2580}'));
+        assert!(frame.contains("stharness"));
+        assert!(!frame.contains("S T H A R N E S S"));
+        assert!(!frame.contains("  HARNESS"));
         assert!(frame.contains("\x1b[48;2;18;16;18m"));
         assert!(frame.contains("STHARNESS"));
         assert!(frame.contains("Ask anything"));
@@ -3151,6 +3144,21 @@ mod tests {
         assert!(plain.contains("echo hi"));
         assert!(plain.contains("╭"));
         assert!(!plain.contains("╴"));
+    }
+
+    #[test]
+    fn input_region_keeps_the_page_background() {
+        let mut m = Model::new(100, 30, "0.6.0", "");
+        m.input = "hello".into();
+        m.cursor = 5;
+        let (box_rows, _, _, _) = composer_box(&m, 100, 30, &m.theme, BOX_LEFT, false);
+        let joined = box_rows.join("\n");
+        assert!(joined.contains(&m.theme.page));
+        assert!(!joined.contains(&m.theme.bg_user));
+        assert!(!joined.contains(&m.theme.bg_card));
+        let frame = frame_text(&m);
+        assert!(frame.contains("❯"));
+        assert!(frame.contains("hello"));
     }
 
     #[test]

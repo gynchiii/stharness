@@ -15,11 +15,12 @@ stharness --home /path/state  # uses a custom state directory
 
 ## Interface
 
-- **Empty screen.** Centered compact 11x6 pixel star emblem with a multitone
-  half border in the dark rose NEKOPARA palette, the `S T H A R N E S S`
-  wordmark with the `HARNESS` badge, active agent, model, version and the slim
-  rounded composer box labelled `STHARNESS` at its top right. Bottom footer
-  shows the short project path and the primary shortcuts.
+- **Empty screen.** Centered compact 15x12 pixel star emblem (rendered as
+  15x6 terminal cells with half blocks) with a multitone half border in the
+  dark rose NEKOPARA palette, the lowercase `stharness` wordmark alone below
+  the star, active agent, model, version and the slim rounded composer box
+  outlined on the page background and labelled `STHARNESS` at its top right.
+  Bottom footer shows the short project path and the primary shortcuts.
 - **Header and footer.** Understated title bar with a rose `◆`, title, MCP
   status, verbosity and permission policy (`IDGAF` for full auto); a thin rule
   underneath. The composer's inner meta line shows mode, model, reasoning
@@ -32,9 +33,9 @@ stharness --home /path/state  # uses a custom state directory
   age) and a bottom-anchored scroll window. Clicking a tool card with more than
   eight output lines, or a thought row longer than one wrapped line, expands
   it to show the full content; clicking again folds it back, like ronto.
-- **Composer.** A dark rounded prompt box with a thin pulsing border, rose `❯`
-  chevron, right-side `STHARNESS`/status label and compact `execute · model ·
-  effort` meta line.
+- **Composer.** A thin rounded outline on the general page background (no
+  special input fill), pulsing border, rose `❯` chevron, right-side
+  `STHARNESS`/status label and compact `execute · model · effort` meta line.
 - **Command palette.** `Ctrl+X` opens the grouped modal (Session, Model &
   agent, Workspace & git, Harness settings, Appearance & system) with a filter
   prompt, right-aligned shortcut badges, active-row highlight and `N/30`

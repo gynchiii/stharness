@@ -4,6 +4,17 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.5 - 2026-12-21
+
+- Finer 15x12 half-block pixel star rendered in 15x6 terminal cells: smaller
+  pixels, more detail, balanced points/legs and a richer multitone left border.
+- Input region uses the general page background with no special fill; only the
+  thin outline and rose chevron remain.
+- Home hero keeps lowercase `stharness` alone below the star; the spaced
+  wordmark and `HARNESS` badge were removed.
+
+See [`docs/releases/v0.6.5.md`](docs/releases/v0.6.5.md) for the release notes.
+
 ## v0.6.4 - 2026-12-21
 
 - Pixel star silhouette refined into a faithful compact 11x6 five-point star:

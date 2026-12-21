@@ -1,5 +1,5 @@
 //! Themes: the default stharness palette from NEKOPARA, eight more built-ins,
-//! custom JSON themes under the state directory, the compact 11x6 pixel star emblem
+//! custom JSON themes under the state directory, the compact 15x12 half-block pixel star emblem
 //! and the wordmark badge.
 
 use std::collections::BTreeMap;
@@ -492,19 +492,26 @@ pub fn export_theme_template(dir: &str, th: &Theme) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// The compact 11x6 full-cell grid of the NEKOPARA pixel star emblem. Terminal
-/// cells are twice as tall as wide, so six rows keep the silhouette compact.
-/// The shape is a five-point star: centered top point, tapered shoulders,
-/// horizontal arms, body and two separated bottom legs. `G` is the rose body
-/// and the left half border walks through soft blush, amber, rose, teal and
-/// mint tones in `P W R T C` order.
-pub const STAR_LOGO_PIXELS: [&str; 6] = [
-    ".....P.....",
-    "....WGG....",
-    "WWWWGGGGGGG",
-    ".RGGGGGGGG.",
-    ".TGG...GGG.",
-    ".CG.....GG.",
+/// The compact 15x12 pixel grid of the NEKOPARA pixel star emblem, drawn two
+/// pixel rows per terminal cell with half blocks so the pixels are smaller and
+/// the silhouette gets more detail and a faithful five-point star shape.
+/// Six terminal rows (12 pixel rows) keep the footprint compact while 15
+/// columns give a wider, unstretched proportion. `G` is the rose body and the
+/// left half border walks through blush, amber, rose, teal and mint tones in
+/// `P W R T C` order.
+pub const STAR_LOGO_PIXELS: [&str; 12] = [
+    ".......P.......",
+    "......WGG......",
+    ".....WGGGG.....",
+    "....WWGGGGG....",
+    "WWWWWGGGGGGGGGG",
+    ".RRGGGGGGGGGGG.",
+    "..RRGGGGGGGGG..",
+    "...TTGGGGGGG...",
+    "..TTGGG.GGGGG..",
+    "..TTGG...GGGG..",
+    "..CCG.....GGG..",
+    "..CC.......GG..",
 ];
 
 fn star_colour(th: &Theme, code: char) -> String {
@@ -524,34 +531,59 @@ fn star_colour(th: &Theme, code: char) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Paint the pixel star with solid full-block cells, matching fg and bg.
-pub fn render_st_logo(th: &Theme) -> Vec<String> {
-    let mut cells: BTreeMap<char, String> = BTreeMap::new();
-    for code in ['G', 'P', 'W', 'R', 'T', 'C'] {
-        let hex = star_colour(th, code);
-        cells.insert(code, format!("{}{}\u{2588}", hex_fg(&hex), hex_bg(&hex)));
-    }
-    STAR_LOGO_PIXELS
-        .iter()
-        .map(|row| {
-            let mut out = String::new();
-            for ch in row.chars() {
-                match cells.get(&ch) {
-                    Some(cell) => out.push_str(cell),
-                    None => {
-                        out.push_str(&th.page);
-                        out.push(' ');
-                    }
-                }
-            }
-            out.push_str(RESET);
-            out
-        })
-        .collect()
+fn page_colour(th: &Theme) -> String {
+    th.raw
+        .get("page")
+        .filter(|v| parse_hex(v).is_some())
+        .cloned()
+        .unwrap_or_else(|| "#121012".to_string())
 }
 
-pub const WORDMARK: &str = "S T H A R N E S S";
-pub const BADGE: &str = " HARNESS ";
+/// Paint the pixel star two pixel rows per terminal cell. `▀` carries the top
+/// pixel in the foreground colour and the bottom pixel in the background.
+pub fn render_st_logo(th: &Theme) -> Vec<String> {
+    let page = page_colour(th);
+    let mut out: Vec<String> = Vec::new();
+    for pair in STAR_LOGO_PIXELS.chunks(2) {
+        if pair.len() < 2 {
+            break;
+        }
+        let top = pair[0];
+        let bottom = pair[1];
+        let mut line = String::new();
+        for (tc, bc) in top.chars().zip(bottom.chars()) {
+            if tc == '.' && bc == '.' {
+                line.push_str(&th.page);
+                line.push(' ');
+                continue;
+            }
+            let top_hex = if tc == '.' {
+                page.clone()
+            } else {
+                star_colour(th, tc)
+            };
+            let bottom_hex = if bc == '.' {
+                page.clone()
+            } else {
+                star_colour(th, bc)
+            };
+            if tc == bc {
+                line.push_str(&hex_fg(&top_hex));
+                line.push_str(&hex_bg(&top_hex));
+                line.push('\u{2588}');
+            } else {
+                line.push_str(&hex_fg(&top_hex));
+                line.push_str(&hex_bg(&bottom_hex));
+                line.push('\u{2580}');
+            }
+        }
+        line.push_str(RESET);
+        out.push(line);
+    }
+    out
+}
+
+pub const WORDMARK: &str = "stharness";
 pub const BORDER_LABEL: &str = "STHARNESS";
 
 #[cfg(test)]
@@ -576,31 +608,55 @@ mod tests {
         }
     }
 
-    #[test]
-    fn emblem_is_a_compact_11_by_6_star_with_multitone_half_border() {
-        let th = builtin_themes()[0].clone();
-        for row in STAR_LOGO_PIXELS {
-            assert_eq!(row.chars().count(), 11);
+    fn visible_chars(s: &str) -> String {
+        let mut out = String::new();
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\x1b' {
+                if it.peek() == Some(&'[') {
+                    it.next();
+                    for n in it.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push(c);
         }
-        // Five-point star silhouette: tip, shoulders, arms, body, split legs.
+        out
+    }
+
+    #[test]
+    fn emblem_is_a_compact_15_by_12_pixel_star_with_multitone_half_border() {
+        let th = builtin_themes()[0].clone();
+        assert_eq!(STAR_LOGO_PIXELS.len(), 12);
+        for row in STAR_LOGO_PIXELS {
+            assert_eq!(row.chars().count(), 15);
+        }
+        // Five-point star silhouette: tip, shoulders, arms, waist, split legs.
         let solid: Vec<usize> = STAR_LOGO_PIXELS
             .iter()
             .map(|r| r.chars().filter(|c| *c != '.').count())
             .collect();
-        assert_eq!(solid, vec![1, 3, 11, 9, 6, 4]);
-        assert!(STAR_LOGO_PIXELS[5].starts_with(".CG"));
-        assert!(STAR_LOGO_PIXELS[5].ends_with("GG."));
+        assert_eq!(solid, vec![1, 3, 5, 7, 15, 13, 11, 9, 10, 8, 6, 4]);
+        assert!(STAR_LOGO_PIXELS[8].contains('.'));
+        assert!(STAR_LOGO_PIXELS[11].starts_with("..CC"));
+        assert!(STAR_LOGO_PIXELS[11].ends_with("GG.."));
         let lines = render_st_logo(&th);
         assert_eq!(lines.len(), 6);
-        assert!(lines[0].contains('\u{2588}'));
-        assert!(lines[0].contains("\x1b[38;2;247;219;228m"));
-        assert!(lines[1].contains("\x1b[38;2;230;186;120m"));
-        assert!(lines[2].contains("\x1b[38;2;234;159;183m"));
-        assert!(lines[3].contains("\x1b[38;2;239;115;137m"));
-        assert!(lines[4].contains("\x1b[38;2;127;174;170m"));
-        assert!(lines[5].contains("\x1b[38;2;143;211;160m"));
-        assert!(WORDMARK.contains("S T H A R N E S S"));
-        assert_eq!(BADGE.trim(), "HARNESS");
+        for line in &lines {
+            assert_eq!(visible_chars(line).chars().count(), 15);
+        }
+        assert!(lines[0].contains('\u{2580}'));
+        assert!(lines[0].contains("2;247;219;228m"));
+        assert!(lines[0].contains("2;230;186;120m"));
+        assert!(lines[1].contains("2;230;186;120m"));
+        assert!(lines[2].contains("2;239;115;137m"));
+        assert!(lines[3].contains("2;127;174;170m"));
+        assert!(lines[5].contains("2;143;211;160m"));
+        assert_eq!(WORDMARK, "stharness");
         assert_eq!(BORDER_LABEL, "STHARNESS");
     }
 
