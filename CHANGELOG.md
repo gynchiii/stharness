@@ -4,6 +4,14 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.4 - 2026-12-21
+
+- Pixel star silhouette refined into a faithful compact 11x6 five-point star:
+  centered top point, tapered shoulders, horizontal arms, tapered body and two
+  separated bottom legs with the multitone half border preserved.
+
+See [`docs/releases/v0.6.4.md`](docs/releases/v0.6.4.md) for the release notes.
+
 ## v0.6.3 - 2026-12-21
 
 - NEKOPARA dark rose revamp: near-black `#121012` page, dark `#191619`/`#1e1a1e`
