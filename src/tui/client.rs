@@ -249,61 +249,166 @@ impl Client {
     }
 }
 
-/// Start an SSE reader thread feeding decoded events into a channel.
+fn wait_stop(stop: &Arc<std::sync::atomic::AtomicBool>, d: std::time::Duration) {
+    let deadline = std::time::Instant::now() + d;
+    while std::time::Instant::now() < deadline {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+/// Start an SSE reader thread feeding decoded events into a channel. The
+/// thread reconnects at the last applied event id after transport failures,
+/// so a dropped stream no longer silences the transcript until a restart.
 pub fn start_events(
     base: String,
     token: String,
     session: String,
+    from: Option<i64>,
     tx: std::sync::mpsc::Sender<Value>,
 ) -> Arc<std::sync::atomic::AtomicBool> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     std::thread::spawn(move || {
         let client = Client::new(&base, &token);
-        let c = crate::llm::new_cancel();
-        let url = client.events_url(&session);
-        let mut req = ClientRequest::new("GET", &url)
-            .header("Authorization", &format!("Bearer {}", token))
-            .header("Accept", "text/event-stream");
-        req.header_timeout = std::time::Duration::from_secs(30);
-        let Ok(mut resp) = http::send(&req) else {
-            return;
-        };
-        let mut pending = Vec::<u8>::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            if stop2.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+        let mut last_seq = from;
+        let mut fails = 0usize;
+        const BACKOFF: [u64; 4] = [500, 1000, 2000, 3000];
+        while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut url = client.events_url(&session);
+            if let Some(n) = last_seq {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                url.push_str(&format!("{}from={}", sep, n));
             }
-            let n = match resp.next_chunk(&mut buf, std::time::Duration::from_secs(30), &c) {
-                Ok(n) => n,
-                Err(_) => break,
+            let mut req = ClientRequest::new("GET", &url)
+                .header("Authorization", &format!("Bearer {}", token))
+                .header("Accept", "text/event-stream");
+            if let Some(n) = last_seq {
+                req.headers.push(("Last-Event-ID".into(), n.to_string()));
+            }
+            req.header_timeout = std::time::Duration::from_secs(30);
+            let mut resp = match http::send(&req) {
+                Ok(r) => r,
+                Err(_) => {
+                    let d = BACKOFF[fails.min(BACKOFF.len() - 1)];
+                    fails += 1;
+                    wait_stop(&stop2, std::time::Duration::from_millis(d));
+                    continue;
+                }
             };
-            if n == 0 {
-                break;
-            }
-            pending.extend_from_slice(&buf[..n]);
+            fails = 0;
+            let mut pending = Vec::<u8>::new();
+            let mut buf = [0u8; 8192];
             loop {
-                let Some(pos) = pending.iter().position(|&b| b == b'\n') else {
+                if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
+                }
+                let n = match resp.next_chunk(&mut buf, std::time::Duration::from_secs(30), &stop2)
+                {
+                    Ok(n) => n,
+                    Err(_) => break,
                 };
-                let mut line: Vec<u8> = pending.drain(..=pos).collect();
-                if line.last() == Some(&b'\n') {
-                    line.pop();
+                if n == 0 {
+                    break;
                 }
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if let Some(rest) = line.strip_prefix(b"data:") {
-                    let text = String::from_utf8_lossy(rest).trim().to_string();
-                    if let Ok(v) = json::parse(&text) {
-                        if tx.send(v).is_err() {
-                            return;
+                pending.extend_from_slice(&buf[..n]);
+                loop {
+                    let Some(pos) = pending.iter().position(|&b| b == b'\n') else {
+                        break;
+                    };
+                    let mut line: Vec<u8> = pending.drain(..=pos).collect();
+                    if line.last() == Some(&b'\n') {
+                        line.pop();
+                    }
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    if let Some(rest) = line.strip_prefix(b"id:") {
+                        let text = String::from_utf8_lossy(rest).trim().to_string();
+                        if let Ok(n) = text.parse::<i64>() {
+                            last_seq = Some(last_seq.map(|x| x.max(n)).unwrap_or(n));
+                        }
+                    } else if let Some(rest) = line.strip_prefix(b"data:") {
+                        let text = String::from_utf8_lossy(rest).trim().to_string();
+                        if let Ok(v) = json::parse(&text) {
+                            if tx.send(v).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
             }
+            if stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            wait_stop(&stop2, std::time::Duration::from_millis(BACKOFF[0]));
         }
     });
     stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn events_reconnect_from_last_event_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for (i, req) in [
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nid: 1\ndata: {\"type\":\"delta\",\"text\":\"a\"}\n\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nid: 2\ndata: {\"type\":\"delta\",\"text\":\"b\"}\n\n",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head = read_request(&mut stream);
+                seen2.lock().unwrap().push(head);
+                let _ = stream.write_all(req.as_bytes());
+                let _ = stream.flush();
+                let _ = i;
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = start_events(
+            format!("http://{}", addr),
+            "t".into(),
+            "s1".into(),
+            Some(0),
+            tx,
+        );
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(first.str_or("text", ""), "a");
+        let second = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(second.str_or("text", ""), "b");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let heads = seen.lock().unwrap();
+        assert_eq!(heads.len(), 2);
+        assert!(heads[0].contains("from=0"), "{}", heads[0]);
+        assert!(heads[1].contains("from=1"), "{}", heads[1]);
+        assert!(heads[1].contains("Last-Event-ID: 1"), "{}", heads[1]);
+        let _ = stop;
+    }
 }

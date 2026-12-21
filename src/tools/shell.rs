@@ -144,6 +144,7 @@ impl Runner {
             exit_code: code,
             truncated,
             is_error: false,
+            ..Default::default()
         })
     }
 }

@@ -308,6 +308,7 @@ impl Engine {
                     exit_code: None,
                     truncated: cut,
                     is_error: r.is_error,
+                    ..Default::default()
                 })
             }
             Err(e) => Err(e.message),
@@ -415,27 +416,30 @@ impl Engine {
         if live.busy() {
             let steer_id = live.add_steer(text);
             let _ = steer_id;
+            let attachments = self.read_attachments(files);
             let mut sess = live.session.lock().unwrap().clone();
             let __seq = next_seq(&sess);
             let mut __entry = Entry {
                 kind: "queued".into(),
                 role: "user".into(),
                 content: text.to_string(),
+                attachments,
                 in_context: false,
                 visible: true,
                 at: store::now_rfc3339(),
                 ..Default::default()
             };
             __entry.seq = __seq;
-            sess.entries.push(__entry);
+            sess.entries.push(__entry.clone());
             *live.session.lock().unwrap() = sess.clone();
             self.sessions.save(&sess)?;
+            self.publish(id, event::message_event(&__entry));
             self.publish(
                 id,
                 event::status_event(&live.status(), live.state.lock().unwrap().fill),
             );
             return Ok(Sent {
-                seq: sess.entries.len() as i64,
+                seq: __seq,
                 busy: true,
             });
         }
@@ -713,19 +717,32 @@ impl Engine {
             let (sess_snap, tool_names, messages, offered) = {
                 let mut sess = live.session.lock().unwrap();
                 if let Some(st) = steer {
-                    let __seq = next_seq(&sess);
-                    let mut __entry = Entry {
-                        kind: "user".into(),
-                        role: "user".into(),
-                        content: st.text,
-                        in_context: true,
-                        visible: true,
-                        at: store::now_rfc3339(),
-                        meta: vec![("steer".to_string(), Value::Bool(true))],
-                        ..Default::default()
-                    };
-                    __entry.seq = __seq;
-                    sess.entries.push(__entry);
+                    // The queued row already drawn in the transcript becomes the
+                    // steered user message instead of appearing twice.
+                    if let Some(e) = sess
+                        .entries
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.kind == "queued" && e.content == st.text)
+                    {
+                        e.kind = "user".into();
+                        e.in_context = true;
+                        e.meta.push(("steer".to_string(), Value::Bool(true)));
+                    } else {
+                        let __seq = next_seq(&sess);
+                        let mut __entry = Entry {
+                            kind: "user".into(),
+                            role: "user".into(),
+                            content: st.text,
+                            in_context: true,
+                            visible: true,
+                            at: store::now_rfc3339(),
+                            meta: vec![("steer".to_string(), Value::Bool(true))],
+                            ..Default::default()
+                        };
+                        __entry.seq = __seq;
+                        sess.entries.push(__entry);
+                    }
                 }
                 let offered = self.mcp_offered(&sess, &cfg);
                 let names = self.tool_names(&sess, &cfg, &agent);
@@ -757,9 +774,9 @@ impl Engine {
                 session: id.to_string(),
                 request_id: format!("req-{}", now_ms()),
             };
-            let cancel_flag = live.cancel.clone();
-            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let _ = &cancel_flag;
+            // Stopping a turn flips the live cancel flag; the streaming read
+            // polls it every tick so Esc stops within a few hundred ms.
+            let cancel = live.cancel.clone();
             let turn_started = Instant::now();
             let first_at = std::cell::Cell::new(None::<Instant>);
             let mut on_event = |ev: Event| {
@@ -882,6 +899,8 @@ impl Engine {
                         None,
                         false,
                         None,
+                        Vec::new(),
+                        Vec::new(),
                     );
                     continue;
                 }
@@ -894,6 +913,8 @@ impl Engine {
                 let mut exit_code: Option<i64> = None;
                 let mut truncated = false;
                 let mut record: Option<PermissionRecord> = None;
+                let mut attachments: Vec<store::Attachment> = Vec::new();
+                let mut extra_meta: Vec<(String, Value)> = Vec::new();
 
                 // Session tools are answered by the agent itself.
                 let is_session_tool = matches!(
@@ -988,6 +1009,14 @@ impl Engine {
                                 outcome_text = r.output;
                                 exit_code = r.exit_code;
                                 truncated = r.truncated;
+                                if let Some(img) = r.image {
+                                    self.keep_image(
+                                        &img,
+                                        &mut outcome_text,
+                                        &mut attachments,
+                                        &mut extra_meta,
+                                    );
+                                }
                             }
                             Err(e) => outcome_text = format!("Error: {}", e),
                         }
@@ -1002,6 +1031,8 @@ impl Engine {
                     record,
                     truncated,
                     exit_code,
+                    attachments,
+                    extra_meta,
                 );
                 let _ = index;
             }
@@ -1049,6 +1080,56 @@ impl Engine {
         let _ = id;
     }
 
+    /// Copies a result's picture into the file store so every later request
+    /// sends the bytes that were read rather than the file as it stands. The
+    /// id goes in the metadata as well, which is how the transcript finds it.
+    fn keep_image(
+        &self,
+        img: &crate::tools::image::Image,
+        outcome_text: &mut String,
+        attachments: &mut Vec<store::Attachment>,
+        meta: &mut Vec<(String, Value)>,
+    ) {
+        let data = match std::fs::read(&img.abs) {
+            Ok(d) => d,
+            Err(e) => {
+                *outcome_text = format!("{} could not be kept for the model: {}", img.path, e);
+                meta.retain(|(k, _)| k != "error");
+                meta.push(("error".to_string(), Value::Bool(true)));
+                return;
+            }
+        };
+        let id = match self.files.put_bytes(&data) {
+            Ok(id) => id,
+            Err(e) => {
+                *outcome_text = format!("{} could not be kept for the model: {}", img.path, e);
+                meta.retain(|(k, _)| k != "error");
+                meta.push(("error".to_string(), Value::Bool(true)));
+                return;
+            }
+        };
+        attachments.push(store::Attachment {
+            path: img.path.clone(),
+            kind: "image".into(),
+            mime: img.mime.clone(),
+            bytes: data.len() as i64,
+            file: id.clone(),
+            ..Default::default()
+        });
+        if !meta.iter().any(|(k, _)| k == "image") {
+            meta.push(("image".to_string(), Value::Str(id.clone())));
+        }
+        let mut ids: Vec<Value> = meta
+            .iter()
+            .find(|(k, _)| k == "images")
+            .and_then(|(_, v)| v.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        ids.push(Value::Str(id));
+        meta.retain(|(k, _)| k != "images");
+        meta.push(("images".to_string(), Value::Arr(ids)));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_tool_result(
         &self,
@@ -1060,6 +1141,8 @@ impl Engine {
         record: Option<PermissionRecord>,
         truncated: bool,
         exit_code: Option<i64>,
+        attachments: Vec<store::Attachment>,
+        meta: Vec<(String, Value)>,
     ) {
         let mut sess = live.session.lock().unwrap();
         let mut e = Entry {
@@ -1072,6 +1155,8 @@ impl Engine {
             permission: record,
             truncated,
             exit_code,
+            attachments,
+            meta,
             in_context: true,
             visible: true,
             at: store::now_rfc3339(),
@@ -1125,7 +1210,7 @@ impl Engine {
 
     fn tool_names(&self, sess: &Session, cfg: &Config, agent: &config::Agent) -> Vec<String> {
         let all: Vec<String> = match sess.toolset.as_str() {
-            config::TOOLSET_READONLY => vec!["read", "grep", "processes"]
+            config::TOOLSET_READONLY => vec!["read", "read_image", "grep", "processes"]
                 .into_iter()
                 .map(|x| x.to_string())
                 .collect(),
@@ -1232,6 +1317,26 @@ impl Engine {
                 names
             },
         };
+        // Read stored picture bytes for every in-context attachment so user
+        // messages and tool results travel as content parts, not file paths.
+        let mut images: std::collections::HashMap<String, Part> = std::collections::HashMap::new();
+        for e in &sess.entries {
+            if !e.in_context {
+                continue;
+            }
+            for a in &e.attachments {
+                if a.kind != "image" || a.file.is_empty() || !a.refused.is_empty() {
+                    continue;
+                }
+                if images.contains_key(&a.file) {
+                    continue;
+                }
+                if let Ok(raw) = self.files.read(&a.file) {
+                    let mime = mime_of(&raw, &a.path);
+                    images.insert(a.file.clone(), Part::image(&mime, &raw));
+                }
+            }
+        }
         let mut out = vec![Message::text("system", &prompts::system(&sv))];
         for e in &sess.entries {
             if !e.in_context {
@@ -1240,15 +1345,39 @@ impl Engine {
             match e.kind.as_str() {
                 "user" => {
                     let mut text = e.content.clone();
+                    let mut parts: Vec<Part> = Vec::new();
                     for a in &e.attachments {
-                        if a.kind == "text" && !a.content.is_empty() {
-                            text.push_str("\n\n");
-                            text.push_str(&prompts::attachment(&a.path, &a.content));
-                        } else if a.kind == "image" && !a.file.is_empty() {
-                            text.push_str(&format!("\n\n[Image: {}]", a.path));
+                        match a.kind.as_str() {
+                            "image" => {
+                                if let Some(p) = images.get(&a.file) {
+                                    parts.push(p.clone());
+                                }
+                            }
+                            "document" | "video" => {
+                                if let Some(p) = images.get(&a.file) {
+                                    parts.push(p.clone());
+                                } else {
+                                    text.push_str(&format!("\n\n[Attachment: {}]", a.path));
+                                }
+                            }
+                            _ => {
+                                if !a.content.is_empty() {
+                                    text.push_str("\n\n");
+                                    text.push_str(&prompts::attachment(&a.path, &a.content));
+                                }
+                            }
                         }
                     }
-                    out.push(Message::text("user", &text));
+                    if parts.is_empty() {
+                        out.push(Message::text("user", &text));
+                    } else {
+                        let mut m = Message::text("user", &text);
+                        if !text.is_empty() {
+                            m.parts.push(Part::text(&text));
+                        }
+                        m.parts.extend(parts);
+                        out.push(m);
+                    }
                 }
                 "assistant" => {
                     out.push(Message::assistant(
@@ -1259,11 +1388,27 @@ impl Engine {
                 }
                 "tool" => {
                     let mut text = e.content.clone();
+                    if text.is_empty() {
+                        text = "(no output)".into();
+                    }
                     if !e.todo_note.is_empty() {
                         text.push_str("\n\n");
                         text.push_str(&e.todo_note);
                     }
-                    out.push(Message::tool(&e.tool_call_id, &text));
+                    let mut parts: Vec<Part> = Vec::new();
+                    for a in &e.attachments {
+                        if a.kind == "image" {
+                            if let Some(p) = images.get(&a.file) {
+                                parts.push(p.clone());
+                            }
+                        }
+                    }
+                    let mut m = Message::tool(&e.tool_call_id, &text);
+                    if !parts.is_empty() {
+                        m.parts.push(Part::text(&text));
+                        m.parts.extend(parts);
+                    }
+                    out.push(m);
                 }
                 "compaction" => {
                     out.push(Message::text("user", &e.content));
@@ -1721,7 +1866,19 @@ impl Engine {
         if live.busy() {
             return Err("Session is busy".into());
         }
+        let stored: Vec<String> = live
+            .session
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .flat_map(|e| e.attachments.iter().map(|a| a.file.clone()))
+            .filter(|f| !f.is_empty())
+            .collect();
         self.sessions.delete(id)?;
+        for f in stored {
+            let _ = self.files.remove(&f);
+        }
         self.live.lock().unwrap().remove(id);
         Ok(())
     }
@@ -1835,17 +1992,8 @@ fn today() -> String {
 }
 
 fn mime_of(data: &[u8], name: &str) -> String {
-    if data.starts_with(&[0x89, b'P', b'N', b'G']) {
-        return "image/png".into();
-    }
-    if data.starts_with(&[0xff, 0xd8, 0xff]) {
-        return "image/jpeg".into();
-    }
-    if data.starts_with(b"GIF8") {
-        return "image/gif".into();
-    }
-    if name.ends_with(".webp") {
-        return "image/webp".into();
+    if let Some((mime, _)) = crate::tools::image::detect_image(&data[..data.len().min(512)]) {
+        return mime.into();
     }
     if name.ends_with(".json") {
         return "application/json".into();

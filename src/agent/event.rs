@@ -57,14 +57,16 @@ pub fn usage_event(u: &crate::store::CallUsage) -> Value {
     ])
 }
 
+/// A stored entry arrives as the full session shape: tool results carry their
+/// call id, attachments, exit code and metadata, so the transcript can be
+/// updated without refetching the session on every event.
 pub fn message_event(entry: &crate::store::Entry) -> Value {
-    obj(vec![
-        ("type", s("message")),
-        ("seq", json::Value::Int(entry.seq)),
-        ("kind", s(&entry.kind)),
-        ("role", s(&entry.role)),
-        ("content", s(&entry.content)),
-    ])
+    let mut fields = match entry.to_json() {
+        Value::Obj(fields) => fields,
+        _ => Vec::new(),
+    };
+    fields.insert(0, ("type".to_string(), s("message")));
+    Value::Obj(fields)
 }
 
 pub fn done_event(busy: bool, status: &str, fill: i64) -> Value {

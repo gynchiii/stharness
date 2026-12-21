@@ -87,6 +87,81 @@ pub fn props(c: &Client, model: &str, cancel: &Cancel) -> Result<Props, ApiError
     Ok(p)
 }
 
+fn split_data_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (head, data) = rest.split_once(',')?;
+    let (mime, enc) = head.split_once(';')?;
+    if enc != "base64" || mime.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
+fn anthropic_content(m: &Message) -> Value {
+    if m.parts.is_empty() {
+        if m.content.is_empty() {
+            return Value::Null;
+        }
+        return Value::Arr(vec![obj(vec![
+            ("type", s("text")),
+            ("text", s(&m.content)),
+        ])]);
+    }
+    let mut blocks = Vec::new();
+    for p in &m.parts {
+        match p.kind.as_str() {
+            "text" => {
+                if !p.text.is_empty() {
+                    blocks.push(obj(vec![("type", s("text")), ("text", s(&p.text))]));
+                }
+            }
+            "image_url" => {
+                if let Some(u) = &p.image_url {
+                    if let Some((mime, data)) = split_data_uri(&u.url) {
+                        blocks.push(obj(vec![
+                            ("type", s("image")),
+                            (
+                                "source",
+                                obj(vec![
+                                    ("type", s("base64")),
+                                    ("media_type", s(mime)),
+                                    ("data", s(data)),
+                                ]),
+                            ),
+                        ]));
+                    }
+                }
+            }
+            "file" => {
+                if let Some(f) = &p.file {
+                    if let Some((mime, data)) = split_data_uri(&f.file_data) {
+                        if mime == "application/pdf" {
+                            blocks.push(obj(vec![
+                                ("type", s("document")),
+                                ("title", s(&f.filename)),
+                                (
+                                    "source",
+                                    obj(vec![
+                                        ("type", s("base64")),
+                                        ("media_type", s(mime)),
+                                        ("data", s(data)),
+                                    ]),
+                                ),
+                            ]));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        Value::Null
+    } else {
+        Value::Arr(blocks)
+    }
+}
+
 fn body(req: &ChatRequest) -> Value {
     let mut system = String::new();
     let mut messages = Vec::new();
@@ -127,13 +202,16 @@ fn body(req: &ChatRequest) -> Value {
                         Value::Arr(vec![obj(vec![
                             ("type", s("tool_result")),
                             ("tool_use_id", s(&m.tool_call_id)),
-                            ("content", s(&m.content)),
+                            ("content", anthropic_content(m)),
                         ])]),
                     ),
                 ]));
             }
             _ => {
-                messages.push(obj(vec![("role", s("user")), ("content", s(&m.content))]));
+                messages.push(obj(vec![
+                    ("role", s("user")),
+                    ("content", anthropic_content(m)),
+                ]));
             }
         }
     }

@@ -1,7 +1,7 @@
 //! The TUI's view state, folded from /api/state, session snapshots and SSE
 //! events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::json::{self, obj, s, Value};
 use crate::tui::theme::{self, Theme};
@@ -408,6 +408,7 @@ impl Model {
         self.session_id = v.str_or("id", "");
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
+        let was_busy = self.busy;
         self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
         self.fill = v.opt_int("fill").unwrap_or(0);
         self.n_ctx = v.opt_int("n_ctx").unwrap_or(0);
@@ -427,150 +428,49 @@ impl Model {
             .and_then(|e| e.as_arr())
             .map(|a| a.to_vec())
             .unwrap_or_default();
+        let old_items = std::mem::take(&mut self.items);
+        let mut expanded: HashMap<String, bool> = HashMap::new();
+        for it in &old_items {
+            if !it.id.is_empty() && it.expanded {
+                expanded.insert(it.id.clone(), true);
+            }
+        }
         let mut items: Vec<Item> = Vec::new();
         for e in &entries {
-            match e.str_or("kind", "").as_str() {
-                "user" => {
-                    let text = e.str_or("content", "");
-                    let atts = parse_attachments(e);
-                    if !text.is_empty() || !atts.is_empty() {
-                        items.push(Item {
-                            kind: "user".into(),
-                            role: "user".into(),
-                            content: text,
-                            id: format!("u{}", e.opt_int("seq").unwrap_or(0)),
-                            seq: e.opt_int("seq").unwrap_or(0),
-                            agent: e.str_or("from", ""),
-                            steer: meta_bool(e, "steer"),
-                            attachments: atts,
-                            ..Default::default()
-                        });
-                    }
+            push_entry_items(&mut items, e, &fallback_mode, &fallback_model);
+        }
+        for it in items.iter_mut() {
+            if !it.id.is_empty() && expanded.get(&it.id).copied().unwrap_or(false) {
+                it.expanded = true;
+            }
+        }
+        // A snapshot taken mid-turn does not know about streamed reasoning,
+        // assistant text or a tool call that has not been persisted yet.
+        // Keep those transient rows so refreshing never makes them blink out.
+        if self.busy || was_busy {
+            for old in &old_items {
+                if old.seq != 0 {
+                    continue;
                 }
-                "assistant" => {
-                    let reasoning = e.str_or("reasoning", "");
-                    let content = e.str_or("content", "");
-                    if !reasoning.is_empty() {
-                        items.push(Item {
-                            kind: "reasoning".into(),
-                            role: "assistant".into(),
-                            content: reasoning,
-                            id: format!("r{}", e.opt_int("seq").unwrap_or(0)),
-                            seq: e.opt_int("seq").unwrap_or(0),
-                            ..Default::default()
-                        });
-                    }
-                    if !content.is_empty() {
-                        items.push(Item {
-                            kind: "assistant".into(),
-                            role: "assistant".into(),
-                            content,
-                            id: format!("a{}", e.opt_int("seq").unwrap_or(0)),
-                            seq: e.opt_int("seq").unwrap_or(0),
-                            footer: turn_footer(e, &fallback_mode, &fallback_model),
-                            ..Default::default()
-                        });
-                    }
-                    let seq = e.opt_int("seq").unwrap_or(0);
-                    if let Some(calls) = e.get("tool_calls").and_then(|c| c.as_arr()) {
-                        for (i, c) in calls.iter().enumerate() {
-                            let f = c.get("function").cloned().unwrap_or(Value::Null);
-                            let mut id = c.str_or("id", "");
-                            if id.is_empty() {
-                                id = format!("call_{}_{}", seq, i);
-                            }
-                            items.push(Item {
-                                kind: "tool".into(),
-                                role: "tool".into(),
-                                id,
-                                seq,
-                                tool_name: f.str_or("name", ""),
-                                args: f.str_or("arguments", ""),
-                                running: true,
-                                ..Default::default()
-                            });
+                match old.kind.as_str() {
+                    "reasoning" | "assistant" => {
+                        let present = items
+                            .iter()
+                            .any(|it| it.kind == old.kind && it.content == old.content);
+                        if !present {
+                            items.push(old.clone());
                         }
                     }
-                }
-                "tool" => {
-                    let seq = e.opt_int("seq").unwrap_or(0);
-                    if let Some(p) = e.get("permission").filter(|p| !matches!(p, Value::Null)) {
-                        let decision = p.str_or("decision", "");
-                        if !decision.is_empty() && decision != "auto" && decision != "full" {
-                            items.push(Item {
-                                kind: "permission".into(),
-                                role: "system".into(),
-                                id: format!("perm_{}_{}", seq, p.str_or("id", "")),
-                                seq,
-                                content: p.str_or("command", ""),
-                                tool_name: p.str_or("tool", ""),
-                                outcome: decision,
-                                ..Default::default()
-                            });
+                    "tool" => {
+                        let present = items
+                            .iter()
+                            .any(|it| it.kind == "tool" && it.id == old.id && !old.id.is_empty());
+                        if !present {
+                            items.push(old.clone());
                         }
                     }
-                    let call_id = e.str_or("tool_call_id", "");
-                    let content = e.str_or("content", "");
-                    let exit = e.opt_int("exit_code");
-                    let truncated = e.opt_bool("truncated").unwrap_or(false);
-                    if let Some(idx) = items.iter().rposition(|it| {
-                        it.kind == "tool" && it.id == call_id && !call_id.is_empty()
-                    }) {
-                        let it = &mut items[idx];
-                        it.output = content.clone();
-                        it.content = content;
-                        it.exit = exit;
-                        it.truncated = truncated;
-                        it.running = false;
-                    } else {
-                        items.push(Item {
-                            kind: "tool".into(),
-                            role: "tool".into(),
-                            id: call_id,
-                            seq,
-                            tool_name: e.str_or("tool_name", ""),
-                            content: content.clone(),
-                            output: content,
-                            exit,
-                            truncated,
-                            ..Default::default()
-                        });
-                    }
+                    _ => {}
                 }
-                "compaction" => {
-                    let seq = e.opt_int("seq").unwrap_or(0);
-                    let before = e.get("meta").and_then(|m| m.opt_int("before")).unwrap_or(0);
-                    let after = e.get("meta").and_then(|m| m.opt_int("after")).unwrap_or(0);
-                    let mut label = "Compacted conversation".to_string();
-                    if before > 0 && after > 0 {
-                        label = format!(
-                            "Compacted {} -> {} tokens",
-                            fmt_tokens(before),
-                            fmt_tokens(after)
-                        );
-                    }
-                    let summary = one_line(&e.str_or("content", ""));
-                    if !summary.is_empty() {
-                        label = format!("{} · {}", label, summary);
-                    }
-                    items.push(Item {
-                        kind: "compaction".into(),
-                        role: "system".into(),
-                        id: format!("c{}", seq),
-                        seq,
-                        content: label,
-                        ..Default::default()
-                    });
-                }
-                "status" | "error" => {
-                    let outcome = if e.str_or("kind", "") == "error" {
-                        "error"
-                    } else {
-                        ""
-                    };
-                    append_status(&mut items, &e.str_or("content", ""), outcome);
-                }
-                _ => {}
             }
         }
         self.items = items;
@@ -579,6 +479,153 @@ impl Model {
             self.reasoning.clear();
         }
         self.session = Some(v);
+    }
+
+    /// Fold one stored message entry that arrived over the event stream. The
+    /// streamed rows with seq 0 become the persisted rows in place, instead of
+    /// being wiped and rebuilt from a session snapshot.
+    fn apply_message_entry(&mut self, v: &Value) {
+        let kind = v.str_or("kind", "");
+        let fallback_mode = self
+            .session
+            .as_ref()
+            .map(|s| s.str_or("mode", "execute"))
+            .unwrap_or_else(|| "execute".into());
+        let fallback_model = self.model_name();
+        match kind.as_str() {
+            "user" | "queued" => {
+                let text = v.str_or("content", "");
+                let atts = parse_attachments(v);
+                let seq = v.opt_int("seq").unwrap_or(0);
+                let steer = meta_bool(v, "steer");
+                if let Some(it) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| it.kind == "user" && it.seq == 0 && it.content == text)
+                {
+                    it.seq = seq;
+                    it.steer = steer;
+                    it.attachments = atts;
+                    it.agent = v.str_or("from", "");
+                } else if !text.is_empty() || !atts.is_empty() {
+                    self.items.push(Item {
+                        kind: "user".into(),
+                        role: "user".into(),
+                        content: text,
+                        id: format!("u{}", seq),
+                        seq,
+                        agent: v.str_or("from", ""),
+                        steer,
+                        attachments: atts,
+                        ..Default::default()
+                    });
+                }
+            }
+            "assistant" => {
+                let mut generated = Vec::new();
+                push_entry_items(&mut generated, v, &fallback_mode, &fallback_model);
+                self.streaming.clear();
+                self.reasoning.clear();
+                for new in generated {
+                    self.merge_item(new, None);
+                }
+            }
+            "tool" => {
+                let call_id = v.str_or("tool_call_id", "");
+                let mut generated = Vec::new();
+                push_entry_items(&mut generated, v, &fallback_mode, &fallback_model);
+                for new in generated {
+                    self.merge_item(new, Some(&call_id));
+                }
+            }
+            _ => {
+                let mut generated = Vec::new();
+                push_entry_items(&mut generated, v, &fallback_mode, &fallback_model);
+                for new in generated {
+                    self.merge_item(new, None);
+                }
+            }
+        }
+    }
+
+    fn merge_item(&mut self, new: Item, before_tool: Option<&str>) {
+        match new.kind.as_str() {
+            "reasoning" | "assistant" => {
+                let idx = self
+                    .items
+                    .iter()
+                    .rposition(|it| it.kind == new.kind && it.id == new.id && !new.id.is_empty())
+                    .or_else(|| {
+                        self.items
+                            .iter()
+                            .rposition(|it| it.kind == new.kind && it.seq == 0)
+                    });
+                if let Some(i) = idx {
+                    let expanded = self.items[i].expanded;
+                    self.items[i] = new;
+                    self.items[i].expanded = expanded;
+                } else {
+                    self.items.push(new);
+                }
+            }
+            "tool" => {
+                if let Some(i) = self
+                    .items
+                    .iter()
+                    .rposition(|it| it.kind == "tool" && it.id == new.id && !new.id.is_empty())
+                {
+                    let expanded = self.items[i].expanded;
+                    let old = self.items[i].clone();
+                    let mut merged = new;
+                    if !old.running && !old.output.is_empty() {
+                        merged.running = false;
+                        merged.output = old.output;
+                        merged.content = old.content;
+                        merged.exit = old.exit;
+                        merged.truncated = old.truncated;
+                        merged.attachments = old.attachments;
+                    }
+                    self.items[i] = merged;
+                    self.items[i].expanded = expanded;
+                } else {
+                    self.items.push(new);
+                }
+            }
+            "permission" => {
+                if self
+                    .items
+                    .iter()
+                    .any(|it| it.kind == "permission" && it.id == new.id && !new.id.is_empty())
+                {
+                    return;
+                }
+                if let Some(cid) = before_tool.filter(|c| !c.is_empty()) {
+                    if let Some(pos) = self
+                        .items
+                        .iter()
+                        .position(|it| it.kind == "tool" && it.id == cid)
+                    {
+                        let expanded = self.items[pos].expanded;
+                        let _ = expanded;
+                        self.items.insert(pos, new);
+                        return;
+                    }
+                }
+                self.items.push(new);
+            }
+            _ => {
+                if !new.id.is_empty()
+                    && self
+                        .items
+                        .iter()
+                        .any(|it| it.kind == new.kind && it.id == new.id)
+                {
+                    return;
+                }
+                self.items.push(new);
+            }
+        }
     }
 
     /// Fold one SSE event into the model.
@@ -672,34 +719,7 @@ impl Model {
                 }
             }
             "message" => {
-                let kind = v.str_or("kind", "");
-                let text = if v.opt_str("text").is_some() {
-                    v.str_or("text", "")
-                } else {
-                    v.str_or("content", "")
-                };
-                if kind == "user" || kind.is_empty() {
-                    let seq = v.opt_int("seq").unwrap_or(0);
-                    if let Some(it) = self
-                        .items
-                        .iter_mut()
-                        .rev()
-                        .find(|it| it.kind == "user" && it.seq == 0 && it.content == text)
-                    {
-                        it.seq = seq;
-                        it.steer = v.opt_bool("steer").unwrap_or(false);
-                    } else if !text.is_empty() {
-                        self.items.push(Item {
-                            kind: "user".into(),
-                            role: "user".into(),
-                            content: text,
-                            seq,
-                            agent: v.str_or("from", ""),
-                            steer: v.opt_bool("steer").unwrap_or(false),
-                            ..Default::default()
-                        });
-                    }
-                }
+                self.apply_message_entry(v);
             }
             "status" => {
                 let raw = if v.opt_str("status").is_some() {
@@ -1001,6 +1021,159 @@ impl Model {
     }
 }
 
+fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallback_model: &str) {
+    match e.str_or("kind", "").as_str() {
+        "user" | "queued" => {
+            let text = e.str_or("content", "");
+            let atts = parse_attachments(e);
+            if !text.is_empty() || !atts.is_empty() {
+                out.push(Item {
+                    kind: "user".into(),
+                    role: "user".into(),
+                    content: text,
+                    id: format!("u{}", e.opt_int("seq").unwrap_or(0)),
+                    seq: e.opt_int("seq").unwrap_or(0),
+                    agent: e.str_or("from", ""),
+                    steer: meta_bool(e, "steer"),
+                    attachments: atts,
+                    ..Default::default()
+                });
+            }
+        }
+        "assistant" => {
+            let reasoning = e.str_or("reasoning", "");
+            let content = e.str_or("content", "");
+            let seq = e.opt_int("seq").unwrap_or(0);
+            if !reasoning.is_empty() {
+                out.push(Item {
+                    kind: "reasoning".into(),
+                    role: "assistant".into(),
+                    content: reasoning,
+                    id: format!("r{}", seq),
+                    seq,
+                    ..Default::default()
+                });
+            }
+            if !content.is_empty() {
+                out.push(Item {
+                    kind: "assistant".into(),
+                    role: "assistant".into(),
+                    content,
+                    id: format!("a{}", seq),
+                    seq,
+                    footer: turn_footer(e, fallback_mode, fallback_model),
+                    ..Default::default()
+                });
+            }
+            if let Some(calls) = e.get("tool_calls").and_then(|c| c.as_arr()) {
+                for (i, c) in calls.iter().enumerate() {
+                    let f = c.get("function").cloned().unwrap_or(Value::Null);
+                    let mut id = c.str_or("id", "");
+                    if id.is_empty() {
+                        id = format!("call_{}_{}", seq, i);
+                    }
+                    out.push(Item {
+                        kind: "tool".into(),
+                        role: "tool".into(),
+                        id,
+                        seq,
+                        tool_name: f.str_or("name", ""),
+                        args: f.str_or("arguments", ""),
+                        running: true,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        "tool" => {
+            let seq = e.opt_int("seq").unwrap_or(0);
+            if let Some(p) = e.get("permission").filter(|p| !matches!(p, Value::Null)) {
+                let decision = p.str_or("decision", "");
+                if !decision.is_empty() && decision != "auto" && decision != "full" {
+                    out.push(Item {
+                        kind: "permission".into(),
+                        role: "system".into(),
+                        id: format!("perm_{}_{}", seq, p.str_or("id", "")),
+                        seq,
+                        content: p.str_or("command", ""),
+                        tool_name: p.str_or("tool", ""),
+                        outcome: decision,
+                        ..Default::default()
+                    });
+                }
+            }
+            let call_id = e.str_or("tool_call_id", "");
+            let content = e.str_or("content", "");
+            let exit = e.opt_int("exit_code");
+            let truncated = e.opt_bool("truncated").unwrap_or(false);
+            let atts = parse_attachments(e);
+            if let Some(idx) = out
+                .iter()
+                .rposition(|it| it.kind == "tool" && it.id == call_id && !call_id.is_empty())
+            {
+                let it = &mut out[idx];
+                it.output = content.clone();
+                it.content = content;
+                it.exit = exit;
+                it.truncated = truncated;
+                it.running = false;
+                it.attachments = atts;
+                if !e.str_or("tool_name", "").is_empty() {
+                    it.tool_name = e.str_or("tool_name", "");
+                }
+            } else {
+                out.push(Item {
+                    kind: "tool".into(),
+                    role: "tool".into(),
+                    id: call_id,
+                    seq,
+                    tool_name: e.str_or("tool_name", ""),
+                    content: content.clone(),
+                    output: content,
+                    exit,
+                    truncated,
+                    attachments: atts,
+                    ..Default::default()
+                });
+            }
+        }
+        "compaction" => {
+            let seq = e.opt_int("seq").unwrap_or(0);
+            let before = e.get("meta").and_then(|m| m.opt_int("before")).unwrap_or(0);
+            let after = e.get("meta").and_then(|m| m.opt_int("after")).unwrap_or(0);
+            let mut label = "Compacted conversation".to_string();
+            if before > 0 && after > 0 {
+                label = format!(
+                    "Compacted {} -> {} tokens",
+                    fmt_tokens(before),
+                    fmt_tokens(after)
+                );
+            }
+            let summary = one_line(&e.str_or("content", ""));
+            if !summary.is_empty() {
+                label = format!("{} · {}", label, summary);
+            }
+            out.push(Item {
+                kind: "compaction".into(),
+                role: "system".into(),
+                id: format!("c{}", seq),
+                seq,
+                content: label,
+                ..Default::default()
+            });
+        }
+        "status" | "error" => {
+            let outcome = if e.str_or("kind", "") == "error" {
+                "error"
+            } else {
+                ""
+            };
+            append_status(out, &e.str_or("content", ""), outcome);
+        }
+        _ => {}
+    }
+}
+
 fn turn_status(s: &str) -> String {
     match s {
         "preflight" => "thinking".into(),
@@ -1243,5 +1416,90 @@ mod tests {
         assert!(!m.busy);
         assert_eq!(m.status, "idle");
         assert_eq!(m.fill, 100);
+    }
+
+    #[test]
+    fn message_events_update_streamed_rows_in_place() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.busy = true;
+        m.apply_event(&json::parse(r#"{"type":"reasoning","text":"hmm"}"#).unwrap());
+        m.apply_event(&json::parse(r#"{"type":"delta","text":"ola"}"#).unwrap());
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","id":"c1","name":"read_image","arguments":"{\"path\":\"shot.png\"}"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 3);
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":2,"kind":"assistant","role":"assistant","content":"ola","reasoning":"hmm","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_image","arguments":"{\"path\":\"shot.png\"}"}}]}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 3);
+        assert_eq!(m.items[0].seq, 2);
+        assert_eq!(m.items[0].id, "r2");
+        assert_eq!(m.items[1].seq, 2);
+        assert_eq!(m.items[1].id, "a2");
+        assert_eq!(m.items[2].id, "c1");
+        assert!(m.items[2].running);
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":3,"kind":"tool","role":"tool","tool_call_id":"c1","tool_name":"read_image","content":"shot.png, PNG, 1 KB.","attachments":[{"path":"shot.png","kind":"image","mime":"image/png","bytes":33,"file":"f1"}],"meta":{"image":"f1","images":["f1"]}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 3);
+        let tool = m.items.last().unwrap();
+        assert!(!tool.running);
+        assert_eq!(tool.output, "shot.png, PNG, 1 KB.");
+        assert_eq!(tool.attachments.len(), 1);
+        assert_eq!(tool.attachments[0].path, "shot.png");
+    }
+
+    #[test]
+    fn session_refresh_preserves_streaming_rows_and_expanded_cards() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        let snap = json::parse(
+            r#"{"id":"s1","project":"/tmp/p","state":"idle","entries":[
+              {"seq":1,"kind":"user","content":"hi"},
+              {"seq":2,"kind":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{}"}}]},
+              {"seq":3,"kind":"tool","tool_call_id":"c1","tool_name":"bash","content":"a\nb\nc\nd\ne\nf\ng\nh\ni\nj"}
+            ]}"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        if let Some(it) = m.items.iter_mut().find(|it| it.id == "c1") {
+            it.expanded = true;
+        }
+        // Mid-turn refresh with no assistant persisted yet keeps the live text.
+        m.busy = true;
+        m.apply_event(&json::parse(r#"{"type":"reasoning","text":"pensando"}"#).unwrap());
+        m.apply_event(&json::parse(r#"{"type":"delta","text":"resposta"}"#).unwrap());
+        m.apply_session(
+            json::parse(
+                r#"{"id":"s1","project":"/tmp/p","state":"executing","entries":[
+                  {"seq":1,"kind":"user","content":"hi"},
+                  {"seq":2,"kind":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{}"}}]},
+                  {"seq":3,"kind":"tool","tool_call_id":"c1","tool_name":"bash","content":"a\nb\nc\nd\ne\nf\ng\nh\ni\nj"}
+                ]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.kind == "reasoning" && it.content == "pensando"));
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.kind == "assistant" && it.content == "resposta"));
+        assert!(m
+            .items
+            .iter()
+            .find(|it| it.id == "c1")
+            .map(|it| it.expanded)
+            .unwrap_or(false));
     }
 }

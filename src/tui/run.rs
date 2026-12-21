@@ -101,6 +101,7 @@ pub fn run(opt: Options) -> Result<(), String> {
         opt.base.clone(),
         opt.token.clone(),
         m.session_id.clone(),
+        m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
         evt_tx.clone(),
     );
     m.streamed_marker = m.session_id.clone();
@@ -126,14 +127,15 @@ pub fn run(opt: Options) -> Result<(), String> {
             handle_key(&c, &mut m, k, &mut quit);
             dirty = true;
         }
+        // Messages, tool calls and tool results update rows in place from
+        // their SSE frames. Only these rare events need a canonical snapshot;
+        // refetching on every frame used to wipe streaming thoughts mid-turn.
         let mut refresh_session = false;
         while let Ok(ev) = evt_rx.try_recv() {
             m.apply_event(&ev);
             match ev.str_or("type", "").as_str() {
-                "message" | "done" | "compacted" | "mode" | "tool_output" | "tool_call"
-                | "status_entry" | "plan_draft" | "plan" | "todos" | "title" => {
-                    refresh_session = true
-                }
+                "done" | "compacted" | "mode" | "plan_draft" | "plan" | "todos" | "title"
+                | "resync" => refresh_session = true,
                 _ => {}
             }
             dirty = true;
@@ -149,11 +151,6 @@ pub fn run(opt: Options) -> Result<(), String> {
         if last_telemetry.elapsed() > Duration::from_secs(3) {
             last_telemetry = Instant::now();
             refresh_state(&c, &mut m);
-            if !m.session_id.is_empty() && m.busy {
-                if let Ok(doc) = c.session(&m.session_id) {
-                    m.apply_session(doc);
-                }
-            }
             if matches!(m.overlay, Overlay::Mcp { .. }) {
                 refresh_mcp(&c, &mut m);
                 dirty = true;
@@ -189,6 +186,7 @@ pub fn run(opt: Options) -> Result<(), String> {
                 opt.base.clone(),
                 opt.token.clone(),
                 m.session_id.clone(),
+                m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
                 tx,
             );
         }
@@ -205,7 +203,9 @@ fn spawn_key_reader(tx: std::sync::mpsc::Sender<Key>) {
         let mut pending: Vec<u8> = Vec::new();
         loop {
             if !crate::term::wait_readable(0, Duration::from_millis(80)) {
-                if !pending.is_empty() {
+                // Only a lone ESC becomes a key on timeout; a partial UTF-8 rune
+                // stays pending for the bytes still in flight.
+                if pending == [0x1b] {
                     let esc = Key::named("esc");
                     if tx.send(esc).is_err() {
                         return;
