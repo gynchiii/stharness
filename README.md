@@ -5,8 +5,9 @@ One small Rust binary with a zero-framework TrueColor TUI and a local
 background daemon. The transcript, the tools and the state stay on your
 machine.
 
-Stharness is the Rust port of ronto-harness, with a new identity in the
-NEKOPARA palette (neutral slate #555154, muted rose #cfa6b4, soft mauve #ebe3e7).
+Stharness is the Rust port of ronto-harness, with a dark rose NEKOPARA
+identity (near-black #121012 page, rose #ea9fb7 accents, soft blush #f1e8ec
+text) in a minimal Grok-inspired terminal layout.
 
 ## Run
 
@@ -62,7 +63,7 @@ Nothing is written into a project folder.
 - **Terminal-first UI.** Built directly on raw ANSI and libc termios with no
   TUI framework. Supports markdown rendering (fenced code blocks, headings,
   lists), 9 built-in TrueColor themes plus custom JSON themes under
-  `~/.stharness/themes/`, a NEKOPARA default palette, the pixel star emblem with
+  `~/.stharness/themes/`, a dark rose NEKOPARA default palette, the compact pixel star emblem with
   a multitone half border and wordmark badge.
 - **Global and project rules.** `AGENTS.md` at a project's root loads into the
   system prompt; an optional `~/.stharness/AGENTS.md` loads ahead of it for every

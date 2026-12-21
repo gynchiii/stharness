@@ -13,7 +13,7 @@ use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 const BOX_LEFT: usize = 2;
 const PLACEHOLDER: &str = r#"Ask anything... "SHIP IT!!!" /commands"#;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SCRIM_PREFIX: &str = "\x1b[48;2;47;47;52m\x1b[2m\x1b[38;2;133;129;136m";
+const SCRIM_PREFIX: &str = "\x1b[48;2;9;8;10m\x1b[2m\x1b[38;2;117;106;112m";
 
 /// Visible width of a styled string, ignoring ANSI escapes.
 pub fn width_of(s: &str) -> usize {
@@ -524,31 +524,32 @@ fn verbosity_pill(m: &Model, th: &Theme) -> String {
 
 fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let title = clip_plain(&m.title(), (w / 2).max(12));
-    let mut left = format!("  {}◆ {}{}{}{}", th.edge, RESET, BOLD, th.text, title);
-    left.push_str(RESET);
+    let mut left = format!("  {}◆{} {}{}{}", th.edge, RESET, th.subtle, title, RESET);
     if m.session_count() > 1 {
         left.push_str(&format!(
-            "{}{}{}",
-            th.subtle,
-            format!("  ({})", m.session_count()),
-            RESET
+            "{}{} ({}){}",
+            th.muted,
+            RESET,
+            m.session_count(),
+            ""
         ));
+        left.push_str(RESET);
     }
     let mut pills: Vec<String> = Vec::new();
     if m.mcp_count() > 0 {
         let dot = if m.mcp_running() > 0 {
-            format!("{}{}●{}", th.ok, "", RESET)
+            format!("{}●{}", th.ok, RESET)
         } else {
-            format!("{}{}○{}", th.subtle, "", RESET)
+            format!("{}○{}", th.muted, RESET)
         };
-        pills.push(format!("{}{}{} {} MCP", dot, th.subtle, "", m.mcp_count()));
+        pills.push(format!("{}{}{} MCP{}", dot, th.muted, "", RESET));
     }
-    pills.push(verbosity_pill(m, th));
+    pills.push(format!("{}{}{}", th.muted, verbosity_pill_plain(m), RESET));
     let perm = m.permissions();
     let (pcol, plbl) = match perm.as_str() {
-        "full" => (format!("{}{}", th.red, BOLD), "IDGAF".to_string()),
-        "allowlist" => (th.teal.clone(), "allowlist".to_string()),
-        other => (th.subtle.clone(), other.to_string()),
+        "full" => (th.accent.as_str(), "IDGAF"),
+        "allowlist" => (th.teal.as_str(), "allowlist"),
+        other => (th.muted.as_str(), other),
     };
     pills.push(format!("{}{}{}", pcol, plbl, RESET));
     let sep = format!("{} · {}", th.muted, RESET);
@@ -558,12 +559,21 @@ fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let gap = w.saturating_sub(lw + rw).max(1);
     let top = format!("{}{}{}", left, " ".repeat(gap), right);
     let rule = format!(
-        "  {}{}{}",
+        "{}{}{}{}",
+        " ".repeat(BOX_LEFT),
         th.muted,
-        "─".repeat(w.saturating_sub(4).max(1)),
+        "─".repeat(w.saturating_sub(2 * BOX_LEFT).max(1)),
         RESET
     );
     vec![top, rule]
+}
+
+fn verbosity_pill_plain(m: &Model) -> &'static str {
+    match m.verbosity.as_str() {
+        "low" => "quiet",
+        "high" => "verbose",
+        _ => "medium",
+    }
 }
 
 fn context_pill(m: &Model, th: &Theme) -> String {
@@ -586,17 +596,16 @@ fn context_pill(m: &Model, th: &Theme) -> String {
         } else if pct >= 65 {
             th.warn.as_str()
         } else {
-            th.teal.as_str()
+            th.subtle.as_str()
         };
         return format!(
-            "{}{}{}{}{}  {}{} tok{}",
-            BOLD,
+            "{}{}{} · {}{}{} tok{}",
             col,
             format!("{}%", pct),
-            BOLD_OFF,
             RESET,
-            th.subtle,
+            th.muted,
             fmt_tokens(m.fill),
+            "",
             RESET
         );
     }
@@ -607,7 +616,7 @@ fn footer_line(m: &Model, w: usize, th: &Theme) -> String {
     let mut left = format!(
         "{}{}{}{}",
         " ".repeat(BOX_LEFT),
-        th.subtle,
+        th.muted,
         short_project(&m.project, (w / 3).max(12)),
         RESET
     );
@@ -621,7 +630,7 @@ fn footer_line(m: &Model, w: usize, th: &Theme) -> String {
         left.push_str(RESET);
     }
     let mut right_parts: Vec<String> = Vec::new();
-    let key = |k: &str, label: &str| format!("{}{}{}{}{}", th.text, k, RESET, th.subtle, label);
+    let key = |k: &str, label: &str| format!("{}{}{}{}{}", th.text, k, RESET, th.muted, label);
     if w >= 72 {
         right_parts.push(key("shift+tab", " mode"));
         right_parts.push(key("ctrl+s", " sessions"));
@@ -630,7 +639,8 @@ fn footer_line(m: &Model, w: usize, th: &Theme) -> String {
         right_parts.push(key("ctrl+s", " sessions"));
         right_parts.push(key("ctrl+x", " commands"));
     }
-    let right = format!("{}{}", right_parts.join("  "), RESET);
+    let sep = format!("{} │ {}", th.muted, RESET);
+    let right = format!("{}{}", right_parts.join(&sep), RESET);
     let right = format!("{}{}", right, " ".repeat(BOX_LEFT));
     let lw = width_of(&left);
     let rw = width_of(&right);
@@ -853,9 +863,9 @@ fn composer_box(
 ) -> (Vec<String>, usize, usize, bool) {
     let bg = if card { &th.bg_card } else { &th.bg_user };
     let inner = w.saturating_sub(2 * left + 3).max(1);
+    let box_w = w.saturating_sub(2 * left).max(12);
     let max_vis = (h / 3).clamp(4, 14);
     let margin = " ".repeat(left);
-    let gap = format!("{}{}{}", RESET, th.page, margin);
 
     let (rows, cursor_row0, cursor_col, total): (Vec<String>, usize, usize, usize) =
         if m.input.is_empty() {
@@ -864,11 +874,10 @@ fn composer_box(
             } else {
                 PLACEHOLDER
             };
-            let mut wrapped = wrap_text(ph, inner.saturating_sub(2).max(1));
+            let mut wrapped = wrap_text(ph, inner.max(1));
             if wrapped.is_empty() {
                 wrapped.push(String::new());
             }
-            wrapped[0] = format!("  {}", wrapped[0]);
             let total = wrapped.len();
             (wrapped, 0, 0, total)
         } else {
@@ -894,35 +903,54 @@ fn composer_box(
     let empty_input = m.input.is_empty();
     let animating = m.busy;
     let title = composer_title(m);
-    let dashes = w
-        .saturating_sub(2 * left)
-        .saturating_sub(title.chars().count() + 2);
-    let dash_top = border::dash_run(th, m.tick, dashes, 0.0, animating);
-    let badge = border::badge_color(th, m.tick, animating);
+    let title_clip = clip_plain(&title, box_w.saturating_sub(12).max(4));
+    let title_w = title_clip.chars().count();
+    let dash_w = box_w.saturating_sub(title_w + 4);
+    let corner_fg = border::fg_rgb(border::dash_color(th, m.tick, 0.0, animating));
+    let title_col = if animating {
+        border::badge_color(th, m.tick, animating)
+    } else {
+        th.muted.clone()
+    };
+    let dash_top = border::dash_run(th, m.tick, dash_w, 0.0, animating);
     let top = format!(
-        "{}{}{}{}{} {}{}{} {}{}{}",
-        th.page, margin, bg, dash_top, badge, BOLD, title, BOLD_OFF, RESET, th.page, margin
+        "{}{}{}╭{} {}{}{} {}╮{}{}{}",
+        th.page,
+        margin,
+        corner_fg,
+        dash_top,
+        RESET,
+        title_col,
+        title_clip,
+        corner_fg,
+        RESET,
+        th.page,
+        margin
     );
 
-    let line = |content: &str, coord: f64, end_ch: Option<&str>| -> String {
+    let line = |content: &str, coord: f64, chevron: bool| -> String {
         let clipped = clip_styled(content, inner);
         let styled = reapply_bg(&clipped, bg);
         let pad = inner.saturating_sub(width_of(&styled));
         let fg = border::fg_rgb(border::dash_color(th, m.tick, coord, animating));
-        let end = end_ch.unwrap_or(" ");
+        let lead = if chevron {
+            format!("{}❯{}", th.accent, bg)
+        } else {
+            format!("{}│{}", fg, bg)
+        };
         format!(
-            "{}{}{}{}╎{} {}{}{}{}{}{}",
+            "{}{}{}{} {}{}{}{}│{}{}{}",
             th.page,
             margin,
             bg,
-            fg,
-            bg,
+            lead,
             styled,
             " ".repeat(pad),
             bg,
-            end,
+            fg,
             RESET,
-            gap
+            th.page,
+            margin
         )
     };
 
@@ -930,24 +958,22 @@ fn composer_box(
     out.push(top);
     for (i, r) in rows.iter().enumerate() {
         let content = if empty_input {
-            format!("{}{}{}", th.subtle, clip_plain(r, inner), RESET)
+            format!("{}{}{}", th.muted, clip_plain(r, inner), RESET)
         } else {
             format!("{}{}{}", th.text, clip_plain(r, inner), RESET)
         };
-        out.push(line(&content, (i + 1) as f64, None));
+        out.push(line(&content, (i + 1) as f64, i == 0));
     }
     let chips = pending_chips(m, th);
-    if chips.is_empty() {
-        out.push(line("", (rows.len() + 1) as f64, None));
-    } else {
-        let content = format!("{}{}", chips.join("   "), RESET);
-        out.push(line(&content, (rows.len() + 1) as f64, None));
+    if !chips.is_empty() {
+        let content = format!("{}{}", chips.join("  "), RESET);
+        out.push(line(&content, (rows.len() + 1) as f64, false));
     }
 
     let (mode, mode_col) = if m.mode() == "PLAN" {
-        ("PLAN", th.warn.as_str())
+        ("plan", th.warn.as_str())
     } else {
-        ("EXECUTE", th.accent.as_str())
+        ("execute", th.accent.as_str())
     };
     let model = m.model_name();
     let (model_text, model_col) = if m.agent_name().is_empty() && model.is_empty() {
@@ -955,7 +981,7 @@ fn composer_box(
     } else if model.is_empty() {
         ("no model (/model)".to_string(), th.warn.as_str())
     } else {
-        (model, th.text.as_str())
+        (model, th.subtle.as_str())
     };
     let effort = {
         let e = m.effort();
@@ -965,50 +991,47 @@ fn composer_box(
             e
         }
     };
-    let mut meta = format!("{}{}{}{}", BOLD, mode_col, mode, RESET);
-    meta.push_str(&format!("{} │ {}", th.muted, RESET));
-    meta.push_str(&format!("{}{}{}", model_col, model_text, RESET));
-    meta.push_str(&format!("{} │ {}", th.muted, RESET));
-    meta.push_str(&format!("{}{}{}", th.warn, effort, RESET));
+    let mut meta = format!("{}{}{}", mode_col, mode, RESET);
+    meta.push_str(&format!(
+        "{} · {}{}{}",
+        th.muted, model_col, model_text, RESET
+    ));
+    meta.push_str(&format!("{} · {}{}{}", th.muted, th.muted, effort, RESET));
     if m.answer_now {
         meta.push_str(&format!(
-            "{} │ {}ctrl+o answer now{}",
+            "{} · {}ctrl+o answer now{}",
             th.muted, th.ok, RESET
         ));
     }
     if total > rows.len() {
         meta.push_str(&format!(
-            "{} │ {}{}/{}",
+            "{} · {}{}/{}",
             th.muted,
-            th.subtle,
+            th.muted,
             cursor_row0 + 1,
             total
         ));
         meta.push_str(RESET);
     }
-    meta = meta.replace(
-        &format!("{} │ {}", th.muted, RESET),
-        &format!("{} │ {}", th.muted, RESET),
-    );
     let ctx = context_pill(m, th);
     if !ctx.is_empty() {
         let mw = width_of(&meta);
         let cw = width_of(&ctx);
-        let gap_n = inner.saturating_sub(mw + cw);
+        let gap_n = inner.saturating_sub(mw + cw + 1);
         if gap_n >= 1 {
             meta.push_str(&" ".repeat(gap_n));
             meta.push_str(&ctx);
+            meta.push(' ');
         }
     }
     let meta = format!("{}{}", meta, RESET);
-    out.push(line(&meta, (rows.len() + 2) as f64, None));
-    let bot_width = w.saturating_sub(2 * left).max(1);
+    out.push(line(&meta, (rows.len() + 2) as f64, false));
     let bottom = format!(
-        "{}{}{}{}{}{}{}",
+        "{}{}{}╰{}╯{}{}{}",
         th.page,
         margin,
-        bg,
-        border::dash_run(th, m.tick, bot_width, 0.0, animating),
+        corner_fg,
+        border::dash_run(th, m.tick, box_w.saturating_sub(2), 0.0, animating),
         RESET,
         th.page,
         margin
@@ -1205,20 +1228,20 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
         }
         let mut item_lines: Vec<String> = Vec::new();
         if it.kind == "reasoning" {
-            let mut body: Vec<String> = vec![String::new()];
-            body.extend(rendered);
-            body.push(String::new());
-            let bg = &th.bg_think;
-            for l in body {
-                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
+            let expanded = it.expanded || verb == "high";
+            if expanded {
+                for l in rendered {
+                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
+                }
+            } else {
+                // Collapsed thoughts read as a single Grok-like muted line.
+                for l in rendered {
+                    item_lines.push(format!("{}  {}", th.page, l));
+                }
             }
         } else if it.kind == "tool" || it.kind == "proc" {
-            let mut body: Vec<String> = vec![String::new()];
-            body.extend(rendered);
-            body.push(String::new());
-            let bg = &th.bg_code;
-            for l in body {
-                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
+            for l in rendered {
+                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_code, th));
             }
         } else if it.kind == "user" && it.agent.is_empty() {
             item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
@@ -1265,51 +1288,32 @@ fn span_with_body(body: &str, w: usize, left: usize, right: usize, bg: &str, th:
 
 fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
     let box_w = w.saturating_sub(2 * margin).max(8);
-    let inner = box_w.saturating_sub(4).max(1);
+    let inner = box_w.saturating_sub(2).max(1);
     let bg = &th.bg_user;
-    let border = &th.teal;
-    let pad_side = format!("{}{}", th.page, " ".repeat(margin));
-    let pad_right = format!("{}{}{}", RESET, th.page, " ".repeat(margin));
-    let top = format!(
-        "{}{}{}╭{}╮{}{}",
-        pad_side,
-        bg,
-        border,
-        "─".repeat(box_w.saturating_sub(2)),
-        pad_right,
-        RESET
-    );
-    let bot = format!(
-        "{}{}{}╰{}╯{}{}",
-        pad_side,
-        bg,
-        border,
-        "─".repeat(box_w.saturating_sub(2)),
-        pad_right,
-        RESET
-    );
-    let mut out: Vec<String> = vec![top];
-    for l in body {
+    let margin_s = " ".repeat(margin);
+    let mut out: Vec<String> = Vec::new();
+    for (k, l) in body.iter().enumerate() {
         let clipped = clip_styled(l, inner);
         let content = reapply_bg(&clipped, bg);
         let pad = inner.saturating_sub(width_of(&content));
+        let lead = if k == 0 {
+            format!("{}❯{} ", th.accent, bg)
+        } else {
+            format!("{}  ", bg)
+        };
         out.push(format!(
-            "{}{}{}│{}{} {}{} {}│{}{}{}",
-            pad_side,
+            "{}{}{}{}{}{}{}{}{}",
+            th.page,
+            margin_s,
             bg,
-            border,
-            RESET,
-            bg,
+            lead,
             content,
             " ".repeat(pad),
-            border,
             RESET,
             th.page,
-            " ".repeat(margin)
+            margin_s
         ));
-        out.last_mut().unwrap().push_str(RESET);
     }
-    out.push(bot);
     out
 }
 
@@ -1421,7 +1425,7 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
     };
     let mut parts: Vec<String> = vec![format!("{}{}{}", mode_col, mode, RESET)];
     if !f.model.is_empty() {
-        parts.push(format!("{}{}{}", th.text, f.model, RESET));
+        parts.push(format!("{}{}{}", th.subtle, f.model, RESET));
     }
     if f.ms > 0 {
         parts.push(format!("{}{}{}", th.subtle, fmt_duration_ms(f.ms), RESET));
@@ -1486,45 +1490,56 @@ fn render_tool(
 ) -> Vec<String> {
     let output = &it.output;
     let failed = it.exit.map(|c| c != 0).unwrap_or(false) || output.starts_with("not run:");
+    let skipped = output.starts_with("not run:");
     let mut icon = format!("{}✓{}", th.ok, RESET);
-    let mut state = String::new();
-    if it.running {
+    let (state_label, state_col) = if it.running {
         icon = format!("{}{}{}", th.warn, SPINNER[phase % SPINNER.len()], RESET);
-        state = format!("{} running{}", th.warn, RESET);
+        ("running", th.warn.as_str())
     } else if failed {
         icon = format!("{}✗{}", th.red, RESET);
-    } else if output.starts_with("not run:") {
+        ("failed", th.red.as_str())
+    } else if skipped {
         icon = format!("{}⊘{}", th.warn, RESET);
-    }
+        ("not run", th.warn.as_str())
+    } else {
+        ("done", th.ok.as_str())
+    };
+    let right = format!("{}[{}]{}", state_col, state_label, RESET);
     let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
-    let mut head = format!(
-        "{} {}{}{}{}",
-        icon,
-        BOLD,
-        th.accent,
-        clip_plain(&sanitize_text(&label), (w / 3).max(6)),
-        RESET
-    );
-    if !summary.is_empty() {
-        head.push_str(&format!(
-            " {}{}{}",
-            th.text,
-            clip_plain(
-                &sanitize_text(&summary),
-                w.saturating_sub(label.chars().count() + 16).max(8)
-            ),
-            RESET
-        ));
+    let avail = w.saturating_sub(5).max(20);
+    let label_clip = clip_plain(&sanitize_text(&label), (avail / 3).max(6));
+    let detail_clip = if detail.is_empty() {
+        String::new()
+    } else {
+        clip_plain(&sanitize_text(&detail), (w / 4).max(6))
+    };
+    let rw = width_of(&right);
+    let used = 2
+        + label_clip.chars().count()
+        + rw
+        + 1
+        + if detail_clip.is_empty() {
+            0
+        } else {
+            detail_clip.chars().count() + 1
+        };
+    let summary_budget = avail.saturating_sub(used).max(8);
+    let summary_clip = if summary.is_empty() {
+        String::new()
+    } else {
+        clip_plain(&sanitize_text(&summary), summary_budget)
+    };
+    let mut head = format!("{} {}{}{}{}", icon, BOLD, th.accent, label_clip, RESET);
+    if !summary_clip.is_empty() {
+        head.push_str(&format!(" {}{}{}", th.text, summary_clip, RESET));
     }
-    if !detail.is_empty() {
-        head.push_str(&format!(
-            " {}{}{}",
-            th.subtle,
-            clip_plain(&sanitize_text(&detail), (w / 4).max(6)),
-            RESET
-        ));
+    if !detail_clip.is_empty() {
+        head.push_str(&format!(" {}{}{}", th.muted, detail_clip, RESET));
     }
-    head.push_str(&state);
+    let lw = width_of(&head);
+    let gap = avail.saturating_sub(lw + rw).max(1);
+    head.push_str(&" ".repeat(gap));
+    head.push_str(&right);
     let mut out = vec![head];
     if !output.is_empty() && (verb != "low" || it.expanded || failed) {
         let body = lines_of(output);
@@ -1547,7 +1562,7 @@ fn render_tool(
                     "{}  │ {}{}{}{}",
                     th.muted,
                     RESET,
-                    th.text,
+                    th.subtle,
                     clip_plain(&sanitize_text(l), w.saturating_sub(5).max(4)),
                     RESET
                 ));
@@ -1555,10 +1570,10 @@ fn render_tool(
         }
         if show < body.len() {
             out.push(format!(
-                "{}  │ {}{}… {} more lines (click to expand){}",
+                "{}  │ {}{}… {} more lines · click to expand{}",
                 th.muted,
                 RESET,
-                th.subtle,
+                th.muted,
                 body.len() - show,
                 RESET
             ));
@@ -1570,7 +1585,7 @@ fn render_tool(
         }
     }
     if it.truncated {
-        out.push(format!("{}  │ output truncated{}", th.subtle, RESET));
+        out.push(format!("{}  │ output truncated{}", th.muted, RESET));
     }
     out
 }
@@ -3091,7 +3106,7 @@ mod tests {
         assert!(frame.contains('\u{2588}'));
         assert!(frame.contains("S T H A R N E S S"));
         assert!(frame.contains("HARNESS"));
-        assert!(frame.contains("\x1b[48;2;85;81;84m"));
+        assert!(frame.contains("\x1b[48;2;18;16;18m"));
         assert!(frame.contains("STHARNESS"));
         assert!(frame.contains("Ask anything"));
         m.input = "hello".into();
@@ -3099,6 +3114,43 @@ mod tests {
         let mut frame2 = String::new();
         render(&m, |s| frame2 = s);
         assert!(frame2.contains("hello"));
+    }
+
+    #[test]
+    fn visual_revamp_uses_dark_rose_minimal_chrome() {
+        let mut m = Model::new(100, 30, "0.6.0", "");
+        let frame = frame_text(&m);
+        assert!(frame.contains("\x1b[48;2;18;16;18m"));
+        assert!(frame.contains("\x1b[38;2;234;159;183m"));
+        assert!(frame.contains("╭"));
+        assert!(frame.contains("╰"));
+        assert!(frame.contains("❯"));
+        assert!(!frame.contains("╴"));
+        let lines = theme::render_st_logo(&m.theme);
+        assert_eq!(lines.len(), 6);
+        m.session_id = "s1".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "ship it".into(),
+            ..Default::default()
+        });
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let chat = frame_text(&m);
+        let plain = strip_ansi(&chat);
+        assert!(plain.contains("❯ ship it"));
+        assert!(plain.contains("[done]"));
+        assert!(plain.contains("echo hi"));
+        assert!(plain.contains("╭"));
+        assert!(!plain.contains("╴"));
     }
 
     #[test]
@@ -3154,7 +3206,7 @@ mod tests {
 
     #[test]
     fn every_row_paints_the_page_background() {
-        let page = "\x1b[48;2;85;81;84m";
+        let page = "\x1b[48;2;18;16;18m";
         let line = write_line("   \x1b[38;2;1;2;3mhi\x1b[0m", 12, page);
         assert!(line.starts_with(page));
         assert!(line.contains(&format!("\x1b[0m{}", page)));
