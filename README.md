@@ -9,6 +9,16 @@ Stharness is the Rust port of ronto-harness, with a dark rose NEKOPARA
 identity (near-black #121012 page, rose #ea9fb7 accents, soft blush #f1e8ec
 text) in a minimal Grok-inspired terminal layout.
 
+<p align="center">
+  <img alt="Empty session screen with the Stharness pixel star emblem and centered composer" src="docs/screenshots/tui-home.png" width="49%">
+  <img alt="Active conversation in the Stharness TUI" src="docs/screenshots/tui-chat.png" width="49%">
+</p>
+
+<p align="center">
+  <img alt="Centered command palette modal over a dimmed backdrop" src="docs/screenshots/tui-commands.png" width="49%">
+  <img alt="Live theme preview modal in the Stharness TUI" src="docs/screenshots/tui-themes.png" width="49%">
+</p>
+
 ## Run
 
 You need a reachable model server: a `llama-server`, a llama.cpp router,

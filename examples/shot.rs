@@ -1,221 +1,278 @@
 #![allow(clippy::all)]
-#![allow(deprecated)]
-#![allow(unused)]
-//! Renders the NEKOPARA identity into PNG screenshots without external
-//! dependencies: a raw RGBA canvas and a stored-deflate PNG writer.
+//! Renders the TUI's own frame output for the README screenshots and hands
+//! the styled cells to examples/shot.swift for crisp Retina PNG output.
 
-use std::io::Write;
+use std::process::Command;
 
-const W: usize = 800;
-const H: usize = 420;
+use stharness::json::{self, Value};
+use stharness::tui::model::{Model, Overlay};
+use stharness::tui::theme::parse_hex;
+use stharness::tui::view::render_frame;
 
-struct Canvas {
-    px: Vec<(u8, u8, u8)>,
+const COLS: usize = 92;
+const ROWS: usize = 44;
+const PROJECT: &str = "/Users/demo/workspace/stharness";
+const HOME: &str = "~/.stharness";
+const MODEL: &str = "qwen3-coder-30b";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Style {
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    bold: bool,
+    dim: bool,
+    italic: bool,
 }
 
-impl Canvas {
-    fn new(rgb: (u8, u8, u8)) -> Canvas {
-        Canvas {
-            px: vec![rgb; W * H],
+impl Style {
+    fn reset(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> Style {
+        Style {
+            fg,
+            bg,
+            bold: false,
+            dim: false,
+            italic: false,
         }
     }
-    fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: (u8, u8, u8)) {
-        for yy in y..(y + h).min(H) {
-            for xx in x..(x + w).min(W) {
-                self.px[yy * W + xx] = rgb;
+}
+
+fn rgb_int(c: (u8, u8, u8)) -> i64 {
+    ((c.0 as i64) << 16) | ((c.1 as i64) << 8) | c.2 as i64
+}
+
+fn fill(raw: &str, project: &str, model: &str, version: &str) -> String {
+    raw.replace("__PROJECT__", project)
+        .replace("__MODEL__", model)
+        .replace("__VERSION__", version)
+}
+
+fn base_model(version: &str) -> Model {
+    let mut m = Model::new(COLS, ROWS, version, HOME);
+    m.project = PROJECT.to_string();
+    let state = json::parse(&fill(
+        r#"{
+          "agent":"local",
+          "agents":[{"id":"local","name":"local","model":"__MODEL__","url":"http://127.0.0.1:8080","effort":"auto"}],
+          "config":{"permissions":"allowlist","compact_at":0.8,"toolset":"full"},
+          "projects":["__PROJECT__"],
+          "version":"__VERSION__"
+        }"#,
+        PROJECT,
+        MODEL,
+        version,
+    ))
+    .unwrap();
+    m.apply_state(state);
+    m
+}
+
+fn home_model(version: &str) -> Model {
+    let mut m = base_model(version);
+    m.tick = 0;
+    m
+}
+
+fn chat_model(version: &str) -> Model {
+    let mut m = base_model(version);
+    let mcp = json::parse(
+        r#"{"servers":[{"name":"docs","transport":"http","state":"running","enabled":true,"tools":[{"name":"search"},{"name":"fetch"}]}]}"#,
+    )
+    .unwrap();
+    m.apply_mcp(mcp);
+    let sess = json::parse(&fill(
+        r#"{
+          "id":"s1",
+          "project":"__PROJECT__",
+          "title":"Local search and post-edit diagnostics",
+          "state":"final",
+          "mode":"execute",
+          "model":"__MODEL__",
+          "fill":14200,
+          "n_ctx":160000,
+          "entries":[
+            {"seq":1,"kind":"user","content":"Audit the searxng provider and add a local web_fetch tool."},
+            {"seq":2,"kind":"assistant","reasoning":"The provider needs a local JSON endpoint and the page reader should stay in the crate.","tool_calls":[{"id":"c1","function":{"name":"web_fetch","arguments":"{\"url\":\"https://docs.searxng.org/dev/search_api.html\",\"chars\":4000}"}}]},
+            {"seq":3,"kind":"tool","tool_call_id":"c1","content":"URL: https://docs.searxng.org/dev/search_api.html\nTitle: Search API - SearXNG Documentation\nGET /search?format=json&q=...\nStatus: 200 OK","exit_code":0},
+            {"seq":4,"kind":"assistant","tool_calls":[{"id":"c2","function":{"name":"edit","arguments":"{\"path\":\"src/search/searxng.rs\"}"}}]},
+            {"seq":5,"kind":"tool","tool_call_id":"c2","content":"@@ -1,3 +1,5 @@\n pub fn search(base: &str, query: &str) -> Result<String, String> {\n+    let url = format!(\"{}/search?format=json&q={}\", base, query);\n+    http::get(&url).map_err(|e| e.to_string())\n }","tool_name":"edit","exit_code":0},
+            {"seq":6,"kind":"assistant","content":"Added the local `searxng` provider and the `web_fetch` tool with zero external dependencies.\n\n| Component | File | Behaviour |\n| --- | --- | --- |\n| Local search | `src/search/searxng.rs` | JSON `/search`, no API key |\n| Page reader | `src/tools/fetch.rs` | Stdlib HTML extraction, 8K to 32K cap |\n| Syntax gate | `src/tools/diag.rs` | In-process checks after edit |\n\nAll 18 packages pass `make check`.","meta":{"model":"__MODEL__","ms":4200,"tok_per_s":94.8,"requests":2},"at":"now"},
+            {"seq":7,"kind":"user","content":"Great. Now update README.md and verify the release build."},
+            {"seq":8,"kind":"assistant","reasoning":"Check the screenshots section and rerun make check before opening the PR.","content":"Updating `README.md` and verifying the release build now."}
+          ]
+        }"#,
+        PROJECT,
+        MODEL,
+        version,
+    ))
+    .unwrap();
+    m.apply_session(sess);
+    m.tick = 8;
+    m
+}
+
+fn commands_model(version: &str) -> Model {
+    let mut m = chat_model(version);
+    m.overlay = Overlay::Commands {
+        filter: String::new(),
+        index: 13,
+    };
+    m
+}
+
+fn themes_model(version: &str) -> Model {
+    let mut m = chat_model(version);
+    m.overlay = Overlay::Themes { index: 0 };
+    m
+}
+
+fn apply_sgr(params: &str, st: &mut Style, default_fg: (u8, u8, u8), default_bg: (u8, u8, u8)) {
+    let nums: Vec<u16> = params
+        .split(';')
+        .map(|p| p.parse::<u16>().unwrap_or(0))
+        .collect();
+    let mut i = 0;
+    while i < nums.len() {
+        match nums[i] {
+            0 => *st = Style::reset(default_fg, default_bg),
+            1 => st.bold = true,
+            2 => st.dim = true,
+            3 => st.italic = true,
+            22 => st.bold = false,
+            23 => st.italic = false,
+            38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                st.fg = (nums[i + 2] as u8, nums[i + 3] as u8, nums[i + 4] as u8);
+                i += 4;
             }
+            48 if i + 4 < nums.len() && nums[i + 1] == 2 => {
+                st.bg = (nums[i + 2] as u8, nums[i + 3] as u8, nums[i + 4] as u8);
+                i += 4;
+            }
+            39 => st.fg = default_fg,
+            49 => st.bg = default_bg,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn parse_rows(frame: &str, default_fg: (u8, u8, u8), default_bg: (u8, u8, u8)) -> Vec<Value> {
+    let mut rows: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut style = Style::reset(default_fg, default_bg);
+    let mut it = frame.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            if let Some(row) = rows.last_mut() {
+                row.push((c, style));
+            }
+            continue;
+        }
+        if it.peek() != Some(&'[') {
+            continue;
+        }
+        it.next();
+        let mut params = String::new();
+        let mut final_ch = '\0';
+        for n in it.by_ref() {
+            if ('@'..='~').contains(&n) {
+                final_ch = n;
+                break;
+            }
+            params.push(n);
+        }
+        match final_ch {
+            'm' => apply_sgr(&params, &mut style, default_fg, default_bg),
+            'H' => {
+                // Row moves end in ;1H; the final cursor placement uses ;xH.
+                let parts: Vec<&str> = params.split(';').collect();
+                if parts.len() == 2 && parts[1] == "1" && parts[0].parse::<usize>().is_ok() {
+                    rows.push(Vec::new());
+                }
+            }
+            _ => {}
         }
     }
-    fn outline(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: (u8, u8, u8)) {
-        self.rect(x, y, w, 1, rgb);
-        self.rect(x, y + h - 1, w, 1, rgb);
-        self.rect(x, y, 1, h, rgb);
-        self.rect(x + w - 1, y, 1, h, rgb);
-    }
+    rows.into_iter()
+        .take(ROWS)
+        .map(|cells| {
+            let mut runs: Vec<(String, Style)> = Vec::new();
+            for (ch, st) in cells {
+                if let Some(last) = runs.last_mut() {
+                    if last.1 == st {
+                        last.0.push(ch);
+                        continue;
+                    }
+                }
+                runs.push((ch.to_string(), st));
+            }
+            Value::Arr(
+                runs.into_iter()
+                    .map(|(text, st)| {
+                        json::obj(vec![
+                            ("text", json::s(text)),
+                            ("fg", json::i(rgb_int(st.fg))),
+                            ("bg", json::i(rgb_int(st.bg))),
+                            ("bold", Value::Bool(st.bold)),
+                            ("dim", Value::Bool(st.dim)),
+                            ("italic", Value::Bool(st.italic)),
+                        ])
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
-fn hex(s: &str) -> (u8, u8, u8) {
-    stharness::tui::theme::parse_hex(s).unwrap_or((0, 0, 0))
-}
-
-fn emblem(c: &mut Canvas, ox: usize, oy: usize, cell: usize) {
-    for (row_i, row) in stharness::tui::theme::STAR_LOGO_PIXELS.iter().enumerate() {
-        for (col_i, ch) in row.chars().enumerate() {
-            let rgb = match ch {
-                'G' => hex("#ea9fb7"),
-                'P' => hex("#f7dbe4"),
-                'W' => hex("#e6ba78"),
-                'R' => hex("#ef7389"),
-                'T' => hex("#7faeaa"),
-                'C' => hex("#8fd3a0"),
-                _ => continue,
-            };
-            c.rect(ox + col_i * cell, oy + row_i * cell, cell, cell, rgb);
-        }
-    }
-}
-
-fn palette(c: &mut Canvas, y: usize) {
-    let colors = ["#121012", "#191619", "#b8abb1", "#ea9fb7", "#f1e8ec"];
-    for (i, col) in colors.iter().enumerate() {
-        c.rect(60 + i * 135, y, 120, 26, hex(col));
-    }
-}
-
-fn home(c: &mut Canvas) {
-    emblem(c, 340, 48, 8);
-    c.rect(300, 180, 200, 10, hex("#f1e8ec"));
-    c.rect(320, 200, 160, 8, hex("#b8abb1"));
-    palette(c, 238);
-    c.outline(240, 294, 320, 68, hex("#ea9fb7"));
-    c.rect(256, 322, 180, 10, hex("#b8abb1"));
-    c.rect(0, 390, W, 30, hex("#121012"));
-}
-
-fn chat(c: &mut Canvas) {
-    emblem(c, 30, 10, 2);
-    c.rect(90, 24, 160, 12, hex("#f1e8ec"));
-    c.rect(40, 80, 360, 26, hex("#1e1a1e"));
-    c.rect(40, 120, 520, 60, hex("#161316"));
-    c.rect(40, 190, 380, 60, hex("#1a171a"));
-    palette(c, 280);
-    c.outline(220, 330, 360, 60, hex("#ea9fb7"));
-    c.rect(0, 400, W, 20, hex("#121012"));
-}
-
-fn commands(c: &mut Canvas) {
-    c.rect(0, 0, W, H, hex("#191619"));
-    c.outline(210, 80, 380, 260, hex("#ea9fb7"));
-    c.rect(210, 80, 380, 30, hex("#2a2328"));
-    for i in 0..5 {
-        let col = if i == 1 { "#2a2328" } else { "#171517" };
-        c.rect(226, 124 + i * 40, 348, 26, hex(col));
-        c.rect(240, 132 + i * 40, 120, 10, hex("#f1e8ec"));
-    }
-    palette(c, 360);
-}
-
-fn themes(c: &mut Canvas) {
-    c.rect(0, 0, W, H, hex("#191619"));
-    c.outline(150, 60, 500, 300, hex("#ea9fb7"));
-    let names = [
-        "stharness",
-        "quecto",
-        "basalt",
-        "cyberdeck",
-        "ghost",
-        "amber-crt",
-        "tokyo-night",
-        "synth-slate",
-        "catppuccin",
-    ];
-    let pages = [
-        "#121012", "#0b1120", "#0a0a0a", "#080c14", "#050607", "#0b0804", "#10131d", "#0d0a14",
-        "#11111b",
-    ];
-    for (i, name) in names.iter().enumerate() {
-        let y = 76 + i * 31;
-        if i == 0 {
-            c.rect(162, y - 4, 476, 28, hex("#2a2328"));
-        }
-        c.rect(172, y, 20, 20, hex(pages[i]));
-        c.rect(
-            204,
-            y + 4,
-            180,
-            12,
-            hex(if i == 0 { "#f1e8ec" } else { "#b8abb1" }),
-        );
-        let _ = name;
-    }
-}
-
-fn png(c: &Canvas) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(H * (1 + W * 3));
-    for y in 0..H {
-        raw.push(0);
-        for x in 0..W {
-            let (r, g, b) = c.px[y * W + x];
-            raw.extend_from_slice(&[r, g, b]);
-        }
-    }
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&(W as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(H as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", &zlib_store(&raw));
-    chunk(&mut out, b"IEND", &[]);
-    out
-}
-
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x78, 0x01];
-    let mut i = 0usize;
-    while i < data.len() {
-        let chunk_len = (data.len() - i).min(65535);
-        out.push(if i + chunk_len == data.len() { 1 } else { 0 });
-        out.extend_from_slice(&(chunk_len as u16).to_le_bytes());
-        out.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
-        out.extend_from_slice(&data[i..i + chunk_len]);
-        i += chunk_len;
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
-}
-
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let crc = crc32(&out[start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
+fn scene(name: &str, m: &Model) -> Value {
+    let (frame, _) = render_frame(m);
+    let default_bg = m
+        .theme
+        .raw
+        .get("page")
+        .and_then(|s| parse_hex(s))
+        .unwrap_or((18, 16, 18));
+    let default_fg = m
+        .theme
+        .raw
+        .get("text")
+        .and_then(|s| parse_hex(s))
+        .unwrap_or((241, 232, 236));
+    let rows = parse_rows(&frame, default_fg, default_bg);
+    json::obj(vec![
+        ("name", json::s(name)),
+        ("cols", json::i(COLS as i64)),
+        ("rows", json::i(ROWS as i64)),
+        ("page", json::i(rgb_int(default_bg))),
+        ("cells", Value::Arr(rows)),
+    ])
 }
 
 fn main() {
-    let dir = std::path::Path::new("docs/screenshots");
-    let _ = std::fs::create_dir_all(dir);
-    let jobs: [(&str, fn(&mut Canvas)); 4] = [
-        ("tui-home.png", home),
-        ("tui-chat.png", chat),
-        ("tui-commands.png", commands),
-        ("tui-themes.png", themes),
+    let version = env!("CARGO_PKG_VERSION");
+    let jobs: [(&str, fn(&str) -> Model); 4] = [
+        ("tui-home", home_model),
+        ("tui-chat", chat_model),
+        ("tui-commands", commands_model),
+        ("tui-themes", themes_model),
     ];
-    for (name, draw) in jobs {
-        let mut c = Canvas::new(hex("#121012"));
-        draw(&mut c);
-        let path = dir.join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        let bytes = png(&c);
-        f.write_all(&bytes).unwrap();
-        println!("wrote {} ({} bytes)", path.display(), bytes.len());
+    let scenes: Vec<Value> = jobs
+        .iter()
+        .map(|(name, build)| scene(name, &build(version)))
+        .collect();
+
+    let root = env!("CARGO_MANIFEST_DIR");
+    let frames_path = format!("{}/target/screenshot-frames.json", root);
+    let out_dir = format!("{}/docs/screenshots", root);
+    let _ = std::fs::create_dir_all(format!("{}/target", root));
+    let text = json::write_compact(&Value::Arr(scenes)) + "\n";
+    std::fs::write(&frames_path, text).expect("write frame json");
+
+    let status = Command::new("swift")
+        .arg(format!("{}/examples/shot.swift", root))
+        .arg(&frames_path)
+        .arg(&out_dir)
+        .status()
+        .expect("run swift rasterizer; requires macOS with Swift installed");
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
     }
 }
