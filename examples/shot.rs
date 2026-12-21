@@ -39,13 +39,15 @@ fn hex(s: &str) -> (u8, u8, u8) {
 }
 
 fn emblem(c: &mut Canvas, ox: usize, oy: usize, cell: usize) {
-    let glyph = hex("#e1b9c5");
-    let accent = hex("#f4dde5");
-    for (row_i, row) in stharness::tui::theme::ST_LOGO_PIXELS.iter().enumerate() {
+    for (row_i, row) in stharness::tui::theme::STAR_LOGO_PIXELS.iter().enumerate() {
         for (col_i, ch) in row.chars().enumerate() {
             let rgb = match ch {
-                'G' => glyph,
-                'C' => accent,
+                'G' => hex("#e1b9c5"),
+                'P' => hex("#f4dde5"),
+                'W' => hex("#f0cfa0"),
+                'R' => hex("#e28698"),
+                'T' => hex("#c9a3b1"),
+                'C' => hex("#a9d6b0"),
                 _ => continue,
             };
             c.rect(ox + col_i * cell, oy + row_i * cell, cell, cell, rgb);
@@ -61,17 +63,17 @@ fn palette(c: &mut Canvas, y: usize) {
 }
 
 fn home(c: &mut Canvas) {
-    emblem(c, 352, 80, 12);
-    c.rect(300, 170, 200, 10, hex("#f4dde5"));
-    c.rect(320, 190, 160, 8, hex("#afa4ab"));
-    palette(c, 230);
-    c.outline(240, 290, 320, 70, hex("#e1b9c5"));
-    c.rect(256, 320, 180, 10, hex("#cbb9bd"));
+    emblem(c, 334, 48, 12);
+    c.rect(300, 180, 200, 10, hex("#f4dde5"));
+    c.rect(320, 200, 160, 8, hex("#afa4ab"));
+    palette(c, 238);
+    c.outline(240, 294, 320, 68, hex("#e1b9c5"));
+    c.rect(256, 322, 180, 10, hex("#cbb9bd"));
     c.rect(0, 390, W, 30, hex("#555154"));
 }
 
 fn chat(c: &mut Canvas) {
-    emblem(c, 30, 24, 4);
+    emblem(c, 30, 14, 3);
     c.rect(90, 24, 160, 12, hex("#f4dde5"));
     c.rect(40, 80, 360, 26, hex("#5a4642"));
     c.rect(40, 120, 520, 60, hex("#42332f"));

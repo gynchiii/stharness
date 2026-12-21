@@ -15,7 +15,7 @@ stharness --home /path/state  # uses a custom state directory
 
 ## Interface
 
-- **Empty screen.** Centered split-axis `st` emblem in the NEKOPARA palette,
+- **Empty screen.** Centered pixel star emblem with a multitone half border in the NEKOPARA palette,
   the `S T H A R N E S S` wordmark with the `HARNESS` badge, active agent,
   model, version and the dashed composer box labelled `STHARNESS` at its top
   right. Bottom footer shows the short project path and the primary shortcuts.

@@ -1,6 +1,6 @@
-# Stharness website content brief (v0.6.0)
+# Stharness website content brief (v0.6.1)
 
-Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.0`).
+Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.1`).
 
 ## 1. Core positioning
 
@@ -11,7 +11,7 @@ Source-of-truth brief for updating the Stharness website. Every metric below was
 
 ## 2. Visual identity and screenshots ready to reuse
 
-- **Wordmark**: `S T H A R N E S S` + `HARNESS` badge + split-axis `st` pixel emblem (14x5, NEKOPARA identity).
+- **Wordmark**: `S T H A R N E S S` + `HARNESS` badge + pixel star emblem with a multitone half border (11x9, NEKOPARA identity).
 - **Default `stharness` TrueColor theme palette (NEKOPARA dark warm)**:
   - Page / cocoa background: `#463531`
   - Code background: `#3b2c29`
@@ -24,7 +24,7 @@ Source-of-truth brief for updating the Stharness website. Every metric below was
   - Mint OK: `#a9d6b0` | Warn: `#f0cfa0` | Error red: `#e28698`
 - **Built-in themes (9 total + custom `~/.stharness/themes/*.json` live preview)**: `stharness`, `quecto` (tribute theme), `basalt`, `cyberdeck`, `ghost`, `amber-crt`, `tokyo-night`, `synth-slate`, `catppuccin`.
 - **Screenshots** in `docs/screenshots/` (regenerated with `cargo run --example shot`):
-  - `docs/screenshots/tui-home.png` (home screen with the `st` emblem, NEKOPARA palette and composer frame)
+  - `docs/screenshots/tui-home.png` (home screen with the pixel star emblem, NEKOPARA palette and composer frame)
   - `docs/screenshots/tui-chat.png` (active session frame mockup with user card, thought panel and palette)
   - `docs/screenshots/tui-commands.png` (centered command palette over dimmed backdrop)
   - `docs/screenshots/tui-themes.png` (theme preview modal highlighting `stharness`)
@@ -108,7 +108,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **Honest acknowledgement of OpenCode's niche**:
   - OpenCode excels if you want a broad multi-cloud provider marketplace (20+ hosted APIs), a desktop GUI app, persistent multi-language LSP servers, or editor ACP plugins. Stharness intentionally trades that surface area for speed, simplicity, auditability, and local-model token efficiency.
 
-## 5. Release timeline (`v0.2.0` to `v0.6.0`)
+## 5. Release timeline (`v0.2.0` to `v0.6.1`)
 
 - **`v0.2.0`**: 20 FPS smooth composer border animation with unified left-to-right pulses, Phase 1 prompt constraints audit (-411 tok/turn), local `searxng` provider, and stdlib `web_fetch`.
 - **`v0.3.0`**: Per-turn `/undo` snapshots under `~/.stharness`, automatic post-edit syntax diagnostics, `@file` fuzzy composer autocomplete, and MCP HTTP session-expiry auto-reconnect.
@@ -117,11 +117,12 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **`v0.4.2`**: `@/` folder-only mention filter with `Tab` drill-down, plus `write_plan` unknown-section guardrail preventing plan-mode retry loops.
 - **`v0.5.0`**: Lightweight post-edit type checks (`go vet` / `tsc --noEmit`), optional `web_fetch` local headless browser bridge with SPA auto-fallback, and published `BENCHMARK.md`.
 - **`v0.6.0`**: Complete Rust port of ronto-harness as `stharness`: git panel and `/api/git/*`, full MCP client/manager (stdio + Streamable HTTP) and `/api/mcp`, complete TUI with slash menu Tab completion, `@file` mentions, drafts, overlays and NEKOPARA identity, Rust CI and cross-platform release archives with SHA-256 `checksums.txt`, verified `/update` + `stharness update` self-updater.
+- **`v0.6.1`**: Pixel star emblem with a multitone half border, input cursor bar inside the text row following every keystroke, and dock notices aligned to the composer margin.
 
 ## 6. Quick install / CLI commands for website hero & docs
 
 ```sh
-# Download prebuilt static binary from GitHub Releases (v0.6.0+)
+# Download prebuilt static binary from GitHub Releases (v0.6.1+)
 # Assets: stharness_<ver>_darwin_arm64.tar.gz, darwin_amd64, linux_arm64, linux_amd64 + checksums.txt
 
 # Or build from source (Rust 1.82+, zero Node/frontend toolchain)

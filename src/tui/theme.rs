@@ -1,5 +1,5 @@
 //! Themes: the default stharness palette from NEKOPARA, eight more built-ins,
-//! custom JSON themes under the state directory, the 14x5 split-axis emblem
+//! custom JSON themes under the state directory, the 11x9 pixel star emblem
 //! and the wordmark badge.
 
 use std::collections::BTreeMap;
@@ -492,45 +492,53 @@ pub fn export_theme_template(dir: &str, th: &Theme) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// The 14x5 full-cell grid of the NEKOPARA split-axis "st" emblem.
-pub const ST_LOGO_PIXELS: [&str; 5] = [
-    ".GGG...GGGGG..",
-    "G.........GG..",
-    ".GGG......GG..",
-    "....G.....GG..",
-    "GGGG......GGCC",
+/// The 11x9 full-cell grid of the NEKOPARA pixel star emblem. `G` is the blush
+/// body and the left half border walks through pale pink, cream, rose, teal and
+/// mint tones in `P W R T C` order.
+pub const STAR_LOGO_PIXELS: [&str; 9] = [
+    ".....P.....",
+    "....WGG....",
+    "WWWWGGGGGGG",
+    ".RGGGGGGGG.",
+    "..TGGGGGG..",
+    "..TGTTTGG..",
+    ".TGT...GGG.",
+    ".CC.....GG.",
+    ".C.......G.",
 ];
 
-/// Paint the emblem with solid full-block cells, matching fg and bg.
+fn star_colour(th: &Theme, code: char) -> String {
+    let (key, fallback) = match code {
+        'G' => ("accent", "#e1b9c5"),
+        'P' => ("vivid", "#f4dde5"),
+        'W' => ("warn", "#f0cfa0"),
+        'R' => ("red", "#e28698"),
+        'T' => ("teal", "#c9a3b1"),
+        'C' => ("ok", "#a9d6b0"),
+        _ => ("accent", "#e1b9c5"),
+    };
+    th.raw
+        .get(key)
+        .filter(|v| parse_hex(v).is_some())
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Paint the pixel star with solid full-block cells, matching fg and bg.
 pub fn render_st_logo(th: &Theme) -> Vec<String> {
-    let mut glyph = "#e1b9c5".to_string();
-    let mut accent = "#a9d6b0".to_string();
-    match th.name.as_str() {
-        "quecto" => {
-            glyph = "#fcd34d".into();
-            accent = "#2dd4bf".into();
-        }
-        "stharness" => {}
-        _ => {
-            if let Some(v) = th.raw.get("accent") {
-                glyph = v.clone();
-            }
-            if let Some(v) = th.raw.get("ok") {
-                accent = v.clone();
-            }
-        }
+    let mut cells: BTreeMap<char, String> = BTreeMap::new();
+    for code in ['G', 'P', 'W', 'R', 'T', 'C'] {
+        let hex = star_colour(th, code);
+        cells.insert(code, format!("{}{}\u{2588}", hex_fg(&hex), hex_bg(&hex)));
     }
-    let glyph_cell = format!("{}{}\u{2588}", hex_fg(&glyph), hex_bg(&glyph));
-    let accent_cell = format!("{}{}\u{2588}", hex_fg(&accent), hex_bg(&accent));
-    ST_LOGO_PIXELS
+    STAR_LOGO_PIXELS
         .iter()
         .map(|row| {
             let mut out = String::new();
             for ch in row.chars() {
-                match ch {
-                    'G' => out.push_str(&glyph_cell),
-                    'C' => out.push_str(&accent_cell),
-                    _ => {
+                match cells.get(&ch) {
+                    Some(cell) => out.push_str(cell),
+                    None => {
                         out.push_str(&th.page);
                         out.push(' ');
                     }
@@ -568,16 +576,20 @@ mod tests {
     }
 
     #[test]
-    fn emblem_is_14_by_5_and_uses_theme_colours() {
+    fn emblem_is_an_11_by_9_star_with_multitone_half_border() {
         let th = builtin_themes()[0].clone();
-        for row in ST_LOGO_PIXELS {
-            assert_eq!(row.chars().count(), 14);
+        for row in STAR_LOGO_PIXELS {
+            assert_eq!(row.chars().count(), 11);
         }
         let lines = render_st_logo(&th);
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 9);
         assert!(lines[0].contains('\u{2588}'));
-        assert!(lines[4].contains("\x1b[38;2;225;185;197m"));
-        assert!(lines[4].contains("\x1b[38;2;169;214;176m"));
+        assert!(lines[0].contains("\x1b[38;2;244;221;229m"));
+        assert!(lines[1].contains("\x1b[38;2;240;207;160m"));
+        assert!(lines[2].contains("\x1b[38;2;225;185;197m"));
+        assert!(lines[3].contains("\x1b[38;2;226;134;152m"));
+        assert!(lines[4].contains("\x1b[38;2;201;163;177m"));
+        assert!(lines[8].contains("\x1b[38;2;169;214;176m"));
         assert!(WORDMARK.contains("S T H A R N E S S"));
         assert_eq!(BADGE.trim(), "HARNESS");
         assert_eq!(BORDER_LABEL, "STHARNESS");

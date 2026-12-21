@@ -62,8 +62,8 @@ Nothing is written into a project folder.
 - **Terminal-first UI.** Built directly on raw ANSI and libc termios with no
   TUI framework. Supports markdown rendering (fenced code blocks, headings,
   lists), 9 built-in TrueColor themes plus custom JSON themes under
-  `~/.stharness/themes/`, a NEKOPARA default palette, the split-axis `st`
-  emblem and wordmark badge.
+  `~/.stharness/themes/`, a NEKOPARA default palette, the pixel star emblem with
+  a multitone half border and wordmark badge.
 - **Global and project rules.** `AGENTS.md` at a project's root loads into the
   system prompt; an optional `~/.stharness/AGENTS.md` loads ahead of it for every
   project.

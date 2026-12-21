@@ -4,6 +4,19 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.1 - 2026-12-20
+
+- Pixel star emblem: an 11x9 full-block star with a multitone half border
+  (pale pink, cream, rose, teal and mint over the NEKOPARA blush body).
+- Input cursor bar now sits on the input row and follows the typed text on
+  every column, including wrapped and multiline input.
+- Dock notices (`Press Ctrl+C again to quit`, errors and slash feedback) align
+  with the composer left margin on home and chat screens.
+- Regression tests for cursor row/column placement, notice alignment and the
+  star palette.
+
+See [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md) for the release notes.
+
 ## v0.6.0 - 2026-12-20
 
 Initial public release of Stharness, the Rust port of ronto-harness with the
