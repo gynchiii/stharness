@@ -311,7 +311,7 @@ pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
         out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
     }
     if !overlay_active && cursor_visible && has_box {
-        let y = (box_top + cursor_row + 1).clamp(1, h);
+        let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
         out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
     } else {
@@ -622,7 +622,8 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
         };
         let bw = w.saturating_sub(2 * left).max(12);
         out.push(format!(
-            "{}● {}{}",
+            "{}{}● {}{}",
+            " ".repeat(left),
             col,
             clip_plain(&sanitize_text(notice), bw.saturating_sub(2).max(4)),
             RESET
@@ -3135,6 +3136,50 @@ mod tests {
                 &after[..40.min(after.len())]
             );
         }
+    }
+
+    #[test]
+    fn notices_align_with_the_composer_margin() {
+        let mut m = Model::new(100, 30, "0.6.0", "");
+        m.notice = Some("Press Ctrl+C again to quit".into());
+        let rows = dock_lines(&m, 100, 8, &m.theme);
+        assert!(rows[0].starts_with("        "));
+        assert!(rows[0].contains("● Press Ctrl+C again to quit"));
+    }
+
+    #[test]
+    fn cursor_stays_on_the_input_row_after_text() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.input = "hello".into();
+        m.cursor = 5;
+        let frame = frame_text(&m);
+        let mut input_row = 0usize;
+        let mut input_plain = String::new();
+        for row in 1..=34 {
+            let start = frame.find(&format!("\x1b[{};1H", row)).unwrap();
+            let end = frame
+                .find(&format!("\x1b[{};1H", row + 1))
+                .unwrap_or(frame.len());
+            let plain = strip_ansi(&frame[start..end]);
+            if plain.contains("hello") {
+                input_row = row;
+                input_plain = plain.clone();
+            }
+        }
+        assert!(input_row > 0);
+        let pos = frame.rfind("\x1b[?25h").unwrap();
+        let pre = &frame[..pos];
+        let h = pre.rfind('H').unwrap();
+        let start = pre[..h].rfind('[').unwrap();
+        let coords = &pre[start + 1..h];
+        let mut parts = coords.split(';');
+        let row: usize = parts.next().unwrap().parse().unwrap();
+        let col: usize = parts.next().unwrap().parse().unwrap();
+        assert_eq!(row, input_row);
+        let byte_idx = input_plain.find("hello").unwrap();
+        let chars_before = input_plain[..byte_idx].chars().count();
+        let expected_col = chars_before + 1 + "hello".len();
+        assert_eq!(col, expected_col, "plain row {:?}", input_plain);
     }
 
     #[test]
