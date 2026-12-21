@@ -67,7 +67,7 @@ Stharness ports the rock-solid ronto-harness engine to Rust, keeping its llama.c
 
 ## 4. Measured head-to-head benchmarks: Stharness vs OpenCode
 
-Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS arm64, the exact same local model (`gyro-purplehat-42`, DeepSeek-V4.1-Flash UD-IQ2_XXS), and the exact same 6 multi-file tasks (`stharness-eval -suite hard`, 22 deterministic criteria, run sequentially with zero GPU contention). Full breakdown lives in `BENCHMARK.md`. The Rust port targets the same prompt and tool behavior; the footprint table is historical.
+Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS arm64, the exact same local model (`deepseek-v4.1-flash`, DeepSeek-V4.1-Flash UD-IQ2_XXS), and the exact same 6 multi-file tasks (`stharness-eval -suite hard`, 22 deterministic criteria, run sequentially with zero GPU contention). Full breakdown lives in `BENCHMARK.md`. The Rust port targets the same prompt and tool behavior; the footprint table is historical.
 
 ### Footprint and cold start
 
@@ -78,7 +78,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 | Resident memory (RSS) | 192 to 248 MB | 24.2 MB | **~9x lower RAM** |
 | First-turn prompt overhead (`"OK"` probe) | 12,121 tok | ~2,600 tok | **~4.6x leaner** |
 
-### Task performance on `HardSuite` (`gyro-purplehat-42`)
+### Task performance on `HardSuite` (`deepseek-v4.1-flash`)
 
 | Metric | OpenCode `v2.6.3` | Stharness `v0.4.2` | Delta |
 |---|---:|---:|---:|
@@ -90,7 +90,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 | KV cache hit rate | 80.3% | 95.5% | **+15.2 pp** |
 | Total tool calls | 51 (8.5/task) | 59 (9.8/task) | +1.3 calls/task (single-cmd allowlist safety) |
 
-### Constrained local model proof (`gyro-mark2`, Qwen3.8-Flash-Next `IQ3_XXS`)
+### Constrained local model proof (`qwen3.8-flash-next`, Qwen3.8-Flash-Next `IQ3_XXS`)
 
 - **All-pass rate**: 6/6 (100.0%) on `HardSuite`
 - **Pooled criterion pass rate**: 22/22 (100.0%)
@@ -113,7 +113,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **`v0.2.0`**: 20 FPS smooth composer border animation with unified left-to-right pulses, Phase 1 prompt constraints audit (-411 tok/turn), local `searxng` provider, and stdlib `web_fetch`.
 - **`v0.3.0`**: Per-turn `/undo` snapshots under `~/.stharness`, automatic post-edit syntax diagnostics, `@file` fuzzy composer autocomplete, and MCP HTTP session-expiry auto-reconnect.
 - **`v0.4.0`**: Refreshed Stharness README screenshots and standalone `stharness-eval` deterministic benchmark runner with JSONL trace comparator.
-- **`v0.4.1`**: `HardSuite` (6 multi-file distractor-heavy tasks, 22 criteria) and trace-driven `grep`/`edit` prompt refinement (-15.3% avg latency measured on `gyro-purplehat-42`).
+- **`v0.4.1`**: `HardSuite` (6 multi-file distractor-heavy tasks, 22 criteria) and trace-driven `grep`/`edit` prompt refinement (-15.3% avg latency measured on `deepseek-v4.1-flash`).
 - **`v0.4.2`**: `@/` folder-only mention filter with `Tab` drill-down, plus `write_plan` unknown-section guardrail preventing plan-mode retry loops.
 - **`v0.5.0`**: Lightweight post-edit type checks (`go vet` / `tsc --noEmit`), optional `web_fetch` local headless browser bridge with SPA auto-fallback, and published `BENCHMARK.md`.
 - **`v0.6.0`**: Complete Rust port of ronto-harness as `stharness`: git panel and `/api/git/*`, full MCP client/manager (stdio + Streamable HTTP) and `/api/mcp`, complete TUI with slash menu Tab completion, `@file` mentions, drafts, overlays and NEKOPARA identity, Rust CI and cross-platform release archives with SHA-256 `checksums.txt`, verified `/update` + `stharness update` self-updater.
