@@ -1,5 +1,5 @@
 //! Themes: the default stharness palette from NEKOPARA, eight more built-ins,
-//! custom JSON themes under the state directory, the 11x9 pixel star emblem
+//! custom JSON themes under the state directory, the compact 11x6 pixel star emblem
 //! and the wordmark badge.
 
 use std::collections::BTreeMap;
