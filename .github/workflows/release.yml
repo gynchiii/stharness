@@ -9,45 +9,108 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build cross-platform release artifacts
+  check:
+    name: Verify release and notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run checks before releasing
-        run: make check
-      - name: Build release archives and checksums
+      - name: Require documented release notes
         env:
           TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          test -f "docs/releases/${TAG}.md" || {
+            echo "Missing docs/releases/${TAG}.md; every release must document its notes."
+            exit 1
+          }
+      - name: Run checks before releasing
+        run: make check
+
+  build:
+    name: Build ${{ matrix.os }} ${{ matrix.arch }}
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            os: linux
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os: linux
+            arch: arm64
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            os: darwin
+            arch: amd64
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            os: darwin
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          ASSET_OS: ${{ matrix.os }}
+          ASSET_ARCH: ${{ matrix.arch }}
         run: |
           set -eu
           VERSION="${TAG#v}"
           COMMIT="$(git rev-parse --short HEAD)"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export STHARNESS_VERSION="$VERSION" STHARNESS_COMMIT="$COMMIT" STHARNESS_DATE="$DATE"
-          mkdir -p dist
-          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
-            rustup target add "$target"
-            GOOS="${target%-*}" ARCH="${target%%-*}"
-            OS=darwin; uname_s="$(uname -s)"
-            case "$target" in *linux*) OS=linux;; esac
-            ARCHNAME=amd64; case "$target" in aarch64*) ARCHNAME=arm64;; esac
-            STAGE="dist/stage_${OS}_${ARCHNAME}"
-            mkdir -p "$STAGE"
-            cargo build --release --target "$target" --bin stharness
-            cp "target/$target/release/stharness" "$STAGE/stharness"
-            tar -C "$STAGE" -czf "dist/stharness_${VERSION}_${OS}_${ARCHNAME}.tar.gz" stharness
-            rm -rf "$STAGE"
-          done
+          STAGE="dist/stage_${ASSET_OS}_${ASSET_ARCH}"
+          mkdir -p "$STAGE"
+          cargo build --release --locked --target "$TARGET" --bin stharness
+          cp "target/$TARGET/release/stharness" "$STAGE/stharness"
+          tar -C "$STAGE" -czf "dist/stharness_${VERSION}_${ASSET_OS}_${ASSET_ARCH}.tar.gz" stharness
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Verify notes and build checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          test -f "docs/releases/${TAG}.md"
+          ls -l dist
           (cd dist && sha256sum stharness_*.tar.gz > checksums.txt)
+          cat dist/checksums.txt
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -eu
+          NOTES="docs/releases/${TAG}.md"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/stharness_*.tar.gz dist/checksums.txt --clobber
+            gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES"
           else
-            gh release create "$TAG" dist/stharness_*.tar.gz dist/checksums.txt --title "$TAG" --generate-notes
+            gh release create "$TAG" dist/stharness_*.tar.gz dist/checksums.txt \
+              --title "$TAG" --notes-file "$NOTES"
           fi
