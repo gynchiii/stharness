@@ -70,6 +70,6 @@ page #121012, panels #161316 to #1e1a1e, muted #756a70, edge #d98fa6, accent
 #e6ba78 accents. The layout borrows Grok's minimal dark chrome: a thin
 rounded prompt box with a rose chevron and slim pulsing border, flat prompt
 bands, muted collapsed thoughts and tool rows with right-aligned `[done]`
-status. The emblem is a compact 11x6 pixel star rendered as full-block cells
+status. The emblem is a compact 11x6 five-point pixel star rendered as full-block cells
 with a multitone half border; the wordmark is `S T H A R N E S S` with the
 `HARNESS` badge.

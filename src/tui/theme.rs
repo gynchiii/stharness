@@ -493,16 +493,18 @@ pub fn export_theme_template(dir: &str, th: &Theme) -> Result<String, String> {
 }
 
 /// The compact 11x6 full-cell grid of the NEKOPARA pixel star emblem. Terminal
-/// cells are twice as tall as wide, so six rows keep the silhouette square.
-/// `G` is the rose body and the left half border walks through soft blush,
-/// amber, rose, teal and mint tones in `P W R T C` order.
+/// cells are twice as tall as wide, so six rows keep the silhouette compact.
+/// The shape is a five-point star: centered top point, tapered shoulders,
+/// horizontal arms, body and two separated bottom legs. `G` is the rose body
+/// and the left half border walks through soft blush, amber, rose, teal and
+/// mint tones in `P W R T C` order.
 pub const STAR_LOGO_PIXELS: [&str; 6] = [
     ".....P.....",
     "....WGG....",
     "WWWWGGGGGGG",
     ".RGGGGGGGG.",
-    "..TGGGGGG..",
-    "..CG...GG..",
+    ".TGG...GGG.",
+    ".CG.....GG.",
 ];
 
 fn star_colour(th: &Theme, code: char) -> String {
@@ -580,6 +582,14 @@ mod tests {
         for row in STAR_LOGO_PIXELS {
             assert_eq!(row.chars().count(), 11);
         }
+        // Five-point star silhouette: tip, shoulders, arms, body, split legs.
+        let solid: Vec<usize> = STAR_LOGO_PIXELS
+            .iter()
+            .map(|r| r.chars().filter(|c| *c != '.').count())
+            .collect();
+        assert_eq!(solid, vec![1, 3, 11, 9, 6, 4]);
+        assert!(STAR_LOGO_PIXELS[5].starts_with(".CG"));
+        assert!(STAR_LOGO_PIXELS[5].ends_with("GG."));
         let lines = render_st_logo(&th);
         assert_eq!(lines.len(), 6);
         assert!(lines[0].contains('\u{2588}'));
