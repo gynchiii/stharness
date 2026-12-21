@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.8 - 2026-12-21
+
+- TUI survival: wrapping accented and emoji-heavy chat lines no longer slices a
+  char vector by a byte offset and panics the terminal; long PT-BR replies no
+  longer close the UI while the daemon keeps running.
+- Tool card badges stay whole: `[running]`, `[done]`, `[failed]` and `[not run]`
+  reserve their width first and clip the command or detail instead of chopping
+  the right-side badge.
+- Stop now cancels a model that has not sent response headers yet: HTTP head and
+  fetch waits poll for cancel every 50 ms, chat streaming uses the cancel flag,
+  subagent turns are cancelled, and `/stop` answers immediately like ronto.
+
+See [`docs/releases/v0.6.8.md`](docs/releases/v0.6.8.md) for the release notes.
+
 ## v0.6.7 - 2026-12-21
 
 - Tool-call stream fragments keep a stable call id, name and index across

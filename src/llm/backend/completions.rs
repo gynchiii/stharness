@@ -138,7 +138,7 @@ pub fn do_chat(
     hreq.headers
         .push(("Cache-Control".into(), "no-store".into()));
     hreq.body = Some(body.into_bytes());
-    let mut resp = http::send(&hreq)
+    let mut resp = http::send_cancel(&hreq, cancel)
         .map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
     let status = resp.status();
     if !(200..300).contains(&status) {
@@ -488,5 +488,45 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|ev| ev.id == "call_z" && ev.index == 1));
         assert_eq!(acc.tool_calls[1].args, r#"{"path":"a.txt"}"#);
+    }
+
+    #[test]
+    fn cancel_interrupts_waiting_for_response_headers() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            while !done2.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let mut client = Client::new(&format!("http://127.0.0.1:{}", port), "", "chat");
+        client.first_event = Duration::from_secs(5);
+        let mut req = ChatRequest::default();
+        req.model = "m".into();
+        req.messages.push(Message::text("user", "hi"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let mut on = |_ev: Event| {};
+        let err = do_chat(&client, &req, &[], false, &cancel, &mut on).unwrap_err();
+        assert_eq!(err.kind, KIND_CANCELED);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 }

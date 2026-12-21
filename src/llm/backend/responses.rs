@@ -197,7 +197,7 @@ pub fn chat(
     hreq.headers
         .push(("Accept".into(), "text/event-stream".into()));
     hreq.body = Some(wire.into_bytes());
-    let mut resp = http::send(&hreq)
+    let mut resp = http::send_cancel(&hreq, cancel)
         .map_err(|e| classify("chat", &c.base_url, &req.model, 0, "", Some(&e)))?;
     let status = resp.status();
     if !(200..300).contains(&status) {

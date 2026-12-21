@@ -60,12 +60,10 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
             let head: String = chars[..cut].iter().collect();
             if let Some(pos) = head.rfind(' ') {
                 if pos > 0 {
+                    // pos is a byte offset in the prefix of rest; slicing the
+                    // char vector by it used to panic on accented text.
                     out.push(head[..pos].trim_end().to_string());
-                    rest = chars[pos..]
-                        .iter()
-                        .collect::<String>()
-                        .trim_start()
-                        .to_string();
+                    rest = rest[pos..].trim_start().to_string();
                     continue;
                 }
             }
@@ -425,6 +423,11 @@ pub fn clip(s: &str, width: usize) -> String {
 mod tests {
     use super::*;
     use crate::tui::theme::builtin_themes;
+
+    #[test]
+    fn wrap_handles_multibyte_text_by_chars() {
+        assert_eq!(wrap("ééééééé x", 8), vec!["ééééééé", "x"]);
+    }
 
     #[test]
     fn renders_code_and_headings() {
