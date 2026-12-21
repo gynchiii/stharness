@@ -70,6 +70,9 @@ pub struct Item {
     pub reasoning: String,
     pub id: String,
     pub seq: i64,
+    /// Stream index of the tool call while arguments are arriving; lets
+    /// successive fragments land on one row even before an id is present.
+    pub tool_index: Option<usize>,
     pub args: String,
     pub output: String,
     pub exit: Option<i64>,
@@ -665,13 +668,26 @@ impl Model {
                 let id = v.str_or("id", "");
                 let name = v.str_or("name", "");
                 let args = v.str_or("arguments", "");
-                if let Some(it) = self
+                let index = v.opt_int("index").map(|n| n.max(0) as usize);
+                let found = self
                     .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
-                {
+                    .iter()
+                    .rposition(|it| it.kind == "tool" && index.is_some() && it.tool_index == index)
+                    .or_else(|| {
+                        if id.is_empty() {
+                            None
+                        } else {
+                            self.items
+                                .iter()
+                                .rposition(|it| it.kind == "tool" && it.id == id)
+                        }
+                    });
+                if let Some(pos) = found {
+                    let it = &mut self.items[pos];
                     it.args.push_str(&args);
+                    if !id.is_empty() {
+                        it.id = id;
+                    }
                     if !name.is_empty() {
                         it.tool_name = name;
                     }
@@ -680,6 +696,7 @@ impl Model {
                         kind: "tool".into(),
                         role: "tool".into(),
                         id,
+                        tool_index: index,
                         tool_name: name,
                         args,
                         running: true,
@@ -789,7 +806,8 @@ impl Model {
                 self.busy = false;
                 self.status = "idle".into();
                 self.answer_now = false;
-                if self.notice_err {
+                self.stop_armed = false;
+                if self.notice_err || self.notice.as_deref() == Some("Stopping turn...") {
                     self.notice = None;
                     self.notice_err = false;
                 }
@@ -1501,5 +1519,32 @@ mod tests {
             .find(|it| it.id == "c1")
             .map(|it| it.expanded)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn tool_call_fragments_land_on_one_row() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        // First fragment opens the row; later fragments carry no id on some
+        // servers but share the stream index, so they append in place.
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","index":0,"id":"call_b","name":"bash","arguments":"{\"command\":\""}"#,
+            )
+            .unwrap(),
+        );
+        for piece in ["git", " show", " 55", "f5169"] {
+            m.apply_event(
+                &json::parse(&format!(
+                    r#"{{"type":"tool_call","index":0,"arguments":"{}"}}"#,
+                    piece
+                ))
+                .unwrap(),
+            );
+        }
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.items[0].kind, "tool");
+        assert_eq!(m.items[0].id, "call_b");
+        assert_eq!(m.items[0].tool_name, "bash");
+        assert_eq!(m.items[0].args, r#"{"command":"git show 55f5169"#);
     }
 }

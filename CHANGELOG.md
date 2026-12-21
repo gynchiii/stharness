@@ -4,6 +4,19 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.7 - 2026-12-21
+
+- Tool-call stream fragments keep a stable call id, name and index across
+  completions, Responses and Anthropic backends; the transcript appends all
+  argument fragments to one tool row instead of flooding one row per token.
+- TUI stop made responsive: `/stop` and double Esc request cancellation off the
+  main loop with immediate "Stopping turn..." feedback, cleared before running
+  the slash command so repeated keys never resend `/stop` as chat text.
+- Incremental fragments without id/name reuse the stream index; reasoning
+  fallback for `reasoning` field; tests for fragment folding and async stop.
+
+See [`docs/releases/v0.6.7.md`](docs/releases/v0.6.7.md) for the release notes.
+
 ## v0.6.6 - 2026-12-21
 
 - `read_image` tool implemented: validates PNG/JPEG/GIF/WebP inside the project,
