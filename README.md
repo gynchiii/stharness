@@ -6,7 +6,7 @@ background daemon. The transcript, the tools and the state stay on your
 machine.
 
 Stharness is the Rust port of ronto-harness, with a new identity in the
-NEKOPARA palette (cocoa #463531, blush #e1b9c5, pale pink #f4dde5).
+NEKOPARA palette (neutral slate #555154, muted rose #cfa6b4, soft mauve #ebe3e7).
 
 ## Run
 

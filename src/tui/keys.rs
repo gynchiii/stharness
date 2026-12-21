@@ -113,6 +113,7 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                         'M' | 'm' => {
                             // SGR mouse: \x1b[<btn;x;y M/m
                             let body = seq.trim_start_matches('[').trim_start_matches('<');
+                            let body = body.strip_suffix(fin).unwrap_or(body);
                             let parts: Vec<&str> = body.split(';').collect();
                             if parts.len() == 3 {
                                 let btn = parts[0].parse().unwrap_or(0);
@@ -247,5 +248,18 @@ mod tests {
         assert_eq!(keys[0].name, "wheel");
         assert_eq!(keys[0].button, 64);
         assert_eq!(keys[0].x, 10);
+        assert_eq!(keys[0].y, 5);
+    }
+
+    #[test]
+    fn parses_sgr_mouse_click_press_and_release() {
+        let (keys, _) = parse(b"\x1b[<0;37;15M\x1b[<0;37;15m");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].name, "mouse");
+        assert_eq!((keys[0].x, keys[0].y, keys[0].button), (37, 15, 0));
+        assert!(keys[0].down);
+        assert_eq!(keys[1].name, "mouse");
+        assert_eq!((keys[1].x, keys[1].y), (37, 15));
+        assert!(!keys[1].down);
     }
 }

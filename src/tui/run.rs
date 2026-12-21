@@ -39,7 +39,9 @@ impl ScreenGuard {
         let raw = crate::term::RawMode::enter(0)
             .map_err(|e| format!("Put the terminal in raw mode: {}", e))?;
         let mut out = std::io::stdout();
-        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l");
+        let _ = out.write_all(
+            b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u",
+        );
         let _ = out.flush();
         Ok(ScreenGuard { raw: Some(raw) })
     }
@@ -48,7 +50,9 @@ impl ScreenGuard {
 impl Drop for ScreenGuard {
     fn drop(&mut self) {
         let mut out = std::io::stdout();
-        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = out.write_all(
+            b"\x1b[<u\x1b[>4;0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l",
+        );
         let _ = out.flush();
         self.raw.take();
     }
@@ -165,8 +169,8 @@ pub fn run(opt: Options) -> Result<(), String> {
             }
             if dirty || m.busy || m.overlay_changes_theme() {
                 if dirty || last_draw.elapsed() > Duration::from_millis(45) {
-                    let mut frame = String::new();
-                    view::render(&m, |s| frame = s);
+                    let (frame, rows) = view::render_frame(&m);
+                    m.row_item = rows;
                     let mut out = std::io::stdout();
                     let _ = out.write_all(frame.as_bytes());
                     let _ = out.flush();
@@ -431,6 +435,13 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                 m.scroll = m.scroll.saturating_sub(3);
             }
         }
+        "mouse" => {
+            // A left-button release is a single click; SGR sends press then
+            // release, so toggling on press would immediately fold back.
+            if !k.down && (k.button & 3) == 0 {
+                let _ = expand_at(m, k.y);
+            }
+        }
         "paste" => m.insert(&k.paste),
         _ => {
             if let Some(ch) = k.rune {
@@ -468,6 +479,42 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             }
         }
     }
+}
+
+fn output_line_count(s: &str) -> usize {
+    s.replace("\r\n", "\n")
+        .replace('\r', "")
+        .trim_end_matches('\n')
+        .split('\n')
+        .count()
+}
+
+/// Folds or unfolds the card drawn on terminal row y (1-based). Only long tool
+/// or proc output and multi-row reasoning thoughts are expandable.
+pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
+    if y < 1 || y > m.row_item.len() {
+        return None;
+    }
+    let idx = m.row_item[y - 1];
+    if idx < 0 || idx as usize >= m.items.len() {
+        return None;
+    }
+    let item = &mut m.items[idx as usize];
+    match item.kind.as_str() {
+        "tool" | "proc" => {
+            if output_line_count(&item.output) <= 8 {
+                return None;
+            }
+        }
+        "reasoning" => {
+            if view::wrapped_line_count(&item.content, 60) <= 1 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    item.expanded = !item.expanded;
+    Some(idx as usize)
 }
 
 fn toggle_plan(c: &Client, m: &mut Model) {
@@ -1653,6 +1700,80 @@ mod tests {
         assert!(cmds.iter().any(|(c, _)| *c == "/theme"));
         assert!(cmds.iter().any(|(c, _)| *c == "/diff"));
         assert!(cmds.iter().any(|(c, _)| *c == "/mcp"));
+    }
+
+    #[test]
+    fn click_expands_a_tool_card_through_row_ownership() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 10"}"#.into(),
+            output: (1..=10)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let click_row = m
+            .row_item
+            .iter()
+            .position(|owner| *owner == 0)
+            .expect("tool card has owned rows")
+            + 1;
+        assert_eq!(expand_at(&mut m, click_row), Some(0));
+        assert!(m.items[0].expanded);
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        assert_eq!(expand_at(&mut m, click_row), Some(0));
+        assert!(!m.items[0].expanded);
+    }
+
+    #[test]
+    fn click_ignores_short_cards_and_chrome() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            output: "1".into(),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let click_row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        assert_eq!(expand_at(&mut m, click_row), None);
+        assert!(!m.items[0].expanded);
+        assert_eq!(expand_at(&mut m, 1), None);
+    }
+
+    #[test]
+    fn mouse_release_click_toggles_expandable_card() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            output: (1..=12)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let y = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        let mut click = Key::named("mouse");
+        click.y = y;
+        click.button = 0;
+        click.down = false;
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut quit = false;
+        handle_key(&c, &mut m, click, &mut quit);
+        assert!(m.items[0].expanded);
     }
 
     #[test]

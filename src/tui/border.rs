@@ -14,16 +14,16 @@ fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
 
 /// The RGB colour of the border at a tick, animating when the turn is busy.
 pub fn border_rgb(th: &Theme, tick: u64, animating: bool) -> (u8, u8, u8) {
-    let edge = parse_hex(th.raw.get("edge").map(|s| s.as_str()).unwrap_or("#e1b9c5"))
-        .unwrap_or((225, 185, 197));
+    let edge = parse_hex(th.raw.get("edge").map(|s| s.as_str()).unwrap_or("#cfa6b4"))
+        .unwrap_or((201, 157, 172));
     let accent = parse_hex(
         th.raw
             .get("accent")
             .map(|s| s.as_str())
-            .unwrap_or("#e1b9c5"),
+            .unwrap_or("#cfa6b4"),
     )
     .unwrap_or(edge);
-    let ok = parse_hex(th.raw.get("ok").map(|s| s.as_str()).unwrap_or("#a9d6b0")).unwrap_or(edge);
+    let ok = parse_hex(th.raw.get("ok").map(|s| s.as_str()).unwrap_or("#86b894")).unwrap_or(edge);
     if !animating {
         return edge;
     }
@@ -50,28 +50,28 @@ pub fn fg_rgb(rgb: (u8, u8, u8)) -> String {
 
 fn rgb_of(th: &Theme, key: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
     let default = match key {
-        "muted" => "#8c8589",
-        "mid" => "#d5a9b7",
-        "teal" => "#c9a3b1",
-        "vivid" => "#f4dde5",
-        "ok" => "#a9d6b0",
-        "edge" => "#e1b9c5",
-        _ => "#e1b9c5",
+        "muted" => "#858188",
+        "mid" => "#a98692",
+        "teal" => "#7fa7a5",
+        "vivid" => "#e0ccd4",
+        "ok" => "#86b894",
+        "edge" => "#cfa6b4",
+        _ => "#cfa6b4",
     };
     parse_hex(th.raw.get(key).map(|s| s.as_str()).unwrap_or(default)).unwrap_or(fallback)
 }
 
 /// The pulse colour of one dashed border cell at a coordinate.
 pub fn dash_color(th: &Theme, tick: u64, coord: f64, animating: bool) -> (u8, u8, u8) {
-    let muted = rgb_of(th, "muted", (140, 133, 137));
-    let mid = rgb_of(th, "mid", (213, 169, 183));
+    let muted = rgb_of(th, "muted", (133, 129, 136));
+    let mid = rgb_of(th, "mid", (169, 134, 146));
     if !animating {
         return mid;
     }
-    let teal = rgb_of(th, "teal", (201, 163, 177));
-    let edge = rgb_of(th, "edge", (225, 185, 197));
-    let vivid = rgb_of(th, "vivid", (244, 221, 229));
-    let ok = rgb_of(th, "ok", (169, 214, 176));
+    let teal = rgb_of(th, "teal", (127, 167, 165));
+    let edge = rgb_of(th, "edge", (201, 157, 172));
+    let vivid = rgb_of(th, "vivid", (224, 204, 212));
+    let ok = rgb_of(th, "ok", (134, 184, 148));
     let stride = 96.0;
     let travel = (tick as f64 * 1.15) % stride;
     let mut delta = (coord - travel) % stride;
@@ -130,9 +130,9 @@ pub fn badge_color(th: &Theme, tick: u64, animating: bool) -> String {
     if !animating {
         return th.accent.clone();
     }
-    let edge = rgb_of(th, "edge", (225, 185, 197));
-    let vivid = rgb_of(th, "vivid", (244, 221, 229));
-    let ok = rgb_of(th, "ok", (169, 214, 176));
+    let edge = rgb_of(th, "edge", (201, 157, 172));
+    let vivid = rgb_of(th, "vivid", (224, 204, 212));
+    let ok = rgb_of(th, "ok", (134, 184, 148));
     let phase = (tick as f64 * 0.13) % std::f64::consts::TAU;
     let t = 0.5 - 0.5 * phase.cos();
     fg_rgb(if t < 0.5 {
