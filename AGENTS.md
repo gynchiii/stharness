@@ -58,3 +58,11 @@ plain sentences. Every field decoded from the model endpoint is optional.
 
 Nothing is written into a project folder. Configuration, the allowlist and
 sessions live under `~/.stharness`.
+
+## Releases and public info
+
+Work lands on `dev`; changes reach `main` through pull requests. Every release
+has `docs/releases/vX.Y.Z.md` notes and a `CHANGELOG.md` entry before tagging;
+see `docs/RELEASING.md`. The repository is public: never commit private host
+names, personal paths, internal model aliases, tokens or local infrastructure
+details.

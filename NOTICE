@@ -1,5 +1,5 @@
 Stharness
-Copyright (c) 2026 Joey (gynchiii)
+Copyright (c) 2026 gynchiii
 
 Stharness is the Rust port of ronto-harness, which is a terminal-first hard
 fork of quecto-harness:

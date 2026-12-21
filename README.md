@@ -101,6 +101,14 @@ Nothing is written into a project folder.
 
 Full keybindings and slash commands are in [`docs/tui.md`](docs/tui.md).
 
+## Releases
+
+Prebuilt archives (`darwin`/`linux`, `arm64`/`amd64`) and SHA-256
+`checksums.txt` are published on the [GitHub Releases](https://github.com/gynchiii/stharness/releases)
+page for every `v*` tag. Release notes are recorded in [`CHANGELOG.md`](CHANGELOG.md)
+and under [`docs/releases/`](docs/releases/), and the branch, PR and tag routine is
+in [`docs/RELEASING.md`](docs/RELEASING.md).
+
 ## Build from source
 
 Needs Rust 1.82. Dependencies: `libc`, `rustls`, `webpki-roots`. JSON, HTTP,
@@ -111,6 +119,12 @@ and tar are hand-written in the crate.
 make build   # builds ./stharness and ./stharness-eval
 make check   # cargo fmt --check, cargo clippy and cargo test
 ```
+
+## Open source hygiene
+
+Both Stharness and ronto-harness are fully public repositories. Keep private
+host names, personal paths, internal model aliases, tokens and local
+infrastructure details out of commits, docs, screenshots and release notes.
 
 ## Credits
 

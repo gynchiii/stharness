@@ -551,21 +551,21 @@ mod tests {
         let p = temp_paths("agent");
         let s = open(p.clone()).unwrap();
         let mut a = config::default_agent();
-        a.name = "Gyro".into();
+        a.name = "Alpha".into();
         a.url = "http://127.0.0.1:8080".into();
         let (cfg, stored) = s.add_agent(a).unwrap();
         assert_eq!(stored.id, cfg.agent_id);
         assert!(s
             .add_agent({
                 let mut b = config::default_agent();
-                b.name = "gyro".into();
+                b.name = "alpha".into();
                 b
             })
             .is_err());
         let (_, renamed) = s
-            .update_agent(&stored.id, |a| a.name = "Gyro2".into())
+            .update_agent(&stored.id, |a| a.name = "Alpha2".into())
             .unwrap();
-        assert_eq!(renamed.name, "Gyro2");
+        assert_eq!(renamed.name, "Alpha2");
         s.remove_agent(&stored.id).unwrap();
         assert!(s.config().agent_id.is_empty());
         assert!(s.select_agent(&stored.id).is_err());

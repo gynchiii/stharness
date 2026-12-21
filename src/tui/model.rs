@@ -1102,7 +1102,7 @@ mod tests {
     fn folds_snapshot_into_rich_items() {
         let mut m = Model::new(80, 24, "0.6.0", "");
         m.state = json::parse(
-            r#"{"agent":"a1","agents":[{"id":"a1","name":"gyro","model":"m1"}],"config":{"permissions":"full","compact_at":0.8}}"#,
+            r#"{"agent":"a1","agents":[{"id":"a1","name":"local","model":"m1"}],"config":{"permissions":"full","compact_at":0.8}}"#,
         )
         .unwrap();
         let snap = json::parse(
@@ -1122,7 +1122,7 @@ mod tests {
         assert_eq!(m.title(), "Faaala mestre");
         assert_eq!(m.status, "streaming");
         assert!(m.busy);
-        assert_eq!(m.agent_name(), "gyro");
+        assert_eq!(m.agent_name(), "local");
         assert_eq!(m.model_name(), "m1");
         let kinds: Vec<&str> = m.items.iter().map(|i| i.kind.as_str()).collect();
         assert_eq!(

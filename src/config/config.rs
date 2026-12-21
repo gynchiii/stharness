@@ -1293,7 +1293,7 @@ mod tests {
         let mut c = defaults();
         let mut a = default_agent();
         a.id = new_agent_id();
-        a.name = "Gyro".into();
+        a.name = "Alpha".into();
         a.url = "http://127.0.0.1:8080".into();
         a.model = "m".into();
         c.agents.push(a);
@@ -1306,7 +1306,7 @@ mod tests {
         assert!(notes.is_empty(), "notes: {:?}", notes);
         assert_eq!(c2.listen, c.listen);
         assert_eq!(c2.agents.len(), 1);
-        assert_eq!(c2.agents[0].name, "Gyro");
+        assert_eq!(c2.agents[0].name, "Alpha");
         assert_eq!(c2.agent_id, c.agent_id);
     }
 

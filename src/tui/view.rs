@@ -328,7 +328,7 @@ fn write_line(s: &str, w: usize, page: &str) -> String {
         s.to_string()
     };
     let replacement = format!("{}{}", RESET, page);
-    let mut out = clipped.replace(RESET, &replacement);
+    let mut out = format!("{}{}", page, clipped.replace(RESET, &replacement));
     let pw = width_of(&out);
     if pw < w {
         out.push_str(page);
@@ -3114,6 +3114,27 @@ mod tests {
     #[test]
     fn width_ignores_ansi() {
         assert_eq!(width_of("\x1b[38;2;1;2;3mabc\x1b[0m"), 3);
+    }
+
+    #[test]
+    fn every_row_paints_the_page_background() {
+        let page = "\x1b[48;2;70;53;49m";
+        let line = write_line("   \x1b[38;2;1;2;3mhi\x1b[0m", 12, page);
+        assert!(line.starts_with(page));
+        assert!(line.contains(&format!("\x1b[0m{}", page)));
+        let m = Model::new(100, 30, "0.6.0", "");
+        let frame = frame_text(&m);
+        for row in 1..=30 {
+            let at = frame.find(&format!("\x1b[{};1H", row)).unwrap();
+            let rest = &frame[at..];
+            let after = rest.split_once('H').unwrap().1;
+            assert!(
+                after.starts_with(page),
+                "row {} lacks page bg: {:?}",
+                row,
+                &after[..40.min(after.len())]
+            );
+        }
     }
 
     #[test]
