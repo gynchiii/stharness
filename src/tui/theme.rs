@@ -105,26 +105,26 @@ pub fn builtin_themes() -> Vec<Theme> {
     vec![
         make_theme(
             "stharness",
-            "Default Stharness warm Nekopara cocoa and blush",
+            "Default Stharness dark neutral Nekopara slate and muted rose",
             &[
-                ("edge", "#e1b9c5"),
-                ("teal", "#c9a3b1"),
-                ("vivid", "#f4dde5"),
-                ("mid", "#d5a9b7"),
-                ("muted", "#8c8589"),
-                ("warn", "#f0cfa0"),
-                ("red", "#e28698"),
-                ("ok", "#a9d6b0"),
-                ("accent", "#e1b9c5"),
-                ("text", "#f4dde5"),
-                ("subtle", "#cbb9bd"),
-                ("page", "#463531"),
-                ("bg_code", "#3b2c29"),
-                ("bg_think", "#42332f"),
-                ("bg_user", "#5a4642"),
-                ("bg_card", "#4f3e3a"),
-                ("bg_modal", "#40312e"),
-                ("bg_select", "#64504a"),
+                ("edge", "#c99dac"),
+                ("teal", "#7fa7a5"),
+                ("vivid", "#e0ccd4"),
+                ("mid", "#a98692"),
+                ("muted", "#858188"),
+                ("warn", "#d6b07d"),
+                ("red", "#cc7287"),
+                ("ok", "#86b894"),
+                ("accent", "#cfa6b4"),
+                ("text", "#ebe3e7"),
+                ("subtle", "#b3a8ad"),
+                ("page", "#555154"),
+                ("bg_code", "#3c3c41"),
+                ("bg_think", "#45454a"),
+                ("bg_user", "#646169"),
+                ("bg_card", "#4b4b50"),
+                ("bg_modal", "#414146"),
+                ("bg_select", "#6b6871"),
             ],
         ),
         make_theme(
@@ -416,75 +416,75 @@ pub fn export_theme_template(dir: &str, th: &Theme) -> Result<String, String> {
         ),
         (
             "edge",
-            json::s(c.get("edge").map(|s| s.as_str()).unwrap_or("#e1b9c5")),
+            json::s(c.get("edge").map(|s| s.as_str()).unwrap_or("#cfa6b4")),
         ),
         (
             "teal",
-            json::s(c.get("teal").map(|s| s.as_str()).unwrap_or("#c9a3b1")),
+            json::s(c.get("teal").map(|s| s.as_str()).unwrap_or("#7fa7a5")),
         ),
         (
             "vivid",
-            json::s(c.get("vivid").map(|s| s.as_str()).unwrap_or("#f4dde5")),
+            json::s(c.get("vivid").map(|s| s.as_str()).unwrap_or("#ebe3e7")),
         ),
         (
             "mid",
-            json::s(c.get("mid").map(|s| s.as_str()).unwrap_or("#d5a9b7")),
+            json::s(c.get("mid").map(|s| s.as_str()).unwrap_or("#a98692")),
         ),
         (
             "muted",
-            json::s(c.get("muted").map(|s| s.as_str()).unwrap_or("#8c8589")),
+            json::s(c.get("muted").map(|s| s.as_str()).unwrap_or("#858188")),
         ),
         (
             "warn",
-            json::s(c.get("warn").map(|s| s.as_str()).unwrap_or("#f0cfa0")),
+            json::s(c.get("warn").map(|s| s.as_str()).unwrap_or("#d6b07d")),
         ),
         (
             "red",
-            json::s(c.get("red").map(|s| s.as_str()).unwrap_or("#e28698")),
+            json::s(c.get("red").map(|s| s.as_str()).unwrap_or("#cc7287")),
         ),
         (
             "ok",
-            json::s(c.get("ok").map(|s| s.as_str()).unwrap_or("#a9d6b0")),
+            json::s(c.get("ok").map(|s| s.as_str()).unwrap_or("#86b894")),
         ),
         (
             "accent",
-            json::s(c.get("accent").map(|s| s.as_str()).unwrap_or("#e1b9c5")),
+            json::s(c.get("accent").map(|s| s.as_str()).unwrap_or("#cfa6b4")),
         ),
         (
             "text",
-            json::s(c.get("text").map(|s| s.as_str()).unwrap_or("#f4dde5")),
+            json::s(c.get("text").map(|s| s.as_str()).unwrap_or("#ebe3e7")),
         ),
         (
             "subtle",
-            json::s(c.get("subtle").map(|s| s.as_str()).unwrap_or("#cbb9bd")),
+            json::s(c.get("subtle").map(|s| s.as_str()).unwrap_or("#b3a8ad")),
         ),
         (
             "page",
-            json::s(c.get("page").map(|s| s.as_str()).unwrap_or("#463531")),
+            json::s(c.get("page").map(|s| s.as_str()).unwrap_or("#555154")),
         ),
         (
             "bg_code",
-            json::s(c.get("bg_code").map(|s| s.as_str()).unwrap_or("#3b2c29")),
+            json::s(c.get("bg_code").map(|s| s.as_str()).unwrap_or("#3c3c41")),
         ),
         (
             "bg_think",
-            json::s(c.get("bg_think").map(|s| s.as_str()).unwrap_or("#42332f")),
+            json::s(c.get("bg_think").map(|s| s.as_str()).unwrap_or("#45454a")),
         ),
         (
             "bg_user",
-            json::s(c.get("bg_user").map(|s| s.as_str()).unwrap_or("#5a4642")),
+            json::s(c.get("bg_user").map(|s| s.as_str()).unwrap_or("#646169")),
         ),
         (
             "bg_card",
-            json::s(c.get("bg_card").map(|s| s.as_str()).unwrap_or("#4f3e3a")),
+            json::s(c.get("bg_card").map(|s| s.as_str()).unwrap_or("#4b4b50")),
         ),
         (
             "bg_modal",
-            json::s(c.get("bg_modal").map(|s| s.as_str()).unwrap_or("#40312e")),
+            json::s(c.get("bg_modal").map(|s| s.as_str()).unwrap_or("#414146")),
         ),
         (
             "bg_select",
-            json::s(c.get("bg_select").map(|s| s.as_str()).unwrap_or("#64504a")),
+            json::s(c.get("bg_select").map(|s| s.as_str()).unwrap_or("#6b6871")),
         ),
     ];
     let out = json::write_indent(&json::obj(fields)) + "\n";
@@ -492,9 +492,9 @@ pub fn export_theme_template(dir: &str, th: &Theme) -> Result<String, String> {
     Ok(path.to_string_lossy().to_string())
 }
 
-/// The 11x9 full-cell grid of the NEKOPARA pixel star emblem. `G` is the blush
-/// body and the left half border walks through pale pink, cream, rose, teal and
-/// mint tones in `P W R T C` order.
+/// The 11x9 full-cell grid of the NEKOPARA pixel star emblem. `G` is the muted
+/// rose body and the left half border walks through soft mauve, amber, rose,
+/// teal and mint tones in `P W R T C` order.
 pub const STAR_LOGO_PIXELS: [&str; 9] = [
     ".....P.....",
     "....WGG....",
@@ -509,13 +509,13 @@ pub const STAR_LOGO_PIXELS: [&str; 9] = [
 
 fn star_colour(th: &Theme, code: char) -> String {
     let (key, fallback) = match code {
-        'G' => ("accent", "#e1b9c5"),
-        'P' => ("vivid", "#f4dde5"),
-        'W' => ("warn", "#f0cfa0"),
-        'R' => ("red", "#e28698"),
-        'T' => ("teal", "#c9a3b1"),
-        'C' => ("ok", "#a9d6b0"),
-        _ => ("accent", "#e1b9c5"),
+        'G' => ("accent", "#cfa6b4"),
+        'P' => ("vivid", "#e0ccd4"),
+        'W' => ("warn", "#d6b07d"),
+        'R' => ("red", "#cc7287"),
+        'T' => ("teal", "#7fa7a5"),
+        'C' => ("ok", "#86b894"),
+        _ => ("accent", "#cfa6b4"),
     };
     th.raw
         .get(key)
@@ -564,11 +564,12 @@ mod tests {
         assert_eq!(list.len(), 9);
         let th = &list[0];
         assert_eq!(th.name, "stharness");
-        assert_eq!(th.raw["page"], "#463531");
-        assert_eq!(th.raw["edge"], "#e1b9c5");
-        assert_eq!(th.raw["text"], "#f4dde5");
-        assert_eq!(th.raw["muted"], "#8c8589");
-        assert_eq!(th.raw["subtle"], "#cbb9bd");
+        assert_eq!(th.raw["page"], "#555154");
+        assert_eq!(th.raw["edge"], "#c99dac");
+        assert_eq!(th.raw["accent"], "#cfa6b4");
+        assert_eq!(th.raw["text"], "#ebe3e7");
+        assert_eq!(th.raw["muted"], "#858188");
+        assert_eq!(th.raw["subtle"], "#b3a8ad");
         // Every builtin theme resolves its 19 fields.
         for t in &list {
             assert!(!t.page.is_empty() && !t.text.is_empty());
@@ -584,12 +585,12 @@ mod tests {
         let lines = render_st_logo(&th);
         assert_eq!(lines.len(), 9);
         assert!(lines[0].contains('\u{2588}'));
-        assert!(lines[0].contains("\x1b[38;2;244;221;229m"));
-        assert!(lines[1].contains("\x1b[38;2;240;207;160m"));
-        assert!(lines[2].contains("\x1b[38;2;225;185;197m"));
-        assert!(lines[3].contains("\x1b[38;2;226;134;152m"));
-        assert!(lines[4].contains("\x1b[38;2;201;163;177m"));
-        assert!(lines[8].contains("\x1b[38;2;169;214;176m"));
+        assert!(lines[0].contains("\x1b[38;2;224;204;212m"));
+        assert!(lines[1].contains("\x1b[38;2;214;176;125m"));
+        assert!(lines[2].contains("\x1b[38;2;207;166;180m"));
+        assert!(lines[3].contains("\x1b[38;2;204;114;135m"));
+        assert!(lines[4].contains("\x1b[38;2;127;167;165m"));
+        assert!(lines[8].contains("\x1b[38;2;134;184;148m"));
         assert!(WORDMARK.contains("S T H A R N E S S"));
         assert_eq!(BADGE.trim(), "HARNESS");
         assert_eq!(BORDER_LABEL, "STHARNESS");
@@ -608,7 +609,7 @@ mod tests {
         let th = theme_by_name(&list, "mine");
         assert_eq!(th.raw["edge"], "#112233");
         assert_eq!(th.raw["page"], "#445566");
-        assert_eq!(th.raw["text"], "#f4dde5");
+        assert_eq!(th.raw["text"], "#ebe3e7");
         let path = export_theme_template(dir.to_str().unwrap(), &th).unwrap();
         assert!(path.ends_with("custom-mine.json"));
         let _ = std::fs::remove_dir_all(&dir);

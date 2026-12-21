@@ -26,7 +26,10 @@ stharness --home /path/state  # uses a custom state directory
 - **Transcript.** Shaded thought rows and tool cards (command plus up to eight
   output lines with `… N more lines`), framed user cards, markdown assistant
   replies (fenced code blocks, headings, lists, inline code and emphasis),
-  per-turn completion telemetry and a bottom-anchored scroll window.
+  per-turn completion telemetry (mode, model, duration, Tok/s and age) and a
+  bottom-anchored scroll window. Clicking a tool card with more than eight
+  output lines, or a thought row longer than one wrapped line, expands it to
+  show the full content; clicking again folds it back, like ronto.
 - **Command palette.** `Ctrl+X` opens the grouped modal (Session, Model &
   agent, Workspace & git, Harness settings, Appearance & system) with a filter
   prompt, right-aligned shortcut badges, active-row highlight and `N/30`
@@ -44,6 +47,7 @@ stharness --home /path/state  # uses a custom state directory
 | `Left`, `Right`, `Home`, `End` | Move the cursor inside the input |
 | `Backspace`, `Delete`, `Ctrl+W`, `Ctrl+U` | Edit the input |
 | `Up`, `Down`, `PageUp`, `PageDown`, wheel | Scroll the transcript |
+| Click a tool card or long thought | Expand or fold its full content |
 | `Shift+Tab`, `/mode` | Toggle Execute and Plan modes |
 | `Tab` | Complete the highlighted slash command or `@file` mention |
 | `Ctrl+N` | Start a new session |

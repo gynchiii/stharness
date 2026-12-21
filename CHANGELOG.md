@@ -4,6 +4,22 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.2 - 2026-12-21
+
+- Completion footer now shows Tok/s: model calls measure first-token and
+  generation time, turn usage is aggregated into a card, done events and the
+  final assistant entry's meta carry `ms`, `tok_per_s` and model, with legacy
+  usage fallback for older sessions.
+- Click-to-expand cards like ronto: transcript row ownership, SGR mouse
+  reporting and left-click toggling for long tool/process output and multi-row
+  thoughts.
+- NEKOPARA rebalanced around the neutral `#555154` slate page with darker
+  panels and muted rose accents, replacing the warm pastel cocoa palette.
+- Regression tests for telemetry folding, done events and click expansion;
+  screenshots and website palette brief regenerated.
+
+See [`docs/releases/v0.6.2.md`](docs/releases/v0.6.2.md) for the release notes.
+
 ## v0.6.1 - 2026-12-20
 
 - Pixel star emblem: an 11x9 full-block star with a multitone half border

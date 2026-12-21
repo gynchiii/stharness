@@ -121,6 +121,7 @@ pub struct Model {
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
     pub streamed_marker: String,
+    pub row_item: Vec<i64>,
     pub slash_index: usize,
     pub mention_index: usize,
     pub project_files: Vec<String>,
@@ -214,6 +215,7 @@ impl Model {
             stop_armed: false,
             pending_theme_original: None,
             streamed_marker: String::new(),
+            row_item: Vec::new(),
             slash_index: 0,
             mention_index: 0,
             project_files: Vec::new(),
@@ -1033,9 +1035,44 @@ fn meta_bool(e: &Value, key: &str) -> bool {
 }
 
 fn turn_footer(e: &Value, mode: &str, fallback_model: &str) -> Option<TurnFooter> {
+    let at = e.str_or("at", "");
+    if let Some(m) = e.get("meta").filter(|m| !matches!(m, Value::Null)) {
+        let ms = m.opt_int("ms").unwrap_or(0);
+        let rate = m.opt_float("tok_per_s").unwrap_or(0.0);
+        let mut model = m.str_or("model", "");
+        let requests = m.opt_int("requests").unwrap_or(0);
+        if ms != 0 || rate != 0.0 || !model.is_empty() || requests != 0 {
+            if model.is_empty() {
+                model = fallback_model.to_string();
+            }
+            return Some(TurnFooter {
+                mode: if mode.is_empty() {
+                    "execute".into()
+                } else {
+                    mode.to_string()
+                },
+                model,
+                ms,
+                tok_per_s: rate,
+                at,
+            });
+        }
+    }
+    // Older sessions carry only the per-call usage record on the entry.
     let u = e.get("usage")?;
     let ms = u.opt_int("total_ms").unwrap_or(0);
-    let rate = u.opt_float("per_second").unwrap_or(0.0);
+    let completion = u.opt_int("completion").unwrap_or(0);
+    let gen_ms = u.opt_int("gen_ms").unwrap_or(0);
+    let per_second = u.opt_float("per_second").unwrap_or(0.0);
+    let rate = if gen_ms > 0 && completion > 0 {
+        completion as f64 / (gen_ms as f64 / 1000.0)
+    } else if per_second > 0.0 {
+        per_second
+    } else if completion > 0 && ms > 0 {
+        completion as f64 / (ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
     if ms == 0 && rate == 0.0 {
         return None;
     }
@@ -1052,7 +1089,7 @@ fn turn_footer(e: &Value, mode: &str, fallback_model: &str) -> Option<TurnFooter
         model,
         ms,
         tok_per_s: rate,
-        at: e.str_or("at", ""),
+        at,
     })
 }
 
@@ -1137,6 +1174,46 @@ mod tests {
         assert_eq!(footer.model, "m1");
         assert_eq!(footer.ms, 5000);
         assert!((footer.tok_per_s - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn footer_reads_turn_card_and_falls_back_to_timing() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        let snap = json::parse(
+            r#"{
+              "id":"s2","project":"/tmp/p","state":"idle",
+              "entries":[
+                {"seq":1,"kind":"user","content":"hi"},
+                {"seq":2,"kind":"assistant","content":"hello","meta":{"ms":7200,"tok_per_s":78.5,"model":"local","requests":2},"at":"2026-12-21T10:00:00Z"},
+                {"seq":3,"kind":"user","content":"again"},
+                {"seq":4,"kind":"assistant","content":"done","usage":{"reported":true,"prompt":100,"completion":200,"first_ms":350,"gen_ms":4000,"total_ms":4400},"at":"2026-12-21T10:01:00Z"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        let f1 = m.items[1].footer.as_ref().unwrap();
+        assert_eq!(f1.ms, 7200);
+        assert!((f1.tok_per_s - 78.5).abs() < 1e-9);
+        let f2 = m.items[3].footer.as_ref().unwrap();
+        assert_eq!(f2.ms, 4400);
+        assert!((f2.tok_per_s - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn done_event_attaches_duration_and_rate() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.apply_event(&json::parse(r#"{"type":"delta","text":"hi"}"#).unwrap());
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"done","model":"local","ms":7200,"tok_per_s":78.5,"finish_reason":"stop"}"#,
+            )
+            .unwrap(),
+        );
+        let f = m.items.last().unwrap().footer.as_ref().unwrap();
+        assert_eq!(f.model, "local");
+        assert_eq!(f.ms, 7200);
+        assert!((f.tok_per_s - 78.5).abs() < 1e-9);
     }
 
     #[test]

@@ -64,7 +64,8 @@ Everything lives under `~/.stharness` (or `$STHARNESS_HOME`): `config.json`,
 
 ## 5. Identity
 
-The default theme `stharness` maps the NEKOPARA palette: page #463531,
-panels #555154 shades, muted #afa4ab shades, edge #e1b9c5, text #f4dde5.
+The default theme `stharness` maps the NEKOPARA palette: neutral slate page
+#555154, darker panels #3c3c41 to #646169, muted #858188, edge #cfa6b4, text
+#ebe3e7, with cooler teal #7fa7a5 and deeper mint #86b894 accents.
 The emblem is an 11x9 pixel star rendered as full-block cells with a multitone half border; the
 wordmark is `S T H A R N E S S` with the `HARNESS` badge.

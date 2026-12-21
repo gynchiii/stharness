@@ -68,12 +68,25 @@ pub fn message_event(entry: &crate::store::Entry) -> Value {
 }
 
 pub fn done_event(busy: bool, status: &str, fill: i64) -> Value {
-    obj(vec![
-        ("type", s("done")),
-        ("busy", json::Value::Bool(busy)),
-        ("status", s(status)),
-        ("fill", json::Value::Int(fill)),
-    ])
+    done_event_with_card(busy, status, fill, None)
+}
+
+/// The done event carries the turn's telemetry card alongside the transport
+/// fields, like the Go engine: Tok/s, duration, token counts and model.
+pub fn done_event_with_card(busy: bool, status: &str, fill: i64, card: Option<&Value>) -> Value {
+    let mut fields = vec![
+        ("type".to_string(), s("done")),
+        ("busy".to_string(), json::Value::Bool(busy)),
+        ("status".to_string(), s(status)),
+        ("fill".to_string(), json::Value::Int(fill)),
+    ];
+    if let Some(Value::Obj(card_fields)) = card {
+        for (k, v) in card_fields {
+            fields.retain(|(name, _)| name != k);
+            fields.push((k.clone(), v.clone()));
+        }
+    }
+    Value::Obj(fields)
 }
 
 pub fn error_event(message: &str) -> Value {

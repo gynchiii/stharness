@@ -104,6 +104,95 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// turn_start_index is the newest user message that is neither a steer nor a
+/// plan carry-on nudge; everything after it belongs to this turn.
+fn turn_start_index(entries: &[Entry]) -> usize {
+    for (i, e) in entries.iter().enumerate().rev() {
+        if e.kind != "user" {
+            continue;
+        }
+        if entry_meta_bool(e, "steer") || entry_meta_bool(e, "continue") {
+            continue;
+        }
+        return i;
+    }
+    0
+}
+
+fn entry_meta_bool(e: &Entry, key: &str) -> bool {
+    e.meta
+        .iter()
+        .any(|(k, v)| k == key && matches!(v, Value::Bool(true)))
+}
+
+fn turn_end_index(entries: &[Entry], from: usize) -> Option<usize> {
+    (from + 1..entries.len())
+        .rev()
+        .find(|i| entries[*i].kind == "assistant")
+}
+
+fn set_entry_meta(entry: &mut Entry, key: &str, value: Value) {
+    if let Some((_, slot)) = entry.meta.iter_mut().find(|(k, _)| k == key) {
+        *slot = value;
+        return;
+    }
+    entry.meta.push((key.to_string(), value));
+}
+
+/// TurnUsage is what a turn spent, summed over every call its entries recorded
+/// after the user message it answers.
+#[derive(Debug, Clone, Default)]
+struct TurnUsage {
+    calls: i64,
+    unrecorded: i64,
+    stopped: i64,
+    prompt: i64,
+    completion: i64,
+    cached: Option<i64>,
+    window: i64,
+    first_ms: i64,
+    gen_ms: i64,
+    total_ms: i64,
+    per_second: f64,
+    each: Vec<CallUsage>,
+}
+
+fn turn_usage_of(entries: &[Entry], from: usize) -> TurnUsage {
+    let mut u = TurnUsage::default();
+    if from + 1 > entries.len() {
+        return u;
+    }
+    for e in &entries[from + 1..] {
+        let Some(c) = &e.usage else {
+            continue;
+        };
+        u.calls += 1;
+        u.each.push(c.clone());
+        if !c.reported {
+            u.unrecorded += 1;
+            if c.stopped {
+                u.stopped += 1;
+            }
+            continue;
+        }
+        u.prompt += c.prompt;
+        u.completion += c.completion;
+        if let Some(x) = c.cached {
+            u.cached = Some(u.cached.unwrap_or(0) + x);
+        }
+        u.first_ms += c.first_ms;
+        u.gen_ms += c.gen_ms;
+        u.total_ms += c.total_ms;
+        if c.per_second > 0.0 {
+            u.per_second = c.per_second;
+        }
+        if !c.compaction {
+            u.window = c.prompt;
+        }
+    }
+    u
+}
+
 impl Engine {
     pub fn new(
         cfg: Arc<Store>,
@@ -434,8 +523,93 @@ impl Engine {
         out
     }
 
+    fn turn_card(&self, live: &Live, started: Instant) -> Option<Value> {
+        let sess = live.session.lock().unwrap();
+        let from = turn_start_index(&sess.entries);
+        let u = turn_usage_of(&sess.entries, from);
+        if u.calls == 0 {
+            return None;
+        }
+        let rate = if u.gen_ms > 0 {
+            u.completion as f64 / (u.gen_ms as f64 / 1000.0)
+        } else if u.per_second > 0.0 {
+            u.per_second
+        } else if u.completion > 0 && u.total_ms > 0 {
+            u.completion as f64 / (u.total_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+        let mut fields: Vec<(String, Value)> = vec![
+            ("tokens".to_string(), Value::Int(u.completion)),
+            ("input_tokens".to_string(), Value::Int(u.prompt)),
+            (
+                "ms".to_string(),
+                Value::Int(started.elapsed().as_millis() as i64),
+            ),
+            ("llm_ms".to_string(), Value::Int(u.total_ms)),
+            ("gen_ms".to_string(), Value::Int(u.gen_ms)),
+            ("first_ms".to_string(), Value::Int(u.first_ms)),
+            ("tool_ms".to_string(), Value::Int(0)),
+            ("tok_per_s".to_string(), Value::Float(rate)),
+            ("requests".to_string(), Value::Int(u.calls)),
+        ];
+        let mut rows = Vec::new();
+        for c in &u.each {
+            let mut row = vec![
+                ("first_ms".to_string(), Value::Int(c.first_ms)),
+                ("gen_ms".to_string(), Value::Int(c.gen_ms)),
+            ];
+            if c.reported {
+                row.push(("tokens".to_string(), Value::Int(c.completion)));
+                if !c.compaction && c.prompt > 0 {
+                    row.push(("window_tokens".to_string(), Value::Int(c.prompt)));
+                }
+            }
+            rows.push(Value::Obj(row));
+        }
+        fields.push(("per_request".to_string(), Value::Arr(rows)));
+        if u.window > 0 {
+            fields.push(("window_tokens".to_string(), Value::Int(u.window)));
+        }
+        if let Some(c) = u.cached {
+            fields.push(("cached_tokens".to_string(), Value::Int(c)));
+        }
+        if u.unrecorded > 0 {
+            fields.push(("unrecorded".to_string(), Value::Int(u.unrecorded)));
+        }
+        if u.stopped > 0 {
+            fields.push(("stopped".to_string(), Value::Int(u.stopped)));
+        }
+        if !sess.agent.is_empty() {
+            fields.push(("agent".to_string(), json::s(&sess.agent)));
+        }
+        if !sess.model.is_empty() {
+            fields.push(("model".to_string(), json::s(&sess.model)));
+        }
+        Some(Value::Obj(fields))
+    }
+
+    fn note_card(&self, live: &Live, card: &Option<Value>) {
+        let Some(Value::Obj(fields)) = card else {
+            return;
+        };
+        let mut sess = live.session.lock().unwrap();
+        let from = turn_start_index(&sess.entries);
+        let Some(i) = turn_end_index(&sess.entries, from) else {
+            return;
+        };
+        for (k, v) in fields {
+            set_entry_meta(&mut sess.entries[i], k, v.clone());
+        }
+        drop(sess);
+        let _ = self.save(live);
+    }
+
     fn run_turn(self: &Arc<Self>, id: &str, live: &Arc<Live>) {
+        let started = Instant::now();
         let result = self.run_turn_inner(id, live);
+        let card = self.turn_card(live, started);
+        self.note_card(live, &card);
         let mut st = live.state.lock().unwrap();
         st.busy = false;
         if let Err(msg) = result {
@@ -464,7 +638,12 @@ impl Engine {
             self.publish(id, event::error_event(&msg));
             self.publish(
                 id,
-                event::done_event(false, &status, live.state.lock().unwrap().fill),
+                event::done_event_with_card(
+                    false,
+                    &status,
+                    live.state.lock().unwrap().fill,
+                    card.as_ref(),
+                ),
             );
             return;
         }
@@ -474,7 +653,10 @@ impl Engine {
         drop(st);
         let _ = self.save(live);
         self.publish(id, event::status_event(STATE_IDLE, fill));
-        self.publish(id, event::done_event(false, STATE_IDLE, fill));
+        self.publish(
+            id,
+            event::done_event_with_card(false, STATE_IDLE, fill, card.as_ref()),
+        );
     }
 
     fn run_turn_inner(&self, id: &str, live: &Arc<Live>) -> std::result::Result<(), String> {
@@ -539,6 +721,7 @@ impl Engine {
                         in_context: true,
                         visible: true,
                         at: store::now_rfc3339(),
+                        meta: vec![("steer".to_string(), Value::Bool(true))],
                         ..Default::default()
                     };
                     __entry.seq = __seq;
@@ -578,16 +761,37 @@ impl Engine {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let _ = &cancel_flag;
             let turn_started = Instant::now();
-            let mut on_event = |ev: Event| match ev.kind {
-                Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
-                Some(EventKind::Reasoning) => self.publish(id, event::reasoning_event(&ev.text)),
-                Some(EventKind::ToolCall) => self.publish(
-                    id,
-                    event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
-                ),
-                _ => {}
+            let first_at = std::cell::Cell::new(None::<Instant>);
+            let mut on_event = |ev: Event| {
+                if first_at.get().is_none()
+                    && matches!(
+                        ev.kind,
+                        Some(EventKind::Content | EventKind::Reasoning | EventKind::ToolCall)
+                    )
+                {
+                    first_at.set(Some(Instant::now()));
+                }
+                match ev.kind {
+                    Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                    Some(EventKind::Reasoning) => {
+                        self.publish(id, event::reasoning_event(&ev.text))
+                    }
+                    Some(EventKind::ToolCall) => self.publish(
+                        id,
+                        event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
+                    ),
+                    _ => {}
+                }
             };
             let result = back.chat(&req, &cancel, &mut on_event);
+            let ended = Instant::now();
+            let first = first_at.get();
+            let first_ms = first
+                .map(|f| f.duration_since(turn_started).as_millis() as i64)
+                .unwrap_or(0);
+            let gen_ms = first
+                .map(|f| ended.duration_since(f).as_millis() as i64)
+                .unwrap_or(0);
             // Check cancel was requested during the stream.
             if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("stopped".into());
@@ -597,7 +801,9 @@ impl Engine {
                 Err(e) => {
                     let mut usage = CallUsage::default();
                     usage.stopped = e.kind == KIND_CANCELED;
-                    usage.total_ms = turn_started.elapsed().as_millis() as i64;
+                    usage.first_ms = first_ms;
+                    usage.gen_ms = gen_ms;
+                    usage.total_ms = ended.duration_since(turn_started).as_millis() as i64;
                     self.record_call(live, id, &mut Vec::new(), &usage);
                     return Err(if e.kind == KIND_CANCELED {
                         "stopped".to_string()
@@ -611,7 +817,9 @@ impl Engine {
                 prompt: res.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
                 completion: res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0),
                 cached: res.usage.as_ref().and_then(|u| u.cached_tokens),
-                total_ms: turn_started.elapsed().as_millis() as i64,
+                first_ms,
+                gen_ms,
+                total_ms: ended.duration_since(turn_started).as_millis() as i64,
                 per_second: res
                     .timings
                     .as_ref()

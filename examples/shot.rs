@@ -42,12 +42,12 @@ fn emblem(c: &mut Canvas, ox: usize, oy: usize, cell: usize) {
     for (row_i, row) in stharness::tui::theme::STAR_LOGO_PIXELS.iter().enumerate() {
         for (col_i, ch) in row.chars().enumerate() {
             let rgb = match ch {
-                'G' => hex("#e1b9c5"),
-                'P' => hex("#f4dde5"),
-                'W' => hex("#f0cfa0"),
-                'R' => hex("#e28698"),
-                'T' => hex("#c9a3b1"),
-                'C' => hex("#a9d6b0"),
+                'G' => hex("#cfa6b4"),
+                'P' => hex("#ebe3e7"),
+                'W' => hex("#d6b07d"),
+                'R' => hex("#cc7287"),
+                'T' => hex("#7fa7a5"),
+                'C' => hex("#86b894"),
                 _ => continue,
             };
             c.rect(ox + col_i * cell, oy + row_i * cell, cell, cell, rgb);
@@ -56,7 +56,7 @@ fn emblem(c: &mut Canvas, ox: usize, oy: usize, cell: usize) {
 }
 
 fn palette(c: &mut Canvas, y: usize) {
-    let colors = ["#463531", "#555154", "#afa4ab", "#e1b9c5", "#f4dde5"];
+    let colors = ["#555154", "#3c3c41", "#b3a8ad", "#cfa6b4", "#ebe3e7"];
     for (i, col) in colors.iter().enumerate() {
         c.rect(60 + i * 135, y, 120, 26, hex(col));
     }
@@ -64,40 +64,40 @@ fn palette(c: &mut Canvas, y: usize) {
 
 fn home(c: &mut Canvas) {
     emblem(c, 334, 48, 12);
-    c.rect(300, 180, 200, 10, hex("#f4dde5"));
-    c.rect(320, 200, 160, 8, hex("#afa4ab"));
+    c.rect(300, 180, 200, 10, hex("#ebe3e7"));
+    c.rect(320, 200, 160, 8, hex("#b3a8ad"));
     palette(c, 238);
-    c.outline(240, 294, 320, 68, hex("#e1b9c5"));
-    c.rect(256, 322, 180, 10, hex("#cbb9bd"));
+    c.outline(240, 294, 320, 68, hex("#cfa6b4"));
+    c.rect(256, 322, 180, 10, hex("#b3a8ad"));
     c.rect(0, 390, W, 30, hex("#555154"));
 }
 
 fn chat(c: &mut Canvas) {
     emblem(c, 30, 14, 3);
-    c.rect(90, 24, 160, 12, hex("#f4dde5"));
-    c.rect(40, 80, 360, 26, hex("#5a4642"));
-    c.rect(40, 120, 520, 60, hex("#42332f"));
-    c.rect(40, 190, 380, 60, hex("#4f3e3a"));
+    c.rect(90, 24, 160, 12, hex("#ebe3e7"));
+    c.rect(40, 80, 360, 26, hex("#646169"));
+    c.rect(40, 120, 520, 60, hex("#45454a"));
+    c.rect(40, 190, 380, 60, hex("#4b4b50"));
     palette(c, 280);
-    c.outline(220, 330, 360, 60, hex("#e1b9c5"));
+    c.outline(220, 330, 360, 60, hex("#cfa6b4"));
     c.rect(0, 400, W, 20, hex("#555154"));
 }
 
 fn commands(c: &mut Canvas) {
-    c.rect(0, 0, W, H, hex("#3b2c29"));
-    c.outline(210, 80, 380, 260, hex("#e1b9c5"));
-    c.rect(210, 80, 380, 30, hex("#64504a"));
+    c.rect(0, 0, W, H, hex("#3c3c41"));
+    c.outline(210, 80, 380, 260, hex("#cfa6b4"));
+    c.rect(210, 80, 380, 30, hex("#6b6871"));
     for i in 0..5 {
-        let col = if i == 1 { "#64504a" } else { "#40312e" };
+        let col = if i == 1 { "#6b6871" } else { "#414146" };
         c.rect(226, 124 + i * 40, 348, 26, hex(col));
-        c.rect(240, 132 + i * 40, 120, 10, hex("#f4dde5"));
+        c.rect(240, 132 + i * 40, 120, 10, hex("#ebe3e7"));
     }
     palette(c, 360);
 }
 
 fn themes(c: &mut Canvas) {
-    c.rect(0, 0, W, H, hex("#3b2c29"));
-    c.outline(150, 60, 500, 300, hex("#e1b9c5"));
+    c.rect(0, 0, W, H, hex("#3c3c41"));
+    c.outline(150, 60, 500, 300, hex("#cfa6b4"));
     let names = [
         "stharness",
         "quecto",
@@ -110,13 +110,13 @@ fn themes(c: &mut Canvas) {
         "catppuccin",
     ];
     let pages = [
-        "#463531", "#0b1120", "#0a0a0a", "#080c14", "#050607", "#0b0804", "#10131d", "#0d0a14",
+        "#555154", "#0b1120", "#0a0a0a", "#080c14", "#050607", "#0b0804", "#10131d", "#0d0a14",
         "#11111b",
     ];
     for (i, name) in names.iter().enumerate() {
         let y = 76 + i * 31;
         if i == 0 {
-            c.rect(162, y - 4, 476, 28, hex("#64504a"));
+            c.rect(162, y - 4, 476, 28, hex("#6b6871"));
         }
         c.rect(172, y, 20, 20, hex(pages[i]));
         c.rect(
@@ -124,7 +124,7 @@ fn themes(c: &mut Canvas) {
             y + 4,
             180,
             12,
-            hex(if i == 0 { "#f4dde5" } else { "#afa4ab" }),
+            hex(if i == 0 { "#ebe3e7" } else { "#b3a8ad" }),
         );
         let _ = name;
     }
@@ -210,7 +210,7 @@ fn main() {
         ("tui-themes.png", themes),
     ];
     for (name, draw) in jobs {
-        let mut c = Canvas::new(hex("#463531"));
+        let mut c = Canvas::new(hex("#555154"));
         draw(&mut c);
         let path = dir.join(name);
         let mut f = std::fs::File::create(&path).unwrap();

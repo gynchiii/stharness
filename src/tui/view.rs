@@ -13,7 +13,7 @@ use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 const BOX_LEFT: usize = 2;
 const PLACEHOLDER: &str = r#"Ask anything... "SHIP IT!!!" /commands"#;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SCRIM_PREFIX: &str = "\x1b[48;2;36;26;24m\x1b[2m\x1b[38;2;140;133;137m";
+const SCRIM_PREFIX: &str = "\x1b[48;2;47;47;52m\x1b[2m\x1b[38;2;133;129;136m";
 
 /// Visible width of a styled string, ignoring ANSI escapes.
 pub fn width_of(s: &str) -> usize {
@@ -171,6 +171,12 @@ fn wrap_text(s: &str, w: usize) -> Vec<String> {
     out
 }
 
+/// How many wrapped rows a text occupies at the given width; used by the
+/// click-to-expand threshold for reasoning cards.
+pub fn wrapped_line_count(s: &str, w: usize) -> usize {
+    wrap_text(s, w).len()
+}
+
 fn lines_of(s: &str) -> Vec<String> {
     s.replace("\r\n", "\n")
         .replace('\r', "")
@@ -181,6 +187,14 @@ fn lines_of(s: &str) -> Vec<String> {
 }
 
 pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
+    let (out, _) = render_frame(m);
+    out_writer(out);
+}
+
+/// Renders the frame and also returns, for every terminal row, the transcript
+/// item index that owns it (-1 for chrome or gaps). Mouse click-to-expand maps
+/// a click row back through this owner list.
+pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     let h = m.height.max(10);
     let w = m.width.max(24);
     let th = &m.theme;
@@ -200,8 +214,9 @@ pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
     } else {
         header_bar(m, w, th)
     };
-    let content = if blank {
-        Vec::new()
+    let header_len = header.len();
+    let (content, owners) = if blank {
+        (Vec::new(), Vec::new())
     } else {
         transcript(m, w, th)
     };
@@ -210,6 +225,7 @@ pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
         .max(1);
 
     let mut frame: Vec<String> = Vec::new();
+    let mut row_items: Vec<i64> = Vec::new();
     if blank {
         let hero = hero_block(m, w, th);
         let content_h = hero.len() + dock.len() + box_rows.len();
@@ -226,8 +242,11 @@ pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
         for i in 0..trans_rows {
             if start + i < total {
                 frame.push(content[start + i].clone());
+                let owner = owners.get(start + i).copied().unwrap_or(-1);
+                row_items.push(owner);
             } else {
                 frame.push(String::new());
+                row_items.push(-1);
             }
         }
     }
@@ -317,7 +336,16 @@ pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
     } else {
         out.push_str("\x1b[?25l\x1b[?2026l");
     }
-    out_writer(out);
+    let mut row_map = vec![-1i64; h];
+    if !blank {
+        for (j, owner) in row_items.iter().enumerate().take(trans_rows) {
+            let row = header_len + j;
+            if row < h {
+                row_map[row] = *owner;
+            }
+        }
+    }
+    (out, row_map)
 }
 
 fn write_line(s: &str, w: usize, page: &str) -> String {
@@ -1143,7 +1171,7 @@ fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
     chips
 }
 
-fn transcript(m: &Model, w: usize, th: &Theme) -> Vec<String> {
+fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
     let inner = w.saturating_sub(7).max(1);
     let verb = if m.verbosity.is_empty() {
         "medium"
@@ -1151,6 +1179,7 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> Vec<String> {
         m.verbosity.as_str()
     };
     let mut lines: Vec<String> = Vec::new();
+    let mut owners: Vec<i64> = Vec::new();
     for (i, it) in m.items.iter().enumerate() {
         let spin = m.tick as usize;
         let rendered = match it.kind.as_str() {
@@ -1174,15 +1203,14 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> Vec<String> {
         if rendered.is_empty() {
             continue;
         }
-        let _ = i;
-        let shaded_reasoning = it.kind == "reasoning" && (it.expanded || verb == "high");
+        let mut item_lines: Vec<String> = Vec::new();
         if it.kind == "reasoning" {
             let mut body: Vec<String> = vec![String::new()];
             body.extend(rendered);
             body.push(String::new());
             let bg = &th.bg_think;
             for l in body {
-                lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
+                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
             }
         } else if it.kind == "tool" || it.kind == "proc" {
             let mut body: Vec<String> = vec![String::new()];
@@ -1190,22 +1218,28 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> Vec<String> {
             body.push(String::new());
             let bg = &th.bg_code;
             for l in body {
-                lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
+                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, bg, th));
             }
         } else if it.kind == "user" && it.agent.is_empty() {
-            lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
+            item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
         } else {
             for l in rendered {
-                lines.push(format!("{}  {}", th.page, l));
+                item_lines.push(format!("{}  {}", th.page, l));
             }
         }
-        let _ = shaded_reasoning;
+        for l in item_lines {
+            lines.push(l);
+            owners.push(i as i64);
+        }
+        // The gap after a card is not clickable, like the Go owner list.
         lines.push(String::new());
+        owners.push(-1);
     }
     if lines.is_empty() {
         lines.push(String::new());
+        owners.push(-1);
     }
-    lines
+    (lines, owners)
 }
 
 fn span_with_body(body: &str, w: usize, left: usize, right: usize, bg: &str, th: &Theme) -> String {
@@ -2612,6 +2646,7 @@ fn build_overlay(
                 format!("{}{}Esc{} stops a running turn (twice) or clears a notice · Ctrl+C twice quits", th.text, "", RESET),
                 format!("{}{}Ctrl+N{} new session · Ctrl+S switch session · Ctrl+G git diff & status", th.text, "", RESET),
                 format!("{}{}Ctrl+T{} activity drawer · Ctrl+E reasoning effort · Ctrl+X commands", th.text, "", RESET),
+                format!("{}{}Click{} a tool card or long thought row to expand or fold its full content", th.text, "", RESET),
                 format!("{}{}Ctrl+C{} quit · y/a/d permission keys · ↑↓ scroll · PgUp/PgDn page", th.text, "", RESET),
                 String::new(),
                 format!("{}{}{}Slash commands{}", BOLD, th.edge, th.text, RESET),
@@ -3056,7 +3091,7 @@ mod tests {
         assert!(frame.contains('\u{2588}'));
         assert!(frame.contains("S T H A R N E S S"));
         assert!(frame.contains("HARNESS"));
-        assert!(frame.contains("\x1b[48;2;70;53;49m"));
+        assert!(frame.contains("\x1b[48;2;85;81;84m"));
         assert!(frame.contains("STHARNESS"));
         assert!(frame.contains("Ask anything"));
         m.input = "hello".into();
@@ -3119,7 +3154,7 @@ mod tests {
 
     #[test]
     fn every_row_paints_the_page_background() {
-        let page = "\x1b[48;2;70;53;49m";
+        let page = "\x1b[48;2;85;81;84m";
         let line = write_line("   \x1b[38;2;1;2;3mhi\x1b[0m", 12, page);
         assert!(line.starts_with(page));
         assert!(line.contains(&format!("\x1b[0m{}", page)));
