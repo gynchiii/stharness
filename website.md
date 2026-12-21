@@ -1,6 +1,6 @@
-# Stharness website content brief (v0.6.3)
+# Stharness website content brief (v0.6.4)
 
-Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.3`).
+Source-of-truth brief for updating the Stharness website. Every metric below was measured on real local runs and every feature listed is shipped and tested in `gynchiii/stharness` (`v0.6.4`).
 
 ## 1. Core positioning
 
@@ -108,7 +108,7 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **Honest acknowledgement of OpenCode's niche**:
   - OpenCode excels if you want a broad multi-cloud provider marketplace (20+ hosted APIs), a desktop GUI app, persistent multi-language LSP servers, or editor ACP plugins. Stharness intentionally trades that surface area for speed, simplicity, auditability, and local-model token efficiency.
 
-## 5. Release timeline (`v0.2.0` to `v0.6.3`)
+## 5. Release timeline (`v0.2.0` to `v0.6.4`)
 
 - **`v0.2.0`**: 20 FPS smooth composer border animation with unified left-to-right pulses, Phase 1 prompt constraints audit (-411 tok/turn), local `searxng` provider, and stdlib `web_fetch`.
 - **`v0.3.0`**: Per-turn `/undo` snapshots under `~/.stharness`, automatic post-edit syntax diagnostics, `@file` fuzzy composer autocomplete, and MCP HTTP session-expiry auto-reconnect.
@@ -120,11 +120,12 @@ Measured live on 2026-12-19 with the ronto-harness predecessor build on macOS ar
 - **`v0.6.1`**: Pixel star emblem with a multitone half border, input cursor bar inside the text row following every keystroke, and dock notices aligned to the composer margin.
 - **`v0.6.2`**: Completion footer Tok/s restored from measured generation time and turn usage cards; click-to-expand tool cards and long thoughts via SGR mouse; NEKOPARA rebalanced around a neutral `#555154` slate base with darker panels and muted rose accents.
 - **`v0.6.3`**: Compact 11x6 pixel star, dark rose NEKOPARA/Grok-inspired TUI revamp (near-black page, slim rounded prompt box with rose chevron, flat prompt bands, muted thoughts, right-aligned `[done]` tool status), kitty/xterm-encoded Ctrl+C quit fix, and immediate idle pane-resize repaint.
+- **`v0.6.4`**: Pixel star silhouette refined into a faithful compact 11x6 five-point star with tapered shoulders, horizontal arms, tapered body and two separated bottom legs, keeping the multitone half border.
 
 ## 6. Quick install / CLI commands for website hero & docs
 
 ```sh
-# Download prebuilt static binary from GitHub Releases (v0.6.3+)
+# Download prebuilt static binary from GitHub Releases (v0.6.4+)
 # Assets: stharness_<ver>_darwin_arm64.tar.gz, darwin_amd64, linux_arm64, linux_amd64 + checksums.txt
 
 # Or build from source (Rust 1.82+, zero Node/frontend toolchain)
