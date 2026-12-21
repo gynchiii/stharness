@@ -1,14 +1,22 @@
 # Changelog
 
-All notable changes to Stharness are documented here.
-
-## Unreleased
-
-- Default daemon port moved to `127.0.0.1:7333` so Stharness runs beside
-  quecto-harness on 7331 and ronto-harness on 7332 without collisions.
- Every release has a
+All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
+
+## v0.6.9 - 2026-12-21
+
+- Default daemon port moved to `127.0.0.1:7333`, one past ronto-harness on
+  7332 and quecto-harness on 7331, so all three run side by side without
+  collisions.
+- README now shows four Retina 2x screenshots of the live TUI: home, active
+  conversation, command palette and theme preview. The PNGs are rendered from
+  the TUI's own frame output by `examples/shot.rs` and `examples/shot.swift`,
+  replacing the old mockup painter.
+- The website brief moved to the separate `stharness-website` repository, so
+  this repository keeps only code, docs and release notes.
+
+See [`docs/releases/v0.6.9.md`](docs/releases/v0.6.9.md) for the release notes.
 
 ## v0.6.8 - 2026-12-21
 
