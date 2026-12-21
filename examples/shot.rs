@@ -43,7 +43,7 @@ fn emblem(c: &mut Canvas, ox: usize, oy: usize, cell: usize) {
         for (col_i, ch) in row.chars().enumerate() {
             let rgb = match ch {
                 'G' => hex("#ea9fb7"),
-                'P' => hex("#f1e8ec"),
+                'P' => hex("#f7dbe4"),
                 'W' => hex("#e6ba78"),
                 'R' => hex("#ef7389"),
                 'T' => hex("#7faeaa"),
@@ -63,7 +63,7 @@ fn palette(c: &mut Canvas, y: usize) {
 }
 
 fn home(c: &mut Canvas) {
-    emblem(c, 334, 72, 12);
+    emblem(c, 340, 48, 8);
     c.rect(300, 180, 200, 10, hex("#f1e8ec"));
     c.rect(320, 200, 160, 8, hex("#b8abb1"));
     palette(c, 238);
@@ -73,7 +73,7 @@ fn home(c: &mut Canvas) {
 }
 
 fn chat(c: &mut Canvas) {
-    emblem(c, 30, 14, 3);
+    emblem(c, 30, 10, 2);
     c.rect(90, 24, 160, 12, hex("#f1e8ec"));
     c.rect(40, 80, 360, 26, hex("#1e1a1e"));
     c.rect(40, 120, 520, 60, hex("#161316"));

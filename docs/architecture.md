@@ -70,6 +70,8 @@ page #121012, panels #161316 to #1e1a1e, muted #756a70, edge #d98fa6, accent
 #e6ba78 accents. The layout borrows Grok's minimal dark chrome: a thin
 rounded prompt box with a rose chevron and slim pulsing border, flat prompt
 bands, muted collapsed thoughts and tool rows with right-aligned `[done]`
-status. The emblem is a compact 11x6 five-point pixel star rendered as full-block cells
-with a multitone half border; the wordmark is `S T H A R N E S S` with the
-`HARNESS` badge.
+status. The emblem is a compact 15x12 five-point pixel star drawn in 15x6
+terminal cells via half blocks for finer detail, with a multitone half border;
+the wordmark is the lowercase `stharness` alone below the star, with no badge.
+The input region has no special fill: its thin outline and rose chevron sit
+directly on the page background.
