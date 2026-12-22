@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::agent::event::{self, Publisher};
 use crate::agent::session::{Live, LiveState, Question, STATE_COMPACTING};
 use crate::agent::session::{
-    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_PREFLIGHT,
-    STATE_STOPPED, STATE_STREAMING,
+    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_LOADING,
+    STATE_PREFLIGHT, STATE_STOPPED, STATE_STREAMING,
 };
 use crate::config::config::{self, Config};
 use crate::config::Store;
@@ -709,13 +709,50 @@ impl Engine {
         if agent.url.is_empty() || agent.model.is_empty() {
             return Err("The active agent has no address or model: edit it in /agent".to_string());
         }
-        {
-            let mut sess = live.session.lock().unwrap();
-            sess.agent = agent.id.clone();
-            sess.model = agent.model.clone();
-        }
         let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
         let back: Arc<dyn Backend> = backend::make(client.clone());
+        let need_prepare = {
+            let mut sess = live.session.lock().unwrap();
+            if sess.agent != agent.id || sess.model != agent.model {
+                sess.agent = agent.id.clone();
+                sess.model = agent.model.clone();
+                sess.n_ctx = 0;
+                sess.n_ctx_source.clear();
+                sess.caps = Caps::default();
+                sess.features = Features::default();
+                sess.prepared = false;
+            }
+            !sess.prepared
+        };
+        // A router keeps a model unloaded until its first use. Preparing the
+        // model before the turn makes it answerable and reads its window and
+        // template once, so the first token does not pay for that discovery.
+        if need_prepare {
+            self.set_state(live, id, STATE_LOADING, true);
+            let cancel = live.cancel.clone();
+            let ready = match back.prepare(&agent.model, &cancel) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(if e.kind == KIND_CANCELED {
+                        "stopped".to_string()
+                    } else {
+                        e.message
+                    });
+                }
+            };
+            let mut sess = live.session.lock().unwrap();
+            if sess.agent == agent.id && sess.model == agent.model {
+                if ready.n_ctx > 0 {
+                    sess.n_ctx = ready.n_ctx;
+                    sess.n_ctx_source = ready.source.clone();
+                }
+                sess.caps = ready.caps.clone();
+                sess.features = ready.features.clone();
+                sess.prepared = true;
+            }
+            drop(sess);
+            let _ = self.save(live);
+        }
         let runner = self.runner_for(live, &cfg);
 
         // Undo snapshots reset per turn.
@@ -809,7 +846,7 @@ impl Engine {
                 seed: agent.seed,
                 top_k: agent.top_k,
                 repeat_penalty: agent.repeat_penalty,
-                caps: llm::types::Caps::known_default(),
+                caps: sess_snap.caps.clone(),
                 max_tokens: agent.max_tokens.unwrap_or(0),
                 session: id.to_string(),
                 request_id: format!("req-{}", now_ms()),
@@ -1340,10 +1377,12 @@ impl Engine {
                 slots: a.concurrency,
             })
             .collect();
+        let fallback_today = today();
+        let head_date = prompt_date(sess, &fallback_today);
         let sv = prompts::SystemVars {
             project: sess.project.clone(),
             os: std::env::consts::OS.to_string(),
-            date: today(),
+            date: head_date.clone(),
             can_ask: tool_names.iter().any(|t| t == "ask_user_question"),
             can_message: tool_names.iter().any(|t| t == "send_message"),
             can_search: tool_names.iter().any(|t| t == "web_search"),
@@ -1390,6 +1429,11 @@ impl Engine {
             }
         }
         let mut out = vec![Message::text("system", &prompts::system(&sv))];
+        // The system prompt keeps the calendar day pinned to the session head,
+        // so the prompt prefix stays byte-identical across days and the KV
+        // cache is kept. A later day is announced by a note in the message
+        // history where the day actually changed, like ronto.
+        let mut cur_date = head_date.clone();
         for e in &sess.entries {
             if !e.in_context {
                 continue;
@@ -1397,6 +1441,13 @@ impl Engine {
             match e.kind.as_str() {
                 "user" => {
                     let mut text = e.content.clone();
+                    if let Some(note) = date_change_note(&mut cur_date, &e.at) {
+                        if text.is_empty() {
+                            text = note;
+                        } else {
+                            text = format!("{}\n\n{}", note, text);
+                        }
+                    }
                     let mut parts: Vec<Part> = Vec::new();
                     for a in &e.attachments {
                         match a.kind.as_str() {
@@ -2351,7 +2402,98 @@ fn next_seq(sess: &Session) -> i64 {
 }
 
 fn today() -> String {
-    store::now_rfc3339().chars().take(10).collect()
+    local_day(&store::now_rfc3339())
+        .unwrap_or_else(|| store::now_rfc3339().chars().take(10).collect())
+}
+
+/// Calendar day in the host timezone for one stored RFC3339 timestamp.
+fn local_day(at: &str) -> Option<String> {
+    let secs = parse_at_epoch(at)?;
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let p = unsafe { libc::localtime_r(&t, &mut tm) };
+    if p.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    ))
+}
+
+fn parse_at_epoch(s: &str) -> Option<i64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    let mut epoch = days * 86400 + hh * 3600 + mm * 60 + ss;
+    let tail = &s[19..];
+    let plus = tail.strip_prefix('+').map(|r| (true, r));
+    let minus = tail.strip_prefix('-').map(|r| (false, r));
+    if let Some((positive, off)) = plus.or(minus) {
+        if let Some((oh, om)) = off.split_once(':') {
+            if let (Ok(oh), Ok(om)) = (oh.parse::<i64>(), om.parse::<i64>()) {
+                let delta = oh.abs() * 3600 + om.abs() * 60;
+                if positive {
+                    epoch -= delta;
+                } else {
+                    epoch += delta;
+                }
+            }
+        }
+    }
+    Some(epoch)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The day pinned at the head of the system prompt: the latest in-context
+/// compaction, else the session creation day, else today.
+fn prompt_date(sess: &Session, fallback: &str) -> String {
+    if let Some(e) = sess
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.kind == "compaction" && e.in_context)
+    {
+        if let Some(day) = local_day(&e.at) {
+            return day;
+        }
+    }
+    if let Some(day) = local_day(&sess.created) {
+        return day;
+    }
+    fallback.to_string()
+}
+
+/// Returns the date-change note when a message lands on a new calendar day,
+/// updating the running date so only the transition carries the note.
+fn date_change_note(cur_date: &mut String, at: &str) -> Option<String> {
+    let day = local_day(at)?;
+    if cur_date.is_empty() || day == *cur_date {
+        if cur_date.is_empty() {
+            *cur_date = day;
+        }
+        return None;
+    }
+    *cur_date = day.clone();
+    Some(prompts::date_change(&day))
 }
 
 fn mime_of(data: &[u8], name: &str) -> String {
@@ -2374,6 +2516,252 @@ fn mime_of(data: &[u8], name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_date_is_pinned_and_day_changes_become_notes() {
+        let day1_at = "2026-12-20T12:00:00Z";
+        let day2_at = "2026-12-21T12:00:00Z";
+        let day3_at = "2026-12-23T12:00:00Z";
+        let day1 = local_day(day1_at).unwrap();
+        let day2 = local_day(day2_at).unwrap();
+        let day3 = local_day(day3_at).unwrap();
+        assert_ne!(day1, day2);
+        assert_ne!(day2, day3);
+
+        let mut sess = store::Session {
+            created: day1_at.into(),
+            entries: vec![
+                Entry {
+                    kind: "user".into(),
+                    in_context: true,
+                    at: day2_at.into(),
+                    ..Default::default()
+                },
+                Entry {
+                    kind: "compaction".into(),
+                    in_context: false,
+                    at: day3_at.into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(prompt_date(&sess, "fallback"), day1);
+        // A compaction becomes the new head, pinning its own day.
+        sess.entries[1].in_context = true;
+        assert_eq!(prompt_date(&sess, "fallback"), day3);
+
+        let mut cur = day1.clone();
+        assert!(date_change_note(&mut cur, day1_at).is_none());
+        let note = date_change_note(&mut cur, day2_at).expect("new day note");
+        assert_eq!(note, prompts::date_change(&day2));
+        assert!(note.contains(&day2));
+        assert_eq!(cur, day2);
+        assert!(date_change_note(&mut cur, day2_at).is_none());
+
+        // Dates with an offset convert to the same instant as UTC.
+        assert_eq!(
+            parse_at_epoch("2026-12-21T03:00:00-03:00"),
+            parse_at_epoch("2026-12-21T06:00:00Z")
+        );
+    }
+
+    struct RecEvents(std::sync::Arc<Mutex<Vec<Value>>>);
+    impl Publisher for RecEvents {
+        fn publish(&self, _sid: &str, ev: Value) {
+            self.0.lock().unwrap().push(ev);
+        }
+    }
+
+    fn fake_model_server(
+        paths: std::sync::Arc<Mutex<Vec<String>>>,
+        bodies: std::sync::Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                paths.lock().unwrap().push(target.clone());
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..])
+                    .chars()
+                    .take(content_len)
+                    .collect::<String>();
+                if target.starts_with("/v1/chat/completions") {
+                    bodies.lock().unwrap().push(body);
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        sse
+                    );
+                } else {
+                    let props = r#"{"model_alias":"TestModel","default_generation_settings":{"n_ctx":4096},"chat_template_caps":{"supports_tool_calls":true,"supports_parallel_tool_calls":true,"supports_reasoning_effort":false,"supports_system_role":true,"supports_preserve_reasoning":true}}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        props
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[test]
+    fn first_turn_prepares_model_before_chat_and_applies_ready() {
+        let paths_seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = fake_model_server(paths_seen.clone(), bodies_seen.clone());
+        let root = std::env::temp_dir().join(format!("st-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::paths::discover_paths_in(&root);
+        paths.ensure_dirs().unwrap();
+        let store = crate::config::store::open(paths.clone()).unwrap();
+        store
+            .update(|c| {
+                c.agent_id = "agt_test".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "llamacpp".into(),
+                    model: "TestModel".into(),
+                    effort: "medium".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let store = std::sync::Arc::new(store);
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions.clone(), files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(root.to_str().unwrap()).unwrap();
+        let day1_at = "2026-12-20T12:00:00Z";
+        let day2_at = "2026-12-21T12:00:00Z";
+        let day1_label = local_day(day1_at).unwrap();
+        let day2_label = local_day(day2_at).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            let mut s = live.session.lock().unwrap();
+            s.created = day1_at.into();
+            s.updated = day1_at.into();
+            let seq = next_seq(&s);
+            s.entries.push(Entry {
+                seq,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "earlier".into(),
+                in_context: true,
+                visible: true,
+                at: day2_at.into(),
+                ..Default::default()
+            });
+        }
+        engine.send(&sess.id, "hello", &[]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.str_or("type", "") == "done")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e.str_or("type", "") == "done"));
+        let statuses: Vec<String> = evs
+            .iter()
+            .filter(|e| e.str_or("type", "") == "status")
+            .map(|e| e.str_or("status", ""))
+            .collect();
+        assert!(
+            statuses.first().map(|s| s.as_str()) == Some(STATE_LOADING),
+            "first status = {:?}",
+            statuses
+        );
+        let p = paths_seen.lock().unwrap().clone();
+        assert_eq!(p.len(), 2, "paths = {:?}", p);
+        assert_eq!(p[0], "/props", "prepare reads props before chat");
+        assert!(p[1].starts_with("/v1/chat/completions"));
+        let b = bodies_seen.lock().unwrap().clone();
+        assert!(
+            b[0].contains("\"reasoning_budget\":8192"),
+            "body = {}",
+            b[0]
+        );
+        assert!(!b[0].contains("\"reasoning_effort\""));
+        assert!(
+            b[0].contains(&format!("Today's date is {}.", day1_label)),
+            "system prompt keeps the creation day pinned: {}",
+            b[0]
+        );
+        assert!(
+            b[0].contains(&prompts::date_change(&day2_label)),
+            "a later calendar day lands as a note: {}",
+            b[0]
+        );
+        let got = engine.get(&sess.id).unwrap();
+        assert_eq!(got.n_ctx, 4096);
+        assert_eq!(got.n_ctx_source, "props");
+        assert!(got.prepared);
+        assert!(got.caps.known && got.caps.preserve_reasoning && !got.caps.reasoning_effort);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stale_todos_without_a_plan_are_cleared() {

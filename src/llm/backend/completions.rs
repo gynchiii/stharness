@@ -421,9 +421,37 @@ pub fn with_model(base: &str, path: &str, model: &str) -> String {
     format!("{}{}?model={}", base, path, Url::query_value(model))
 }
 
+/// Build a model-scoped GET that states whether the server may load the model
+/// to answer; reads pass false, Prepare passes true.
+pub fn with_model_autoload(base: &str, path: &str, model: &str, autoload: bool) -> String {
+    if model.is_empty() {
+        return format!("{}{}", base, path);
+    }
+    format!(
+        "{}{}?autoload={}&model={}",
+        base,
+        path,
+        autoload,
+        Url::query_value(model)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_url_states_autoload() {
+        let off = with_model_autoload("http://example", "/props", "Beta 30B Q5", false);
+        assert!(off.contains("autoload=false"));
+        assert!(off.contains("model=Beta+30B+Q5"));
+        let on = with_model_autoload("http://example", "/props", "Beta 30B Q5", true);
+        assert!(on.contains("autoload=true"));
+        assert_eq!(
+            with_model_autoload("http://example", "/props", "", false),
+            "http://example/props"
+        );
+    }
 
     #[test]
     fn tool_call_fragments_keep_stable_id_name_and_index() {

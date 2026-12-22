@@ -15,6 +15,16 @@ use super::hub::Emitted;
 use super::server::Server;
 
 impl Server {
+    /// Warms the active agent's probe at startup so the first state read does
+    /// not wait on the model server. With no agent selected there is nothing
+    /// to read.
+    pub fn detect(&self) {
+        let cfg = self.cfg.config();
+        if cfg.agent().is_some() {
+            let _ = self.probe_active(&cfg);
+        }
+    }
+
     /// Dispatch one /api/* route. Err carries the status and the reader message.
     pub fn route(
         &self,

@@ -10,10 +10,9 @@ const HEADER_SESSION: &str = "X-Session-Id";
 const HEADER_REQUEST_ID: &str = "X-Client-Request-Id";
 
 pub fn props(c: &Client, model: &str, cancel: &Cancel) -> Result<Props, ApiError> {
-    let mut p = llamacpp::read_props(c, model, cancel)?;
-    p.features.documents = true;
-    p.caps.reasoning_effort = true;
-    Ok(p)
+    let url = super::completions::with_model_autoload(&c.base_url, "/props", model, false);
+    let v = shared::get_json(c, "props", model, &url, cancel)?;
+    Ok(llamacpp::basalt_props_from_value(&v))
 }
 
 pub fn detect(c: &Client, cancel: &Cancel) -> Result<Info, ApiError> {
@@ -38,8 +37,7 @@ pub fn models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
 }
 
 pub fn prepare(c: &Client, model: &str, cancel: &Cancel) -> Result<Ready, ApiError> {
-    let p = props(c, model, cancel)?;
-    Ok(p.ready("props"))
+    llamacpp::prepare_with(c, model, cancel, true)
 }
 
 pub fn chat(

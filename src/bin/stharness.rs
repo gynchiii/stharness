@@ -211,6 +211,10 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
         &listen_addr,
         stharness::VERSION,
     );
+    {
+        let warm = srv.clone();
+        std::thread::spawn(move || warm.detect());
+    }
     let schedule = routines::open(&p.routines.to_string_lossy(), store.clone())?;
     {
         let sched = schedule.clone();

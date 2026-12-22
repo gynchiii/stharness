@@ -96,7 +96,8 @@ impl Url {
         }
     }
 
-    /// Percent-encode one query value.
+    /// Form-encode one query value, as Go's url.Values.Encode does: a space
+    /// becomes + and other bytes are percent-escaped.
     pub fn query_value(v: &str) -> String {
         let mut out = String::new();
         for b in v.bytes() {
@@ -104,6 +105,7 @@ impl Url {
                 b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                     out.push(b as char)
                 }
+                b' ' => out.push('+'),
                 _ => out.push_str(&format!("%{:02X}", b)),
             }
         }
