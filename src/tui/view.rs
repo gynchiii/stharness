@@ -806,8 +806,12 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
     }
     let todos = m.todos();
     let kids = m.children();
-    if !todos.is_empty() || !kids.is_empty() {
+    let cue = pending_phase_cue(m, th);
+    if !cue.is_empty() || !todos.is_empty() || !kids.is_empty() {
         let mut parts: Vec<String> = Vec::new();
+        if !cue.is_empty() {
+            parts.push(cue);
+        }
         if !todos.is_empty() {
             let done = todos
                 .iter()
@@ -983,9 +987,43 @@ fn dock_blocks(m: &Model, w: usize, th: &Theme) -> Vec<Vec<String>> {
     blocks
 }
 
+fn pending_phase_cue(m: &Model, th: &Theme) -> String {
+    let (label, col) = match m.status.as_str() {
+        "loading" => ("Loading model".to_string(), th.warn.as_str()),
+        "compacting" => ("Compacting context".to_string(), th.warn.as_str()),
+        "preflight" | "streaming" if !m.turn_live => {
+            let lbl = if m.fill > 0 {
+                format!("Processing prompt ({} tok)", fmt_tokens(m.fill))
+            } else {
+                "Processing prompt".to_string()
+            };
+            (lbl, th.accent.as_str())
+        }
+        _ => return String::new(),
+    };
+    let mut seg = format!("{}● {}{}{}{}", col, RESET, th.text, label, RESET);
+    if let Some(at) = m.phase_at {
+        let secs = at.elapsed().as_secs();
+        if secs >= 1 {
+            seg.push_str(&format!(
+                "{} · {}{}{}{}",
+                th.muted,
+                RESET,
+                th.subtle,
+                fmt_duration_ms((secs as i64) * 1000),
+                RESET
+            ));
+        }
+    }
+    seg
+}
+
 fn composer_title(m: &Model) -> String {
     if m.status == "idle" {
         return theme::BORDER_LABEL.to_string();
+    }
+    if matches!(m.status.as_str(), "streaming" | "preflight") && !m.turn_live {
+        return "PROCESSING".to_string();
     }
     border::border_label(&m.status).to_string()
 }
@@ -3907,6 +3945,35 @@ mod tests {
         let rows = dock_lines(&m, 100, 8, &m.theme);
         assert!(rows[0].starts_with("        "));
         assert!(rows[0].contains("● Press Ctrl+C again to quit"));
+    }
+
+    #[test]
+    fn pending_phase_shows_processing_before_first_token() {
+        let mut m = Model::new(100, 30, "0.6.10", "");
+        m.fill = 176_800;
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("status")),
+            ("state", crate::json::s("streaming")),
+        ]));
+        assert_eq!(composer_title(&m), "PROCESSING");
+        let cue = strip_ansi(&pending_phase_cue(&m, &m.theme));
+        assert!(cue.contains("Processing prompt"), "cue = {}", cue);
+        assert!(cue.contains("176.8K tok"), "cue = {}", cue);
+
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("delta")),
+            ("text", crate::json::s("hi")),
+        ]));
+        assert_eq!(composer_title(&m), "WRITING");
+        assert!(pending_phase_cue(&m, &m.theme).is_empty());
+
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("status")),
+            ("state", crate::json::s("loading")),
+        ]));
+        assert_eq!(composer_title(&m), "LOADING");
+        let load = strip_ansi(&pending_phase_cue(&m, &m.theme));
+        assert!(load.contains("Loading model"), "load = {}", load);
     }
 
     #[test]

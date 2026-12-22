@@ -161,6 +161,8 @@ pub struct Model {
     pub sync_updates: bool,
     pub attachments: Vec<PendingAttachment>,
     pub attach_seq: usize,
+    pub turn_live: bool,
+    pub phase_at: Option<std::time::Instant>,
 }
 
 impl Model {
@@ -293,6 +295,8 @@ impl Model {
             sync_updates: true,
             attachments: Vec::new(),
             attach_seq: 0,
+            turn_live: false,
+            phase_at: None,
         }
     }
 
@@ -581,6 +585,16 @@ impl Model {
         self.status = turn_status(&raw_state);
         let was_busy = self.busy;
         self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
+        self.turn_live = !self.streaming.is_empty() || !self.reasoning.is_empty();
+        if matches!(self.status.as_str(), "loading" | "preflight" | "compacting")
+            || (self.status == "streaming" && !self.turn_live)
+        {
+            if self.phase_at.is_none() {
+                self.phase_at = Some(std::time::Instant::now());
+            }
+        } else {
+            self.phase_at = None;
+        }
         self.fill = v.opt_int("fill").unwrap_or(0);
         self.n_ctx = v.opt_int("n_ctx").unwrap_or(0);
         self.permission = v
@@ -835,6 +849,9 @@ impl Model {
             "delta" => {
                 let text = v.str_or("text", "");
                 self.notice_err = false;
+                if !text.is_empty() {
+                    self.turn_live = true;
+                }
                 self.streaming.push_str(&text);
                 if let Some(last) = self.items.last_mut().filter(|it| it.kind == "assistant") {
                     last.content.push_str(&text);
@@ -850,6 +867,9 @@ impl Model {
             "reasoning" => {
                 let text = v.str_or("text", "");
                 self.notice_err = false;
+                if !text.is_empty() {
+                    self.turn_live = true;
+                }
                 self.reasoning.push_str(&text);
                 if let Some(last) = self.items.last_mut().filter(|it| it.kind == "reasoning") {
                     last.content.push_str(&text);
@@ -863,6 +883,7 @@ impl Model {
                 }
             }
             "tool_call" => {
+                self.turn_live = true;
                 let id = v.str_or("id", "");
                 let name = v.str_or("name", "");
                 let args = v.str_or("arguments", "");
@@ -942,8 +963,26 @@ impl Model {
                 } else {
                     v.str_or("state", "idle")
                 };
+                let prev = self.status.clone();
                 self.status = turn_status(&raw);
                 self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
+                match self.status.as_str() {
+                    "loading" | "preflight" | "compacting" => {
+                        self.turn_live = false;
+                        if prev != self.status || self.phase_at.is_none() {
+                            self.phase_at = Some(std::time::Instant::now());
+                        }
+                    }
+                    "streaming" => {
+                        if !self.turn_live && self.phase_at.is_none() {
+                            self.phase_at = Some(std::time::Instant::now());
+                        }
+                    }
+                    _ => {
+                        self.turn_live = false;
+                        self.phase_at = None;
+                    }
+                }
                 if let Some(f) = v.opt_int("fill") {
                     self.fill = f;
                 }
@@ -1029,6 +1068,8 @@ impl Model {
                 self.status = "idle".into();
                 self.answer_now = false;
                 self.stop_armed = false;
+                self.turn_live = false;
+                self.phase_at = None;
                 if self.notice_err || self.notice.as_deref() == Some("Stopping turn...") {
                     self.notice = None;
                     self.notice_err = false;

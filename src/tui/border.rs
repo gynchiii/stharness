@@ -35,6 +35,7 @@ pub fn border_rgb(th: &Theme, tick: u64, animating: bool) -> (u8, u8, u8) {
 /// The label the border carries: what the turn is doing, or STHARNESS.
 pub fn border_label(status: &str) -> &'static str {
     match status {
+        "loading" => "LOADING",
         "streaming" => "WRITING",
         "deciding" => "WAITING",
         "executing" => "CODING",
