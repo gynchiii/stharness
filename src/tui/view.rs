@@ -12,6 +12,8 @@ use crate::tui::model::{Item, Model, Overlay, TurnFooter};
 use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 
 const BOX_LEFT: usize = 2;
+const CARD_LEAD: usize = 4;
+const CARD_RIGHT_PAD: usize = 2;
 const PLACEHOLDER: &str = r#"Ask anything... "SHIP IT!!!" /commands"#;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SCRIM_PREFIX: &str = "\x1b[48;2;9;8;10m\x1b[2m\x1b[38;2;117;106;112m";
@@ -377,7 +379,11 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     }
 
     let mut out = String::new();
-    out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    if m.sync_updates {
+        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    } else {
+        out.push_str("\x1b[?25l\x1b[H");
+    }
     for i in 0..h {
         let line = write_line(&frame[i], w, &th.page);
         out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
@@ -433,9 +439,15 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     if !overlay_active && cursor_visible && has_box {
         let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
-        out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
-    } else {
+        if m.sync_updates {
+            out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
+        } else {
+            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
+        }
+    } else if m.sync_updates {
         out.push_str("\x1b[?25l\x1b[?2026l");
+    } else {
+        out.push_str("\x1b[?25l");
     }
     let mut row_map = vec![-1i64; h];
     if !blank {
@@ -1101,10 +1113,15 @@ fn composer_box(
         out.push(line(&content, (i + 1) as f64, i == 0));
     }
     let chips = pending_chips(m, th);
-    if !chips.is_empty() {
+    let chip_rows = if !chips.is_empty() {
         let content = format!("{}{}", chips.join("  "), RESET);
         out.push(line(&content, (rows.len() + 1) as f64, false));
-    }
+        1usize
+    } else {
+        0usize
+    };
+    // Breathing room between the editable input and the status chips below it.
+    out.push(line("", (rows.len() + chip_rows + 1) as f64, false));
 
     let (mode, mode_col) = if m.mode() == "PLAN" {
         ("plan", th.warn.as_str())
@@ -1161,7 +1178,7 @@ fn composer_box(
         }
     }
     let meta = format!("{}{}", meta, RESET);
-    out.push(line(&meta, (rows.len() + 2) as f64, false));
+    out.push(line(&meta, (rows.len() + chip_rows + 2) as f64, false));
     let bottom = format!(
         "{}{}{}╰{}╯{}{}{}",
         th.page,
@@ -1449,17 +1466,7 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
                 }
             } else {
                 let rail = format!("{}┊{}", th.warn, RESET);
-                for l in rendered {
-                    item_lines.push(span_with_rail(
-                        &l,
-                        w,
-                        BOX_LEFT,
-                        BOX_LEFT,
-                        &th.bg_think,
-                        &rail,
-                        th,
-                    ));
-                }
+                item_lines.extend(rail_card(&rendered, w, &th.bg_think, &rail, th));
             }
         } else if it.kind == "tool" || it.kind == "proc" {
             if verb == "low" {
@@ -1470,17 +1477,7 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
                 }
             } else {
                 let rail = format!("{}▌{}", tool_color(&it.tool_name, th), RESET);
-                for l in rendered {
-                    item_lines.push(span_with_rail(
-                        &l,
-                        w,
-                        BOX_LEFT,
-                        BOX_LEFT,
-                        &th.bg_code,
-                        &rail,
-                        th,
-                    ));
-                }
+                item_lines.extend(rail_card(&rendered, w, &th.bg_code, &rail, th));
             }
         } else if it.kind == "assistant" {
             item_lines.extend(frame_assistant_card(&rendered, w, BOX_LEFT, th));
@@ -1590,6 +1587,23 @@ fn tool_color<'a>(name: &str, th: &'a Theme) -> &'a str {
     }
 }
 
+fn rail_pad_row(w: usize, left: usize, right: usize, bg: &str, rail: &str, th: &Theme) -> String {
+    let inner = w.saturating_sub(left + right).max(1);
+    format!(
+        "{}{}{}{}{}{}{}{}{}{}",
+        th.page,
+        " ".repeat(left),
+        bg,
+        rail,
+        bg,
+        " ".repeat(inner.saturating_sub(1)),
+        RESET,
+        th.page,
+        " ".repeat(right),
+        ""
+    )
+}
+
 fn span_with_rail(
     body: &str,
     w: usize,
@@ -1600,88 +1614,66 @@ fn span_with_rail(
     th: &Theme,
 ) -> String {
     let inner = w.saturating_sub(left + right).max(1);
-    let pad_body = format!("{} {}", rail, body);
-    let clipped = clip_styled(&pad_body, inner);
+    let content_w = inner.saturating_sub(CARD_LEAD + CARD_RIGHT_PAD).max(1);
+    let clipped = clip_styled(body, content_w);
     let content = reapply_bg(&clipped, bg);
-    let pad = inner.saturating_sub(width_of(&content));
+    let pad = content_w.saturating_sub(width_of(&content)) + CARD_RIGHT_PAD;
     format!(
-        "{}{}{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}   {}{}{}{}{}{}",
         th.page,
         " ".repeat(left),
+        bg,
+        rail,
         bg,
         content,
         " ".repeat(pad),
         RESET,
         th.page,
         " ".repeat(right),
-        RESET,
         ""
     )
 }
 
-fn frame_assistant_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
-    let box_w = w.saturating_sub(2 * margin).max(8);
-    let inner = box_w.saturating_sub(2).max(1);
-    let bg = &th.bg_card;
-    let margin_s = " ".repeat(margin);
-    let mut out: Vec<String> = Vec::new();
-    for (k, l) in body.iter().enumerate() {
-        let clipped = clip_styled(l, inner);
-        let content = reapply_bg(&clipped, bg);
-        let pad = inner.saturating_sub(width_of(&content));
-        let lead = if k == 0 {
-            format!("{}◆{} ", th.accent, bg)
-        } else {
-            format!("{}▏{}{} ", th.accent, RESET, bg)
-        };
-        out.push(format!(
-            "{}{}{}{}{}{}{}{}{}",
-            th.page,
-            margin_s,
-            bg,
-            lead,
-            content,
-            " ".repeat(pad),
-            RESET,
-            th.page,
-            margin_s
-        ));
+fn rail_card(body: &[String], w: usize, bg: &str, rail: &str, th: &Theme) -> Vec<String> {
+    let mut out = vec![rail_pad_row(w, BOX_LEFT, BOX_LEFT, bg, rail, th)];
+    for l in body {
+        out.push(span_with_rail(l, w, BOX_LEFT, BOX_LEFT, bg, rail, th));
     }
+    out.push(rail_pad_row(w, BOX_LEFT, BOX_LEFT, bg, rail, th));
     out
+}
+
+fn frame_message_card(
+    body: &[String],
+    w: usize,
+    margin: usize,
+    bg: &str,
+    head_rail: &str,
+    cont_rail: &str,
+    th: &Theme,
+) -> Vec<String> {
+    let mut out = vec![rail_pad_row(w, margin, margin, bg, cont_rail, th)];
+    for (k, l) in body.iter().enumerate() {
+        let rail = if k == 0 { head_rail } else { cont_rail };
+        out.push(span_with_rail(l, w, margin, margin, bg, rail, th));
+    }
+    out.push(rail_pad_row(w, margin, margin, bg, cont_rail, th));
+    out
+}
+
+fn frame_assistant_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
+    let head = format!("{}◆{}", th.accent, RESET);
+    let cont = format!("{}▏{}", th.accent, RESET);
+    frame_message_card(body, w, margin, &th.bg_card, &head, &cont, th)
 }
 
 fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
-    let box_w = w.saturating_sub(2 * margin).max(8);
-    let inner = box_w.saturating_sub(2).max(1);
-    let bg = &th.bg_user;
-    let margin_s = " ".repeat(margin);
-    let mut out: Vec<String> = Vec::new();
-    for (k, l) in body.iter().enumerate() {
-        let clipped = clip_styled(l, inner);
-        let content = reapply_bg(&clipped, bg);
-        let pad = inner.saturating_sub(width_of(&content));
-        let lead = if k == 0 {
-            format!("{}❯{} ", th.accent, bg)
-        } else {
-            format!("{}▌{}{} ", th.edge, RESET, bg)
-        };
-        out.push(format!(
-            "{}{}{}{}{}{}{}{}{}",
-            th.page,
-            margin_s,
-            bg,
-            lead,
-            content,
-            " ".repeat(pad),
-            RESET,
-            th.page,
-            margin_s
-        ));
-    }
-    out
+    let head = format!("{}❯{}", th.accent, RESET);
+    let cont = format!("{}▌{}", th.edge, RESET);
+    frame_message_card(body, w, margin, &th.bg_user, &head, &cont, th)
 }
 
-fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
+fn render_user(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !it.agent.is_empty() {
         let body = {
@@ -1705,7 +1697,7 @@ fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
             }
         }
     } else {
-        let mut body = wrap_text(&it.content, w.saturating_sub(6).max(4));
+        let mut body = wrap_text(&it.content, inner.saturating_sub(3).max(4));
         if body.is_empty() {
             body.push(String::new());
         }
@@ -1770,7 +1762,7 @@ fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
 }
 
 fn render_assistant(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
-    let mut out = markdown::render(&it.content, inner.saturating_sub(2).max(8), th);
+    let mut out = markdown::render(&it.content, inner.saturating_sub(3).max(8), th);
     if let Some(f) = &it.footer {
         if let Some(line) = render_turn_footer(f, th) {
             out.push(String::new());
@@ -1811,9 +1803,14 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
 }
 
 fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) -> Vec<String> {
-    let full = wrap_text(&it.content, w.saturating_sub(5).max(8));
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let full = wrap_text(&it.content, content_w.saturating_sub(4).max(8));
     if verb == "low" && !it.expanded {
-        let preview = clip_plain(&one_line(&it.content), w.saturating_sub(24).max(12));
+        let preview = clip_plain(&one_line(&it.content), w.saturating_sub(19).max(12));
         return vec![format!(
             "{}✦{} {}{}Thought{} · {}{}{}",
             th.warn, RESET, BOLD, th.warn, RESET, th.subtle, preview, RESET
@@ -1837,12 +1834,16 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
         }
         return out;
     }
-    let preview = clip_plain(&one_line(&it.content), w.saturating_sub(28).max(10));
     let meta = if full.len() > 1 {
         format!("{} ({} lines){}", th.muted, full.len(), RESET)
     } else {
         String::new()
     };
+    let fixed = if full.len() > 1 { 23 } else { 12 };
+    let preview = clip_plain(
+        &one_line(&it.content),
+        content_w.saturating_sub(fixed).max(10),
+    );
     vec![format!(
         "{}▸{} {}{}Thought{}{}{} · {}{}{}",
         th.warn, RESET, BOLD, th.warn, RESET, meta, RESET, th.subtle, preview, RESET
@@ -1877,8 +1878,14 @@ fn render_tool(
     if verb == "low" && state_label == "done" {
         right.clear();
     }
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let text_w = content_w.saturating_sub(4).max(4);
     let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
-    let avail = w.saturating_sub(6).max(1);
+    let avail = content_w.max(1);
     let rw = width_of(&right);
     // Reserve the icon, its space, the gap and the whole status badge first.
     // The right side used to overflow by one cell and the frame clipped ']'.
@@ -1929,7 +1936,7 @@ fn render_tool(
                     "{}  │ {}{}",
                     th.muted,
                     RESET,
-                    style_diff_line(l, w.saturating_sub(5).max(4), th)
+                    style_diff_line(l, text_w, th)
                 ));
             } else {
                 out.push(format!(
@@ -1937,7 +1944,7 @@ fn render_tool(
                     th.muted,
                     RESET,
                     th.subtle,
-                    clip_plain(&sanitize_text(l), w.saturating_sub(5).max(4)),
+                    clip_plain(&sanitize_text(l), text_w),
                     RESET
                 ));
             }
@@ -3081,20 +3088,18 @@ fn build_overlay(
             Some((b, t, l, true))
         }
         Overlay::Sessions { index } => {
+            // Show only the (clipped) conversation title; internal session ids
+            // and timestamps were noisy in the session picker.
             let lines: Vec<String> = m
                 .sessions
                 .iter()
                 .map(|x| {
-                    format!(
-                        "{} {} {}",
-                        x.str_or("id", ""),
-                        if x.str_or("title", "").is_empty() {
-                            "untitled".into()
-                        } else {
-                            x.str_or("title", "")
-                        },
-                        x.str_or("updated", "")
-                    )
+                    let title = x.str_or("title", "");
+                    if title.is_empty() {
+                        "untitled".into()
+                    } else {
+                        title
+                    }
                 })
                 .collect();
             let lines = if lines.is_empty() {
@@ -3623,7 +3628,10 @@ mod tests {
         });
         let chat = frame_text(&m);
         let plain = strip_ansi(&chat);
-        assert!(plain.contains("❯ ship it"));
+        assert!(
+            plain.contains("❯   ship it"),
+            "user card has horizontal padding"
+        );
         assert!(plain.contains("[done]"));
         assert!(plain.contains("echo hi"));
         assert!(plain.contains("╭"));
@@ -4034,7 +4042,11 @@ mod tests {
                     ..Default::default()
                 });
                 let (lines, _) = transcript(&m, width, &m.theme);
-                let hit = strip_ansi(&lines[0]);
+                let hit = lines
+                    .iter()
+                    .map(|l| strip_ansi(l))
+                    .find(|l| l.contains('$'))
+                    .unwrap_or_default();
                 assert!(
                     hit.trim_end().ends_with(want),
                     "width {} missing {} badge in {:?}",
@@ -4138,5 +4150,116 @@ mod tests {
                 || frame[frame.find(&bar_col).unwrap()..].contains("│"),
             "scrollbar cell painted after cursor move"
         );
+    }
+
+    #[test]
+    fn transcript_cards_pad_content_on_both_axes() {
+        let mut m = Model::new(100, 34, "0.6.9", "");
+        m.session_id = "s1".into();
+        m.verbosity = "medium".into();
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "ship it".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: "thinking".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "final".into(),
+            ..Default::default()
+        });
+        let (lines, _) = transcript(&m, 100, &m.theme);
+        let plains: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        let user = plains.iter().position(|l| l.contains("ship it")).unwrap();
+        assert!(lines[user - 1].contains(&m.theme.bg_user));
+        assert!(lines[user + 1].contains(&m.theme.bg_user));
+        assert!(!plains[user - 1].contains("ship it"));
+        assert!(plains[user].contains("❯   ship it"), "{:?}", plains[user]);
+        let thought = plains.iter().position(|l| l.contains("Thought")).unwrap();
+        assert!(lines[thought - 1].contains(&m.theme.bg_think));
+        assert!(lines[thought + 1].contains(&m.theme.bg_think));
+        assert!(
+            plains[thought].contains("┊   ▸ Thought"),
+            "{:?}",
+            plains[thought]
+        );
+        let tool = plains.iter().position(|l| l.contains("echo hi")).unwrap();
+        assert!(lines[tool - 1].contains(&m.theme.bg_code));
+        assert!(lines[tool + 1].contains(&m.theme.bg_code));
+        assert!(plains[tool].contains("▌   ✓ $"), "{:?}", plains[tool]);
+        let assistant = plains.iter().position(|l| l.contains("final")).unwrap();
+        assert!(lines[assistant - 1].contains(&m.theme.bg_card));
+        assert!(lines[assistant + 1].contains(&m.theme.bg_card));
+        assert!(
+            plains[assistant].contains("◆   ") && plains[assistant].contains("final"),
+            "{:?}",
+            plains[assistant]
+        );
+    }
+
+    #[test]
+    fn sessions_overlay_shows_only_the_conversation_title() {
+        let mut m = Model::new(100, 30, "0.6.9", "");
+        m.sessions.push(
+            json::parse(
+                r#"{"id":"s_deadbeef","title":"Fix modal backdrop","updated":"2026-12-22T00:00:00Z"}"#,
+            )
+            .unwrap(),
+        );
+        m.overlay = Overlay::Sessions { index: 0 };
+        let plain = strip_ansi(&frame_text(&m));
+        assert!(plain.contains("Fix modal backdrop"), "{:?}", plain);
+        assert!(!plain.contains("s_deadbeef"), "session id hidden");
+        assert!(!plain.contains("2026-12-22"), "timestamp hidden");
+    }
+
+    #[test]
+    fn composer_has_a_row_between_input_and_status_chips() {
+        let m = Model::new(100, 30, "0.6.9", "");
+        let (rows, _, _, _) = composer_box(&m, 100, 30, &m.theme, BOX_LEFT, false);
+        let plains: Vec<String> = rows.iter().map(|l| strip_ansi(l)).collect();
+        let input = plains
+            .iter()
+            .position(|l| l.contains("Ask anything"))
+            .unwrap();
+        let meta = plains.iter().position(|l| l.contains("execute")).unwrap();
+        assert!(
+            meta >= input + 2,
+            "status chips need space below the input: {:?}",
+            plains
+        );
+        let gap = plains[input + 1]
+            .trim_matches(|c| c == ' ' || c == '│')
+            .to_string();
+        assert!(gap.is_empty(), "spacer row should be empty: {:?}", gap);
+    }
+
+    #[test]
+    fn synchronized_updates_are_optional_for_tmux() {
+        let mut m = Model::new(100, 30, "0.6.9", "");
+        assert!(m.sync_updates);
+        let on = frame_text(&m);
+        assert!(on.contains("\x1b[?2026h"));
+        assert!(on.contains("\x1b[?2026l"));
+        m.sync_updates = false;
+        let off = frame_text(&m);
+        assert!(!off.contains("2026"), "no nested sync mode under tmux");
+        assert!(off.contains("\x1b[?25h"));
     }
 }

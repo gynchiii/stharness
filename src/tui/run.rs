@@ -70,6 +70,10 @@ pub fn run(opt: Options) -> Result<(), String> {
     let guard = ScreenGuard::enter()?;
     let (w, h) = crate::term::size(1, 80, 24);
     let mut m = Model::new(w, h, &opt.version, &opt.home_dir);
+    // tmux already wraps client redraws in DEC 2026 on terminals that support
+    // it; nested per-frame sync updates make tmux repaint whole lines and
+    // flash when switching panes or sessions.
+    m.sync_updates = std::env::var_os("TMUX").is_none();
     if !opt.project.is_empty() {
         m.project = opt.project.clone();
     }
@@ -2497,7 +2501,8 @@ mod tests {
         }
         assert_eq!(m.input_sel(), Some((1, 4)));
         let frame = view::frame_text(&m);
-        assert!(frame.contains("\x1b[7m"));
+        assert!(!frame.contains("\x1b[7m"));
+        assert!(frame.contains(&format!("{}bcd", m.theme.edge)));
         handle_key(&c, &mut m, Key::named("backspace"), &mut quit);
         assert_eq!(m.input, "aef");
         assert_eq!(m.cursor, 1);
@@ -2539,7 +2544,8 @@ mod tests {
         handle_key(&c, &mut m, drag, &mut false);
         assert_eq!(m.input_sel(), Some((6, 11)));
         let frame = view::frame_text(&m);
-        assert!(frame.contains("\x1b[7m"));
+        assert!(!frame.contains("\x1b[7m"));
+        assert!(frame.contains(&format!("{}world", m.theme.edge)));
         let mut release = Key::named("mouse");
         release.x = text_x + 11;
         release.y = text_y;

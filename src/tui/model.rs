@@ -158,6 +158,7 @@ pub struct Model {
     pub total_rows: usize,
     pub box_top: usize,
     pub box_rows: usize,
+    pub sync_updates: bool,
     pub attachments: Vec<PendingAttachment>,
     pub attach_seq: usize,
 }
@@ -289,6 +290,7 @@ impl Model {
             total_rows: 0,
             box_top: 0,
             box_rows: 0,
+            sync_updates: true,
             attachments: Vec::new(),
             attach_seq: 0,
         }

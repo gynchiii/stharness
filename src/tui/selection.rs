@@ -234,24 +234,21 @@ pub fn style_input_selection(
         return format!("{}{}{}", th.text, text, RESET);
     }
     let mut out = String::new();
+    out.push_str(&th.text);
     let mut in_sel = false;
     for (i, ch) in text.chars().enumerate() {
         let at = line_start + i;
         let want = at >= lo && at < hi;
         if want && !in_sel {
-            out.push_str("\x1b[7m");
+            // Recolor only the selected letters; no reverse-video pink bar.
             out.push_str(&th.edge);
             in_sel = true;
         } else if !want && in_sel {
-            out.push_str("\x1b[27m");
             out.push_str(RESET);
             out.push_str(&th.text);
             in_sel = false;
         }
         out.push(ch);
-    }
-    if in_sel {
-        out.push_str("\x1b[27m");
     }
     out.push_str(RESET);
     out
@@ -335,11 +332,12 @@ mod tests {
     fn input_selection_styles_only_the_selected_span() {
         let th = theme::builtin_themes().remove(0);
         let styled = style_input_selection("abcdef", 0, 1, 4, &th);
-        assert!(styled.contains("\x1b[7m"));
+        assert!(!styled.contains("\x1b[7m"), "no reverse-video pink bar");
         assert!(styled.contains("bcd"));
-        let lo = styled.find("\x1b[7m").unwrap();
-        let hi = styled.find("\x1b[27m").unwrap();
-        assert!(lo < hi);
+        let start = styled.find(&th.edge).expect("selected span uses edge fg");
+        let span = &styled[start..];
+        assert!(span.starts_with(&format!("{}bcd", th.edge)));
+        assert!(!span[..span.find(RESET).unwrap()].contains("\x1b[48;"));
     }
 
     #[test]
