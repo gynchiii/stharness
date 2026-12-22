@@ -4,6 +4,24 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.10 - 2026-12-22
+
+- Cross-project KV prefix caching: per-project working directory, `AGENTS.md`
+  rules and session memory moved out of the system message into the first user
+  or compaction message, keeping the system + tools prefix byte-identical
+  across projects and sessions (~98% KV hit on a fresh session in a new folder).
+- Daily prompt date pinned to the session head with midnight date-change notes,
+  model preparation before first-turn streaming and warm daemon probe.
+- TUI cold start to first frame cut from 104.4 ms to 11.79 ms by polling the
+  listening socket in `http::serve` with `libc::poll` and painting pending
+  dirty frames without waiting 25 ms on the keyboard channel.
+- Full TUI polish pass: persistent input history, atomic file/image attachment
+  badges, CRLF paste handling, gitignored `@` mentions, card padding, calmer
+  surfaces, modal dimming, scrollbar and jump badge, wheel coalescing, cleaner
+  session titles, tmux synchronized-update fix and stale todo cleanup.
+
+See [`docs/releases/v0.6.10.md`](docs/releases/v0.6.10.md) for the release notes.
+
 ## v0.6.9 - 2026-12-21
 
 - Default daemon port moved to `127.0.0.1:7333`, one past ronto-harness on
