@@ -14,6 +14,7 @@ const BOX_LEFT: usize = 2;
 const PLACEHOLDER: &str = r#"Ask anything... "SHIP IT!!!" /commands"#;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SCRIM_PREFIX: &str = "\x1b[48;2;9;8;10m\x1b[2m\x1b[38;2;117;106;112m";
+const SHADOW_BG: &str = "\x1b[48;2;2;2;4m";
 
 /// Visible width of a styled string, ignoring ANSI escapes.
 pub fn width_of(s: &str) -> usize {
@@ -223,7 +224,8 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
 
     let dock = dock_lines(m, w, left, th);
     let card = m.permission.is_some() || m.question.is_some();
-    let (box_rows, cursor_row, cursor_col, cursor_visible) = composer_box(m, w, h, th, left, card);
+    let (mut box_rows, cursor_row, cursor_col, cursor_visible) =
+        composer_box(m, w, h, th, left, card);
     let mut meta = FrameMeta {
         box_rows: box_rows.len(),
         ..Default::default()
@@ -245,6 +247,9 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
 
     let mut frame: Vec<String> = Vec::new();
     let mut row_items: Vec<i64> = Vec::new();
+    let mut view_start = 0usize;
+    let mut view_total = 0usize;
+    let mut view_max_start = 0usize;
     if blank {
         let hero = hero_block(m, w, th);
         let content_h = hero.len() + dock.len() + box_rows.len();
@@ -258,6 +263,9 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let total = content.len();
         let max_start = total.saturating_sub(trans_rows);
         let start = max_start.saturating_sub(m.scroll).min(max_start);
+        view_start = start;
+        view_total = total;
+        view_max_start = max_start;
         meta.header_rows = header_len;
         meta.view_rows = trans_rows;
         meta.total_rows = total;
@@ -283,6 +291,10 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         }
     }
     frame.extend(dock);
+    if !blank && !box_rows.is_empty() && view_total > trans_rows && view_start < view_max_start {
+        let below = view_total - trans_rows - view_start;
+        box_rows[0] = patch_scroll_badge(&box_rows[0], below, w, left, th);
+    }
     let box_top = frame.len();
     meta.box_top = box_top + 1;
     let has_box = !box_rows.is_empty();
@@ -305,9 +317,14 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
 
     let mut overlay_active = false;
     let mut live_preview = false;
+    let mut shadow: Option<(usize, usize, usize, usize)> = None;
     if let Some((box_lines, top, oleft, lp)) = build_overlay(m, w, h, th) {
         overlay_active = true;
         live_preview = lp;
+        let box_w = box_lines.first().map(|l| width_of(l)).unwrap_or(0);
+        if box_w > 0 {
+            shadow = Some((top, oleft, box_w, box_lines.len()));
+        }
         let mut next = vec![String::new(); h];
         for row in 0..h {
             let base = frame.get(row).cloned().unwrap_or_default();
@@ -362,6 +379,54 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let line = write_line(&frame[i], w, &th.page);
         out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
     }
+    if !overlay_active && !blank && view_total > trans_rows {
+        let (thumb_top, thumb_bot) = scroll_thumb(view_start, trans_rows, view_total);
+        for row_idx in 0..trans_rows {
+            let frame_row = header_len + row_idx;
+            if frame_row >= h {
+                break;
+            }
+            let bar = if row_idx >= thumb_top && row_idx < thumb_bot {
+                format!("{}{}{}", th.ok, "┃", RESET)
+            } else {
+                format!("{}{}{}", th.muted, "│", RESET)
+            };
+            out.push_str(&format!("\x1b[{};{}H{}{}", frame_row + 1, w, th.page, bar));
+        }
+    }
+    if let Some((top, oleft, box_w, box_h)) = shadow {
+        // Drop shadow on the right and bottom edges of the modal gives the
+        // window depth over the dimmed backdrop without a full screen box.
+        for i in 1..box_h {
+            let row = top + i + 1;
+            if row < 1 || row > h {
+                continue;
+            }
+            if oleft + box_w + 1 <= w {
+                let sw = 2usize.min(w.saturating_sub(oleft + box_w));
+                out.push_str(&format!(
+                    "\x1b[{};{}H{}{}{}",
+                    row,
+                    oleft + box_w + 1,
+                    SHADOW_BG,
+                    " ".repeat(sw),
+                    RESET
+                ));
+            }
+        }
+        let bot_row = top + box_h + 1;
+        if bot_row >= 1 && bot_row <= h && oleft + 3 <= w {
+            let sw = box_w.min(w.saturating_sub(oleft + 2));
+            out.push_str(&format!(
+                "\x1b[{};{}H{}{}{}",
+                bot_row,
+                oleft + 3,
+                SHADOW_BG,
+                " ".repeat(sw),
+                RESET
+            ));
+        }
+    }
     if !overlay_active && cursor_visible && has_box {
         let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
@@ -379,6 +444,40 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         }
     }
     (out, row_map, meta)
+}
+
+pub fn scroll_thumb(start: usize, view: usize, total: usize) -> (usize, usize) {
+    if total <= view || view == 0 {
+        return (0, 0);
+    }
+    let size = ((view * view) / total).max(1);
+    let max_start = total - view;
+    let top = if max_start > 0 {
+        (start * (view - size)) / max_start
+    } else {
+        0
+    };
+    (top, top + size)
+}
+
+fn patch_scroll_badge(_existing: &str, below: usize, w: usize, left: usize, th: &Theme) -> String {
+    let badge = format!(" ↓ {} lines · End ", below);
+    let badge_w = badge.chars().count();
+    let dashes = w.saturating_sub(2 * left + badge_w).max(1);
+    let gap = format!("{}{}", th.page, " ".repeat(left));
+    format!(
+        "{}{}{}{}{}{}{}{}{}{}",
+        th.page,
+        " ".repeat(left),
+        th.bg_user,
+        th.ok,
+        "╴".repeat(dashes),
+        BOLD,
+        badge,
+        BOLD_OFF,
+        RESET,
+        gap
+    )
 }
 
 fn write_line(s: &str, w: usize, page: &str) -> String {
@@ -1293,15 +1392,26 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
                     item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
                 }
             } else {
-                // Collapsed thoughts read as a single Grok-like muted line.
+                // Collapsed thoughts keep their own tinted rail so they never
+                // read like assistant prose or a tool row.
                 for l in rendered {
-                    item_lines.push(format!("{}  {}", th.page, l));
+                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
                 }
             }
         } else if it.kind == "tool" || it.kind == "proc" {
-            for l in rendered {
-                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_code, th));
+            if verb == "low" {
+                // Low verbosity keeps tools as one muted line instead of a dark
+                // card per call, so the transcript stays calmer, not busier.
+                for l in rendered {
+                    item_lines.push(format!("{}  {}", th.page, l));
+                }
+            } else {
+                for l in rendered {
+                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_code, th));
+                }
             }
+        } else if it.kind == "assistant" {
+            item_lines.extend(frame_assistant_card(&rendered, w, BOX_LEFT, th));
         } else if it.kind == "user" && it.agent.is_empty() {
             item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
         } else {
@@ -1343,6 +1453,37 @@ fn span_with_body(body: &str, w: usize, left: usize, right: usize, bg: &str, th:
         RESET,
         ""
     )
+}
+
+fn frame_assistant_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
+    let box_w = w.saturating_sub(2 * margin).max(8);
+    let inner = box_w.saturating_sub(2).max(1);
+    let bg = &th.bg_card;
+    let margin_s = " ".repeat(margin);
+    let mut out: Vec<String> = Vec::new();
+    for (k, l) in body.iter().enumerate() {
+        let clipped = clip_styled(l, inner);
+        let content = reapply_bg(&clipped, bg);
+        let pad = inner.saturating_sub(width_of(&content));
+        let lead = if k == 0 {
+            format!("{}◆{} ", th.accent, bg)
+        } else {
+            format!("{}  ", bg)
+        };
+        out.push(format!(
+            "{}{}{}{}{}{}{}{}{}",
+            th.page,
+            margin_s,
+            bg,
+            lead,
+            content,
+            " ".repeat(pad),
+            RESET,
+            th.page,
+            margin_s
+        ));
+    }
+    out
 }
 
 fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
@@ -3371,6 +3512,53 @@ mod tests {
         assert!(frame.contains("New session"));
         assert!(frame.contains("ctrl+n"));
         assert!(frame.contains("Model & agent"));
+        assert!(
+            frame.contains(SHADOW_BG),
+            "modal draws a right/bottom drop shadow"
+        );
+    }
+
+    #[test]
+    fn assistant_card_low_verbosity_and_reasoning_tints_differ() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "Final answer line one\nFinal answer line two".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: "thinking hard".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let medium = frame_text(&m);
+        assert!(medium.contains("◆"), "assistant card gets an accent marker");
+        assert!(medium.contains(&m.theme.bg_card), "assistant body tinted");
+        assert!(medium.contains(&m.theme.bg_think), "reasoning tinted");
+        assert!(
+            medium.contains(&m.theme.bg_code),
+            "tool card tinted at medium"
+        );
+        m.verbosity = "low".into();
+        let low = frame_text(&m);
+        assert!(low.contains("◆"));
+        assert!(
+            !low.contains(&m.theme.bg_code),
+            "low verbosity tools stay flat"
+        );
+        assert!(low.contains("echo hi") && low.contains("[done]"));
     }
 
     #[test]
@@ -3546,5 +3734,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scroll_thumb_tracks_start_and_has_one_row_minimum() {
+        assert_eq!(scroll_thumb(0, 10, 10), (0, 0));
+        assert_eq!(scroll_thumb(0, 0, 50), (0, 0));
+        assert_eq!(scroll_thumb(0, 10, 100), (0, 1));
+        assert_eq!(scroll_thumb(45, 10, 100), (4, 5));
+        assert_eq!(scroll_thumb(90, 10, 100), (9, 10));
+        assert_eq!(scroll_thumb(5, 10, 30), (1, 4));
+    }
+
+    #[test]
+    fn transcript_scrollbar_and_jump_badge_render_when_scrolled_up() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.session_id = "s1".into();
+        for i in 0..60 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let frame = frame_text(&m);
+        assert!(frame.contains("┃"), "thumb drawn at bottom");
+        assert!(frame.contains("│"), "track drawn");
+        assert!(!frame.contains("lines · End"), "no jump badge at bottom");
+        m.scroll = 7;
+        let frame = frame_text(&m);
+        assert!(frame.contains("┃"), "thumb drawn scrolled up");
+        assert!(frame.contains("↓ 7 lines · End"), "jump badge on composer");
+        let bar_col = format!(";80H{}", m.theme.page);
+        assert!(
+            frame.contains(&bar_col),
+            "scrollbar painted in rightmost column"
+        );
+        assert!(
+            frame[frame.find(&bar_col).unwrap()..].contains("┃")
+                || frame[frame.find(&bar_col).unwrap()..].contains("│"),
+            "scrollbar cell painted after cursor move"
+        );
     }
 }

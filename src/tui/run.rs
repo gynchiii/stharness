@@ -117,16 +117,17 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut quit = false;
 
     while !quit {
-        match key_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(k) => {
-                handle_key(&c, &mut m, k, &mut quit);
+        if let Ok(first) = key_rx.recv_timeout(Duration::from_millis(25)) {
+            let mut batch = vec![first];
+            while batch.len() < 256 {
+                match key_rx.try_recv() {
+                    Ok(k) => batch.push(k),
+                    Err(_) => break,
+                }
+            }
+            if process_keys(&c, &mut m, &batch, &mut quit) {
                 dirty = true;
             }
-            Err(_) => {}
-        }
-        while let Ok(k) = key_rx.try_recv() {
-            handle_key(&c, &mut m, k, &mut quit);
-            dirty = true;
         }
         // Messages, tool calls and tool results update rows in place from
         // their SSE frames. Only these rare events need a canonical snapshot;
@@ -157,9 +158,12 @@ pub fn run(opt: Options) -> Result<(), String> {
                 dirty = true;
             }
         }
-        if last_clock.elapsed() > Duration::from_millis(50) || dirty {
-            last_clock = Instant::now();
-            m.tick = m.tick.wrapping_add(1);
+        let tick_due = last_clock.elapsed() >= Duration::from_millis(50);
+        if tick_due || dirty {
+            if tick_due {
+                last_clock = Instant::now();
+                m.tick = m.tick.wrapping_add(1);
+            }
             let (nw, nh) = crate::term::size(1, m.width, m.height);
             if apply_terminal_size(&mut m, nw, nh) {
                 // A pane resize while idle must repaint right away, otherwise
@@ -447,10 +451,10 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                     InputMove::AtTop => {
                         if m.hist_idx >= 0 || m.input.is_empty() || input_cursor_row(m) == 0 {
                             if !m.recall_history(-1) {
-                                m.scroll = m.scroll.saturating_add(1);
+                                scroll_by(m, 1);
                             }
                         } else {
-                            m.scroll = m.scroll.saturating_add(1);
+                            scroll_by(m, 1);
                         }
                     }
                     InputMove::AtBottom => {}
@@ -475,15 +479,15 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                 }
                 if !handled {
                     if m.scroll > 0 {
-                        m.scroll = m.scroll.saturating_sub(1);
+                        scroll_by(m, -1);
                     } else if m.question.is_none() {
                         open_default_drawer(m);
                     }
                 }
             }
         }
-        "pageup" => m.scroll = m.scroll.saturating_add(12),
-        "pagedown" => m.scroll = m.scroll.saturating_sub(12),
+        "pageup" => scroll_by(m, 12),
+        "pagedown" => scroll_by(m, -12),
         "left" => {
             m.hist_idx = -1;
             if let Some((lo, _)) = m.input_sel() {
@@ -511,11 +515,8 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             m.hist_idx = -1;
         }
         "wheel" => {
-            if k.button == 64 {
-                m.scroll = m.scroll.saturating_add(3);
-            } else {
-                m.scroll = m.scroll.saturating_sub(3);
-            }
+            let delta = if k.button == 64 { 2 } else { -2 };
+            scroll_by(m, delta);
         }
         "mouse" => handle_mouse(c, m, &k),
         "paste" => m.insert(&k.paste),
@@ -1915,6 +1916,73 @@ fn lines_len(over: &Overlay, fallback: usize) -> usize {
     }
 }
 
+fn is_wheel(k: &Key) -> bool {
+    k.name == "wheel" && k.down && (k.button == 64 || k.button == 65)
+}
+
+fn wheel_step(k: &Key) -> i32 {
+    if k.button == 64 {
+        1
+    } else {
+        -1
+    }
+}
+
+fn scroll_max(m: &Model) -> Option<usize> {
+    if m.view_rows == 0 {
+        None
+    } else {
+        Some(m.total_rows.saturating_sub(m.view_rows))
+    }
+}
+
+fn scroll_by(m: &mut Model, delta: i32) {
+    if let Some(max) = scroll_max(m) {
+        let cur = m.scroll.min(max) as i32;
+        m.scroll = (cur + delta).clamp(0, max as i32) as usize;
+    } else if delta >= 0 {
+        m.scroll = m.scroll.saturating_add(delta as usize);
+    } else {
+        m.scroll = m.scroll.saturating_sub((-delta) as usize);
+    }
+}
+
+/// Applies a batch of terminal keys, coalescing trackpad wheel bursts so one
+/// frame moves a bounded number of rows and never overshoots the scroll ends.
+fn process_keys(c: &Client, m: &mut Model, batch: &[Key], quit: &mut bool) -> bool {
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < batch.len() {
+        if is_wheel(&batch[i]) && matches!(m.overlay, Overlay::None) {
+            let mut delta = 0i32;
+            let mut ticks = 0i32;
+            while i < batch.len() && is_wheel(&batch[i]) {
+                delta += wheel_step(&batch[i]);
+                ticks += 1;
+                i += 1;
+            }
+            if delta == 0 {
+                continue;
+            }
+            let step = if ticks == 1 { delta * 2 } else { delta };
+            let step = step.clamp(-10, 10);
+            let before = m.scroll;
+            scroll_by(m, step);
+            if m.scroll != before {
+                changed = true;
+            }
+            continue;
+        }
+        handle_key(c, m, batch[i].clone(), quit);
+        changed = true;
+        i += 1;
+        if *quit {
+            break;
+        }
+    }
+    changed
+}
+
 fn drawer_is_active(v: &Value) -> bool {
     let st = v.str_or("state", "");
     st != "" && st != "idle" && st != "stopped" && st != "failed"
@@ -2593,5 +2661,55 @@ mod tests {
         assert!(m.input.is_empty());
         assert_eq!(m.notice.as_deref(), Some("Stopping turn..."));
         assert!(!m.stop_armed);
+    }
+
+    fn wheel(button: i32) -> Key {
+        Key {
+            name: "wheel".into(),
+            button,
+            down: true,
+            ..Key::named("wheel")
+        }
+    }
+
+    #[test]
+    fn wheel_bursts_are_coalesced_and_clamped_at_ends() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.total_rows = 100;
+        m.view_rows = 10;
+        m.scroll = 1;
+        let mut quit = false;
+        let burst: Vec<Key> = (0..20).map(|_| wheel(64)).collect();
+        assert!(process_keys(&c, &mut m, &burst, &mut quit));
+        assert_eq!(m.scroll, 11, "burst capped at ten rows per tick");
+        assert!(process_keys(&c, &mut m, &[wheel(65)], &mut quit));
+        assert_eq!(m.scroll, 9, "single notch moves two rows");
+        m.scroll = 90;
+        assert!(
+            !process_keys(&c, &mut m, &[wheel(64)], &mut quit),
+            "top clamp"
+        );
+        assert_eq!(m.scroll, 90);
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        assert_eq!(m.scroll, 66);
+        m.scroll = 0;
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        assert_eq!(m.scroll, 0);
+    }
+
+    #[test]
+    fn single_wheel_notch_moves_two_rows() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.total_rows = 100;
+        m.view_rows = 10;
+        let mut quit = false;
+        assert!(process_keys(&c, &mut m, &[wheel(64)], &mut quit));
+        assert_eq!(m.scroll, 2);
+        assert!(process_keys(&c, &mut m, &[wheel(65)], &mut quit));
+        assert_eq!(m.scroll, 0);
+        assert!(!process_keys(&c, &mut m, &[wheel(65)], &mut quit));
     }
 }
