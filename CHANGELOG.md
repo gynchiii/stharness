@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.11 - 2026-12-22
+
+- Coldstart and prefill status visibility: `loading` maps to `LOADING`, waiting
+  before the first streamed token shows `PROCESSING` instead of `WRITING`, and
+  a live elapsed dock cue (`Processing prompt (N tok)`, `Loading model`,
+  `Compacting context`) stays visible above the composer until output starts.
+- Fixed duplicate first user prompt rendering when SSE replay or session
+  refresh delivers an already-rendered user entry with the same `seq`.
+- Fixed right-hand transcript scrollbar flicker during composer border
+  animation by painting the scrollbar cell inline in column `w` in a single
+  pass instead of clearing and redrawing it in a second pass.
+
+See [`docs/releases/v0.6.11.md`](docs/releases/v0.6.11.md) for the release notes.
+
 ## v0.6.10 - 2026-12-22
 
 - Cross-project KV prefix caching: per-project working directory, `AGENTS.md`
