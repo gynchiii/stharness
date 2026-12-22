@@ -58,6 +58,22 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Background text on the same row as a modal box, split around its columns
+/// so the dimmed transcript stays visible in the margins instead of being
+/// replaced by a blank scrim rectangle.
+fn dim_margins(base: &str, line: &str, w: usize, oleft: usize) -> (String, String) {
+    let plain = strip_ansi(base);
+    let mut chars: Vec<char> = plain.chars().take(w).collect();
+    while chars.len() < w {
+        chars.push(' ');
+    }
+    let left_end = oleft.min(w);
+    let left: String = chars[..left_end].iter().collect();
+    let right_start = (oleft + width_of(line)).min(w);
+    let right: String = chars[right_start..].iter().collect();
+    (left, right)
+}
+
 fn clip_plain(s: &str, w: usize) -> String {
     if w < 1 {
         return String::new();
@@ -333,31 +349,17 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
             if live_preview {
                 if in_box {
                     let line = &box_lines[row - top];
-                    let lw = width_of(line);
-                    let right = w.saturating_sub(oleft + lw);
-                    next[row] = format!(
-                        "\x1b[2m{}{}{}\x1b[2m{}\x1b[0m",
-                        " ".repeat(oleft),
-                        line,
-                        RESET,
-                        " ".repeat(right)
-                    );
+                    let (left, right) = dim_margins(&base, line, w, oleft);
+                    next[row] = format!("\x1b[2m{}{}{}\x1b[0m", left, line, right);
                 } else {
                     next[row] = format!("\x1b[2m{}\x1b[0m", base);
                 }
             } else if in_box {
                 let line = &box_lines[row - top];
-                let lw = width_of(line);
-                let right = w.saturating_sub(oleft + lw);
+                let (left, right) = dim_margins(&base, line, w, oleft);
                 next[row] = format!(
                     "{}{}{}{}{}{}{}",
-                    SCRIM_PREFIX,
-                    " ".repeat(oleft),
-                    RESET,
-                    line,
-                    SCRIM_PREFIX,
-                    " ".repeat(right),
-                    RESET
+                    SCRIM_PREFIX, left, RESET, line, SCRIM_PREFIX, right, RESET
                 );
             } else {
                 let plain = clip_styled(&strip_ansi(&base), w);
@@ -1370,7 +1372,45 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
     };
     let mut lines: Vec<String> = Vec::new();
     let mut owners: Vec<i64> = Vec::new();
-    for (i, it) in m.items.iter().enumerate() {
+    let mut explore = ExploreCounts::default();
+    let mut explore_owner = 0usize;
+    let mut explore_active = false;
+    let mut i = 0usize;
+    while i < m.items.len() {
+        let it = &m.items[i];
+        // A granted permission is already visible on the tool row that follows
+        // it; keeping the pre-tool confirmation row duplicated every command.
+        if it.kind == "permission" && it.outcome != "deny" && it.outcome != "denied" {
+            i += 1;
+            continue;
+        }
+        let explore_kind = if verb == "low" && it.kind == "tool" && !it.expanded {
+            let failed = it.exit.map(|c| c != 0).unwrap_or(false);
+            let skipped = it.output.starts_with("not run:");
+            if failed || skipped {
+                None
+            } else {
+                explore_kind_for(&it.tool_name)
+            }
+        } else {
+            None
+        };
+        if let Some(kind) = explore_kind {
+            if !explore_active {
+                explore_active = true;
+                explore_owner = i;
+                explore = ExploreCounts::default();
+            }
+            explore.add(kind);
+            i += 1;
+            continue;
+        }
+        if explore_active {
+            let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+            lines.push(row);
+            owners.push(explore_owner as i64);
+            explore_active = false;
+        }
         let spin = m.tick as usize;
         let rendered = match it.kind.as_str() {
             "user" => render_user(it, w, inner, th),
@@ -1391,32 +1431,55 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
             _ => Vec::new(),
         };
         if rendered.is_empty() {
+            i += 1;
             continue;
+        }
+        let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
+        if verb == "low" && is_card && lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+            lines.push(String::new());
+            owners.push(-1);
         }
         let mut item_lines: Vec<String> = Vec::new();
         if it.kind == "reasoning" {
-            let expanded = it.expanded || verb == "high";
-            if expanded {
-                for l in rendered {
-                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
-                }
-            } else {
-                // Collapsed thoughts keep their own tinted rail so they never
-                // read like assistant prose or a tool row.
-                for l in rendered {
-                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
-                }
-            }
-        } else if it.kind == "tool" || it.kind == "proc" {
-            if verb == "low" {
-                // Low verbosity keeps tools as one muted line instead of a dark
-                // card per call, so the transcript stays calmer, not busier.
+            if verb == "low" && !it.expanded {
+                // One compact amber line replaces the tinted card so thoughts
+                // stay identifiable without competing with tool output.
                 for l in rendered {
                     item_lines.push(format!("{}  {}", th.page, l));
                 }
             } else {
+                let rail = format!("{}┊{}", th.warn, RESET);
                 for l in rendered {
-                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_code, th));
+                    item_lines.push(span_with_rail(
+                        &l,
+                        w,
+                        BOX_LEFT,
+                        BOX_LEFT,
+                        &th.bg_think,
+                        &rail,
+                        th,
+                    ));
+                }
+            }
+        } else if it.kind == "tool" || it.kind == "proc" {
+            if verb == "low" {
+                // Low verbosity keeps tools as one flat line; read-only runs
+                // were collapsed above into an Explored summary.
+                for l in rendered {
+                    item_lines.push(format!("{}  {}", th.page, l));
+                }
+            } else {
+                let rail = format!("{}▌{}", tool_color(&it.tool_name, th), RESET);
+                for l in rendered {
+                    item_lines.push(span_with_rail(
+                        &l,
+                        w,
+                        BOX_LEFT,
+                        BOX_LEFT,
+                        &th.bg_code,
+                        &rail,
+                        th,
+                    ));
                 }
             }
         } else if it.kind == "assistant" {
@@ -1432,9 +1495,23 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
             lines.push(l);
             owners.push(i as i64);
         }
-        // The gap after a card is not clickable, like the Go owner list.
-        lines.push(String::new());
-        owners.push(-1);
+        let low_flat = verb == "low"
+            && !is_card
+            && matches!(
+                it.kind.as_str(),
+                "reasoning" | "tool" | "proc" | "permission" | "status"
+            );
+        if !low_flat {
+            // The gap after a card is not clickable, like the Go owner list.
+            lines.push(String::new());
+            owners.push(-1);
+        }
+        i += 1;
+    }
+    if explore_active {
+        let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+        lines.push(row);
+        owners.push(explore_owner as i64);
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -1443,9 +1520,87 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
     (lines, owners)
 }
 
-fn span_with_body(body: &str, w: usize, left: usize, right: usize, bg: &str, th: &Theme) -> String {
+#[derive(Clone, Copy, PartialEq)]
+enum ExploreKind {
+    Read,
+    Search,
+    Fetch,
+}
+
+#[derive(Default)]
+struct ExploreCounts {
+    reads: usize,
+    searches: usize,
+    fetches: usize,
+}
+
+impl ExploreCounts {
+    fn add(&mut self, kind: ExploreKind) {
+        match kind {
+            ExploreKind::Read => self.reads += 1,
+            ExploreKind::Search => self.searches += 1,
+            ExploreKind::Fetch => self.fetches += 1,
+        }
+    }
+}
+
+fn explore_kind_for(name: &str) -> Option<ExploreKind> {
+    match name {
+        "read" | "read_image" => Some(ExploreKind::Read),
+        "grep" | "web_search" => Some(ExploreKind::Search),
+        "web_fetch" => Some(ExploreKind::Fetch),
+        _ => None,
+    }
+}
+
+fn explore_summary(c: &ExploreCounts, th: &Theme) -> String {
+    fn plural(n: usize, one: &str, many: &str) -> String {
+        format!("{} {}", n, if n == 1 { one } else { many })
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if c.reads > 0 {
+        parts.push(plural(c.reads, "read", "reads"));
+    }
+    if c.searches > 0 {
+        parts.push(plural(c.searches, "search", "searches"));
+    }
+    if c.fetches > 0 {
+        parts.push(plural(c.fetches, "fetch", "fetches"));
+    }
+    format!(
+        "{}→{} {}{}Explored:{} {}{}{}",
+        th.teal,
+        RESET,
+        BOLD,
+        th.teal,
+        RESET,
+        th.subtle,
+        parts.join(", "),
+        RESET
+    )
+}
+
+fn tool_color<'a>(name: &str, th: &'a Theme) -> &'a str {
+    match name {
+        "bash" => th.text.as_str(),
+        "edit" | "write" => th.accent.as_str(),
+        "read" | "read_image" | "grep" | "web_search" | "web_fetch" => th.teal.as_str(),
+        "subagent" | "send_message" => th.edge.as_str(),
+        _ => th.accent.as_str(),
+    }
+}
+
+fn span_with_rail(
+    body: &str,
+    w: usize,
+    left: usize,
+    right: usize,
+    bg: &str,
+    rail: &str,
+    th: &Theme,
+) -> String {
     let inner = w.saturating_sub(left + right).max(1);
-    let pad_body = format!(" {}", body);
+    let pad_body = format!("{} {}", rail, body);
     let clipped = clip_styled(&pad_body, inner);
     let content = reapply_bg(&clipped, bg);
     let pad = inner.saturating_sub(width_of(&content));
@@ -1477,7 +1632,7 @@ fn frame_assistant_card(body: &[String], w: usize, margin: usize, th: &Theme) ->
         let lead = if k == 0 {
             format!("{}◆{} ", th.accent, bg)
         } else {
-            format!("{}  ", bg)
+            format!("{}▏{}{} ", th.accent, RESET, bg)
         };
         out.push(format!(
             "{}{}{}{}{}{}{}{}{}",
@@ -1508,7 +1663,7 @@ fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<
         let lead = if k == 0 {
             format!("{}❯{} ", th.accent, bg)
         } else {
-            format!("{}  ", bg)
+            format!("{}▌{}{} ", th.edge, RESET, bg)
         };
         out.push(format!(
             "{}{}{}{}{}{}{}{}{}",
@@ -1656,18 +1811,25 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
 }
 
 fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) -> Vec<String> {
-    if verb == "low" && !it.expanded {
-        return Vec::new();
-    }
     let full = wrap_text(&it.content, w.saturating_sub(5).max(8));
+    if verb == "low" && !it.expanded {
+        let preview = clip_plain(&one_line(&it.content), w.saturating_sub(24).max(12));
+        return vec![format!(
+            "{}✦{} {}{}Thought{} · {}{}{}",
+            th.warn, RESET, BOLD, th.warn, RESET, th.subtle, preview, RESET
+        )];
+    }
     if it.expanded || verb == "high" {
         let mut out = vec![format!(
-            "{}▾ Thought{}{} · {}{}{}",
-            th.subtle,
+            "{}▾{} {}{}Thought{} · {}{}{} lines{}",
+            th.warn,
+            RESET,
+            BOLD,
+            th.warn,
             RESET,
             th.muted,
             full.len(),
-            " lines",
+            "",
             RESET
         )];
         for l in full {
@@ -1675,18 +1837,16 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
         }
         return out;
     }
-    let preview = clip_plain(&one_line(&it.content), w.saturating_sub(22).max(10));
+    let preview = clip_plain(&one_line(&it.content), w.saturating_sub(28).max(10));
     let meta = if full.len() > 1 {
         format!("{} ({} lines){}", th.muted, full.len(), RESET)
     } else {
         String::new()
     };
-    vec![
-        format!(
-            "{}▸ Thought{}{} · {}{}",
-            th.subtle, RESET, meta, preview, th.muted
-        ) + RESET,
-    ]
+    vec![format!(
+        "{}▸{} {}{}Thought{}{}{} · {}{}{}",
+        th.warn, RESET, BOLD, th.warn, RESET, meta, RESET, th.subtle, preview, RESET
+    )]
 }
 
 fn render_tool(
@@ -1713,9 +1873,12 @@ fn render_tool(
     } else {
         ("done", th.ok.as_str())
     };
-    let right = format!("{}[{}]{}", state_col, state_label, RESET);
+    let mut right = format!("{}[{}]{}", state_col, state_label, RESET);
+    if verb == "low" && state_label == "done" {
+        right.clear();
+    }
     let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
-    let avail = w.saturating_sub(5).max(1);
+    let avail = w.saturating_sub(6).max(1);
     let rw = width_of(&right);
     // Reserve the icon, its space, the gap and the whole status badge first.
     // The right side used to overflow by one cell and the frame clipped ']'.
@@ -1735,7 +1898,8 @@ fn render_tool(
     if !detail_raw.is_empty() && text_budget > used + 1 {
         detail_clip = clip_plain(&detail_raw, text_budget - used - 1);
     }
-    let mut head = format!("{} {}{}{}{}", icon, BOLD, th.accent, label_clip, RESET);
+    let label_col = tool_color(&it.tool_name, th);
+    let mut head = format!("{} {}{}{}{}", icon, BOLD, label_col, label_clip, RESET);
     if !summary_clip.is_empty() {
         head.push_str(&format!(" {}{}{}", th.text, summary_clip, RESET));
     }
@@ -1749,7 +1913,11 @@ fn render_tool(
     let mut out = vec![head];
     if !output.is_empty() && (verb != "low" || it.expanded || failed || skipped) {
         let body = lines_of(output);
-        let limit = if verb == "high" { 40 } else { 8 };
+        let limit = match verb {
+            "high" => 40,
+            "low" => 4,
+            _ => 4,
+        };
         let mut show = body.len();
         if !it.expanded && show > limit {
             show = limit;
@@ -3350,15 +3518,15 @@ fn build_overlay(
             let levels: [(&str, &str); 3] = [
                 (
                     "low",
-                    "Minimal: hides thoughts and collapses tool output to one line",
+                    "Quiet: compact thoughts, one-line tools, grouped exploration",
                 ),
                 (
                     "medium",
-                    "Balanced: collapsed thoughts and compact tool previews",
+                    "Balanced: collapsed thoughts and up to 4 lines of tool output",
                 ),
                 (
                     "high",
-                    "Full detail: expands thoughts and up to 40 lines of tool output",
+                    "Full detail: expanded thoughts and up to 40 lines of tool output",
                 ),
             ];
             let cur_level = if m.verbosity.is_empty() {
@@ -3560,6 +3728,7 @@ mod tests {
             medium.contains(&m.theme.bg_code),
             "tool card tinted at medium"
         );
+        assert!(medium.contains("[done]"), "medium shows done badge");
         m.verbosity = "low".into();
         let low = frame_text(&m);
         assert!(low.contains("◆"));
@@ -3567,7 +3736,139 @@ mod tests {
             !low.contains(&m.theme.bg_code),
             "low verbosity tools stay flat"
         );
-        assert!(low.contains("echo hi") && low.contains("[done]"));
+        assert!(low.contains("echo hi"));
+        assert!(!low.contains("[done]"), "low drops the done badge");
+    }
+
+    #[test]
+    fn modal_keeps_dimmed_transcript_in_the_margins() {
+        let mut m = Model::new(120, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        let body = (0..30)
+            .map(|i| format!("MARGIN{} ", i).repeat(14))
+            .collect::<Vec<_>>()
+            .join("\n");
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: body,
+            ..Default::default()
+        });
+        m.overlay = Overlay::Commands {
+            filter: String::new(),
+            index: 0,
+        };
+        let frame = frame_text(&m);
+        let mut rows: Vec<String> = Vec::new();
+        for row in 1..=34 {
+            let start = frame.find(&format!("\x1b[{};1H", row)).unwrap();
+            let end = frame
+                .find(&format!("\x1b[{};1H", row + 1))
+                .unwrap_or(frame.len());
+            rows.push(strip_ansi(&frame[start..end]));
+        }
+        let mut kept = false;
+        for r in rows.iter().filter(|r| r.contains('│') || r.contains('╭')) {
+            let Some(border) = r.find('│').or_else(|| r.find('╭')) else {
+                continue;
+            };
+            let prefix = &r[..border];
+            let after = r
+                .rfind('│')
+                .or_else(|| r.rfind('╮'))
+                .map(|i| &r[i + 3..])
+                .unwrap_or("");
+            if prefix.contains("MARGIN") && after.contains('M') {
+                kept = true;
+                break;
+            }
+        }
+        assert!(
+            kept,
+            "dimmed transcript should remain in both margins around the modal"
+        );
+    }
+
+    #[test]
+    fn low_verbosity_groups_exploration_and_drops_duplicate_permissions() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.verbosity = "low".into();
+        m.items.push(Item {
+            kind: "permission".into(),
+            role: "system".into(),
+            content: "DUPLICATE_CMD".into(),
+            tool_name: "bash".into(),
+            outcome: "once".into(),
+            ..Default::default()
+        });
+        for path in ["a.rs", "b.rs"] {
+            m.items.push(Item {
+                kind: "tool".into(),
+                role: "tool".into(),
+                tool_name: "read".into(),
+                args: json::write_compact(&json::obj(vec![("path", json::s(path))])),
+                output: "OUTPUT_HIDDEN_AT_LOW".into(),
+                exit: Some(0),
+                ..Default::default()
+            });
+        }
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: json::write_compact(&json::obj(vec![("command", json::s("echo hi"))])),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let plain = strip_ansi(&frame_text(&m));
+        assert!(plain.contains("Explored: 2 reads"), "{:?}", plain);
+        assert!(plain.contains("echo hi"));
+        assert_eq!(plain.matches("echo hi").count(), 1);
+        assert!(!plain.contains("DUPLICATE_CMD"), "permission row folded");
+        assert!(!plain.contains("OUTPUT_HIDDEN_AT_LOW"));
+        assert!(!plain.contains("[done]"));
+    }
+
+    #[test]
+    fn verbosity_tiers_differ_in_thought_and_output_depth() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: (1..=6)
+                .map(|n| format!("thought line {}", n))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 8"}"#.into(),
+            output: (1..=8)
+                .map(|n| format!("out {}", n))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            exit: Some(0),
+            ..Default::default()
+        });
+        m.verbosity = "low".into();
+        let low = strip_ansi(&frame_text(&m));
+        assert!(!low.contains("out 1"), "low hides successful output");
+        m.verbosity = "medium".into();
+        let medium = strip_ansi(&frame_text(&m));
+        assert!(medium.contains("out 4"), "medium shows preview");
+        assert!(!medium.contains("out 5"), "medium caps preview at 4 lines");
+        assert!(medium.contains("thought line 1"));
+        m.verbosity = "high".into();
+        let high = strip_ansi(&frame_text(&m));
+        assert!(high.contains("out 8"), "high expands tool output");
+        assert!(high.contains("thought line 6"), "high expands thoughts");
+        assert!(high.contains("(6 lines)") || high.contains("6 lines"));
     }
 
     #[test]
