@@ -10,6 +10,7 @@ macro_rules! prompt_file {
 }
 
 pub const DATE_CHANGE: &str = prompt_file!("date_change.md");
+pub const SESSION_CONTEXT: &str = prompt_file!("session_context.md");
 pub const SYSTEM: &str = prompt_file!("system.md");
 pub const SYSTEM_EXECUTE: &str = prompt_file!("system_execute.md");
 pub const MODE_PLAN: &str = prompt_file!("mode_plan.md");
@@ -99,6 +100,29 @@ pub fn date_change(date: &str) -> String {
         DATE_CHANGE,
         &Context::new().s("Date", date),
     ))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionContextVars {
+    pub project: String,
+    pub rules: String,
+    pub rules_name: String,
+    pub memory: Vec<String>,
+}
+
+/// Per-project context placed at the start of the first user message so the
+/// system prompt and tool schemas stay byte-identical across projects and keep
+/// the model server's KV prefix cache warm.
+pub fn session_context(v: &SessionContextVars) -> String {
+    let rules = v.rules.trim();
+    let ctx = Context::new()
+        .s("Project", &v.project)
+        .s("Rules", rules)
+        .s("RulesName", &v.rules_name)
+        .list("Memory", v.memory.clone());
+    render("session_context", SESSION_CONTEXT, &ctx)
+        .trim()
+        .to_string()
 }
 
 /// The shared head around the body. Plan rules arrive in the message sent in
@@ -381,6 +405,7 @@ mod tests {
     fn every_file_is_embedded_and_non_empty() {
         let all = [
             DATE_CHANGE,
+            SESSION_CONTEXT,
             SYSTEM,
             SYSTEM_EXECUTE,
             MODE_PLAN,
@@ -486,5 +511,26 @@ mod tests {
         let plain = mode_plan(false, false, false, 1);
         assert!(plain.contains("Report the plan as your result"));
         assert!(plain.contains("No other agent is available"));
+    }
+
+    #[test]
+    fn session_context_carries_project_rules_and_memory() {
+        let out = session_context(&SessionContextVars {
+            project: "/tmp/alpha".into(),
+            rules: "Always run tests.".into(),
+            rules_name: "AGENTS.md".into(),
+            memory: vec!["prefer small diffs".into()],
+        });
+        assert!(out.contains("Working directory: /tmp/alpha."));
+        assert!(out.contains("Always run tests."));
+        assert!(out.contains("- prefer small diffs"));
+
+        let base = system(&SystemVars {
+            os: "macos".into(),
+            date: "2026-12-22".into(),
+            tools: vec!["read".into(), "edit".into()],
+            ..Default::default()
+        });
+        assert!(base.starts_with("You are a coding agent on macos. Today's date is 2026-12-22."));
     }
 }

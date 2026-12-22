@@ -122,7 +122,14 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut quit = false;
 
     while !quit {
-        if let Ok(first) = key_rx.recv_timeout(Duration::from_millis(25)) {
+        // When a redraw is already pending (including the initial frame), read
+        // only queued keys without blocking 25 ms before painting.
+        let first_key = if dirty {
+            key_rx.try_recv().ok()
+        } else {
+            key_rx.recv_timeout(Duration::from_millis(25)).ok()
+        };
+        if let Some(first) = first_key {
             let mut batch = vec![first];
             while batch.len() < 256 {
                 match key_rx.try_recv() {

@@ -1379,8 +1379,18 @@ impl Engine {
             .collect();
         let fallback_today = today();
         let head_date = prompt_date(sess, &fallback_today);
-        let sv = prompts::SystemVars {
+        let session_ctx = prompts::session_context(&prompts::SessionContextVars {
             project: sess.project.clone(),
+            rules,
+            rules_name: rules_name.to_string(),
+            memory,
+        });
+        // Keep per-project path, project rules and session memory out of the
+        // system message. Chat templates place tool schemas after the system
+        // message, so keeping the system head project-agnostic preserves the
+        // entire system + tools KV prefix cache across projects and sessions.
+        let sv = prompts::SystemVars {
+            project: String::new(),
             os: std::env::consts::OS.to_string(),
             date: head_date.clone(),
             can_ask: tool_names.iter().any(|t| t == "ask_user_question"),
@@ -1390,11 +1400,11 @@ impl Engine {
             subagent_wait: cfg.subagent_wait,
             launcher: String::new(),
             instructions: agent.instructions.clone(),
-            memory,
+            memory: Vec::new(),
             global_rules,
             global_rules_path: paths.home.join("AGENTS.md").to_string_lossy().to_string(),
-            rules,
-            rules_name: rules_name.to_string(),
+            rules: String::new(),
+            rules_name: String::new(),
             tools: tool_names.to_vec(),
             not_all_tools: sess.toolset != config::TOOLSET_FULL,
             mcp_servers: {
@@ -1434,6 +1444,7 @@ impl Engine {
         // cache is kept. A later day is announced by a note in the message
         // history where the day actually changed, like ronto.
         let mut cur_date = head_date.clone();
+        let mut ctx_injected = session_ctx.is_empty();
         for e in &sess.entries {
             if !e.in_context {
                 continue;
@@ -1446,6 +1457,14 @@ impl Engine {
                             text = note;
                         } else {
                             text = format!("{}\n\n{}", note, text);
+                        }
+                    }
+                    if !ctx_injected {
+                        ctx_injected = true;
+                        if text.is_empty() {
+                            text = session_ctx.clone();
+                        } else {
+                            text = format!("{}\n\n{}", session_ctx, text);
                         }
                     }
                     let mut parts: Vec<Part> = Vec::new();
@@ -1514,7 +1533,17 @@ impl Engine {
                     out.push(m);
                 }
                 "compaction" => {
-                    out.push(Message::text("user", &e.content));
+                    let text = if !ctx_injected {
+                        ctx_injected = true;
+                        if e.content.is_empty() {
+                            session_ctx.clone()
+                        } else {
+                            format!("{}\n\n{}", session_ctx, e.content)
+                        }
+                    } else {
+                        e.content.clone()
+                    };
+                    out.push(Message::text("user", &text));
                 }
                 _ => {}
             }
@@ -2784,6 +2813,64 @@ mod tests {
         }];
         assert!(!clear_stale_execute_todos(&mut sess));
         assert_eq!(sess.todos.len(), 1);
+    }
+
+    #[test]
+    fn build_messages_keeps_system_identical_across_projects() {
+        let root = std::env::temp_dir().join(format!("st-sys-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_a.join("AGENTS.md"), "Rule A").unwrap();
+        std::fs::write(proj_b.join("AGENTS.md"), "Rule B").unwrap();
+
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions, files, pool, broker);
+
+        let cfg = store.config();
+        let agent = config::Agent {
+            id: "agt_1".into(),
+            name: "Test".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let tools = vec!["read".to_string(), "edit".to_string()];
+        let make_sess = |proj: &std::path::Path| store::Session {
+            project: proj.to_string_lossy().to_string(),
+            created: "2026-12-22T10:00:00Z".into(),
+            entries: vec![Entry {
+                seq: 1,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "Reply with OK.".into(),
+                in_context: true,
+                visible: true,
+                at: "2026-12-22T10:00:00Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ma = engine.build_messages(&make_sess(&proj_a), &cfg, &agent, &tools);
+        let mb = engine.build_messages(&make_sess(&proj_b), &cfg, &agent, &tools);
+
+        assert_eq!(ma[0].role, "system");
+        assert_eq!(ma[0].content, mb[0].content);
+        assert!(!ma[0].content.contains("proj-a"));
+        assert!(!mb[0].content.contains("proj-b"));
+        assert!(ma[1].content.contains("proj-a"));
+        assert!(ma[1].content.contains("Rule A"));
+        assert!(ma[1].content.contains("Reply with OK."));
+        assert!(mb[1].content.contains("proj-b"));
+        assert!(mb[1].content.contains("Rule B"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
