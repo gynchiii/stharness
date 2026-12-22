@@ -187,6 +187,23 @@ impl Model {
                 }
             }
         }
+        let mut history: Vec<String> = Vec::new();
+        if !home_dir.is_empty() {
+            if let Ok(raw) = std::fs::read_to_string(format!("{}/tui-history.json", home_dir)) {
+                if let Ok(Value::Arr(items)) = json::parse(&raw) {
+                    for it in items {
+                        if let Some(t) = it.str() {
+                            if !t.is_empty() {
+                                history.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if history.len() > 100 {
+            history.drain(..history.len() - 100);
+        }
         let verbosity = if home_dir.is_empty() {
             "medium".to_string()
         } else {
@@ -243,7 +260,7 @@ impl Model {
             mcp_servers: Vec::new(),
             home_dir: home_dir.to_string(),
             drafts,
-            history: Vec::new(),
+            history,
             hist_idx: -1,
             sel_anchor: None,
             chat_anchor: None,
@@ -1067,6 +1084,60 @@ impl Model {
             self.history.drain(..drop);
         }
         self.hist_idx = -1;
+        self.save_history();
+    }
+
+    fn save_history(&self) {
+        if self.home_dir.is_empty() {
+            return;
+        }
+        let arr = Value::Arr(self.history.iter().map(|t| Value::Str(t.clone())).collect());
+        let text = json::write_indent(&arr) + "\n";
+        let path = format!("{}/tui-history.json", self.home_dir);
+        let _ = std::fs::create_dir_all(&self.home_dir);
+        let tmp = format!("{}.tmp", path);
+        if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Seeds input history from a session's stored user messages so Up recalls
+    /// prompts sent before this TUI process started.
+    pub fn seed_history_from_session(&mut self, session: &Value) {
+        let entries = session
+            .get("entries")
+            .and_then(|e| e.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let mut changed = false;
+        for e in entries {
+            if e.str_or("kind", "") != "user" {
+                continue;
+            }
+            let continue_note = e
+                .get("meta")
+                .and_then(|m| m.get("continue"))
+                .and_then(|v| v.bool())
+                .unwrap_or(false);
+            if continue_note {
+                continue;
+            }
+            let text = e.str_or("content", "").trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            if !self.history.iter().any(|x| x == &text) {
+                self.history.push(text);
+                changed = true;
+            }
+        }
+        if self.history.len() > 100 {
+            let drop = self.history.len() - 100;
+            self.history.drain(..drop);
+        }
+        if changed {
+            self.save_history();
+        }
     }
 
     fn byte_pos(&self) -> usize {
@@ -1585,6 +1656,29 @@ mod tests {
         let f2 = m.items[3].footer.as_ref().unwrap();
         assert_eq!(f2.ms, 4400);
         assert!((f2.tok_per_s - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn input_history_persists_and_seeds_from_session_entries() {
+        let dir = std::env::temp_dir().join(format!("st-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let home = dir.to_string_lossy().to_string();
+        let mut m = Model::new(80, 24, "0.6.9", &home);
+        m.push_history("first prompt");
+        m.push_history("second prompt");
+        let mut again = Model::new(80, 24, "0.6.9", &home);
+        assert_eq!(again.history.len(), 2);
+        assert!(again.recall_history(-1));
+        assert_eq!(again.input, "second prompt");
+        let snap = json::parse(
+            r#"{"id":"s1","entries":[{"seq":1,"kind":"user","content":"older prompt"},{"seq":2,"kind":"user","content":"continue","meta":{"continue":true}}]}"#,
+        )
+        .unwrap();
+        again.seed_history_from_session(&snap);
+        assert!(again.history.iter().any(|x| x == "older prompt"));
+        assert!(!again.history.iter().any(|x| x == "continue"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

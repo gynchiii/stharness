@@ -333,7 +333,13 @@ impl Engine {
         if let Some(l) = self.live.lock().unwrap().get(id) {
             return Ok(l.clone());
         }
-        let sess = self.sessions.load(id)?;
+        let mut sess = self.sessions.load(id)?;
+        // A todo list left by an ordinary task with no approved plan is stale
+        // once the daemon reloads the session; clear it so old [3/5] strips do
+        // not outlive the work that created them.
+        if clear_stale_execute_todos(&mut sess) {
+            let _ = self.sessions.save(&sess);
+        }
         let live = Arc::new(Live::new(sess));
         let mut held = self.live.lock().unwrap();
         let entry = held.entry(id.to_string()).or_insert_with(|| live.clone());
@@ -464,8 +470,18 @@ impl Engine {
             if sess.title.is_empty() && !sess.named {
                 sess.title = store::title_from(text);
             }
+            let cleared = clear_stale_execute_todos(&mut sess);
             self.sessions.save(&sess)?;
             self.publish(id, event::message_event(&e));
+            if cleared {
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("todos")),
+                        ("todos", Value::Arr(Vec::new())),
+                    ]),
+                );
+            }
             seq
         };
         live.cancel
@@ -2234,6 +2250,15 @@ fn seed_todos(plan: &store::Plan) -> Vec<store::Todo> {
         .collect()
 }
 
+fn clear_stale_execute_todos(sess: &mut store::Session) -> bool {
+    if sess.plan.is_none() && !sess.todos.is_empty() {
+        sess.todos.clear();
+        true
+    } else {
+        false
+    }
+}
+
 fn clear_finished_todos(sess: &mut store::Session) -> bool {
     let todos = &sess.todos;
     let finished = !todos.is_empty()
@@ -2349,6 +2374,29 @@ fn mime_of(data: &[u8], name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_todos_without_a_plan_are_cleared() {
+        let mut sess = store::Session {
+            todos: vec![store::Todo {
+                content: "old".into(),
+                status: "in_progress".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(clear_stale_execute_todos(&mut sess));
+        assert!(sess.todos.is_empty());
+        sess.plan = Some(store::Plan {
+            steps: vec!["a".into()],
+            ..Default::default()
+        });
+        sess.todos = vec![store::Todo {
+            content: "a".into(),
+            status: "pending".into(),
+        }];
+        assert!(!clear_stale_execute_todos(&mut sess));
+        assert_eq!(sess.todos.len(), 1);
+    }
 
     #[test]
     fn finished_todo_list_is_cleared_before_the_next_turn() {

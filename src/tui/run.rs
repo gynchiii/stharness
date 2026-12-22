@@ -277,6 +277,7 @@ fn open_session(c: &Client, m: &mut Model, id: &str) {
     m.clear_chat_selection();
     m.hist_idx = -1;
     if let Ok(doc) = c.session(id) {
+        m.seed_history_from_session(&doc);
         m.apply_session(doc);
     }
     m.load_draft();
