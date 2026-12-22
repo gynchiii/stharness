@@ -713,6 +713,20 @@ impl Model {
                 let atts = parse_attachments(v);
                 let seq = v.opt_int("seq").unwrap_or(0);
                 let steer = meta_bool(v, "steer");
+                if seq > 0 {
+                    if let Some(it) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| it.kind == "user" && it.seq == seq)
+                    {
+                        it.content = text;
+                        it.steer = steer;
+                        it.attachments = atts;
+                        it.agent = v.str_or("from", "");
+                        return;
+                    }
+                }
                 if let Some(it) = self
                     .items
                     .iter_mut()
@@ -720,6 +734,7 @@ impl Model {
                     .find(|it| it.kind == "user" && it.seq == 0 && it.content == text)
                 {
                     it.seq = seq;
+                    it.id = format!("u{}", seq);
                     it.steer = steer;
                     it.attachments = atts;
                     it.agent = v.str_or("from", "");

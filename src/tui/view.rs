@@ -384,24 +384,29 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     } else {
         out.push_str("\x1b[?25l\x1b[H");
     }
+    let scrollbar = if !overlay_active && !blank && view_total > trans_rows {
+        Some(scroll_thumb(view_start, trans_rows, view_total))
+    } else {
+        None
+    };
     for i in 0..h {
+        // Paint the transcript scrollbar inline in column w so animated redraws
+        // never erase column w with a space and repaint it in a second pass.
+        if let Some((thumb_top, thumb_bot)) = scrollbar {
+            if i >= header_len && i < header_len + trans_rows && w > 1 {
+                let row_idx = i - header_len;
+                let bar = if row_idx >= thumb_top && row_idx < thumb_bot {
+                    format!("{}{}{}", th.ok, "┃", RESET)
+                } else {
+                    format!("{}{}{}", th.muted, "│", RESET)
+                };
+                let body = write_line(&frame[i], w - 1, &th.page);
+                out.push_str(&format!("\x1b[{};1H{}{}{}", i + 1, body, th.page, bar));
+                continue;
+            }
+        }
         let line = write_line(&frame[i], w, &th.page);
         out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
-    }
-    if !overlay_active && !blank && view_total > trans_rows {
-        let (thumb_top, thumb_bot) = scroll_thumb(view_start, trans_rows, view_total);
-        for row_idx in 0..trans_rows {
-            let frame_row = header_len + row_idx;
-            if frame_row >= h {
-                break;
-            }
-            let bar = if row_idx >= thumb_top && row_idx < thumb_bot {
-                format!("{}{}{}", th.ok, "┃", RESET)
-            } else {
-                format!("{}{}{}", th.muted, "│", RESET)
-            };
-            out.push_str(&format!("\x1b[{};{}H{}{}", frame_row + 1, w, th.page, bar));
-        }
     }
     if let Some((top, oleft, box_w, box_h)) = shadow {
         // Drop shadow on the right and bottom edges of the modal gives the
@@ -4202,16 +4207,43 @@ mod tests {
         let frame = frame_text(&m);
         assert!(frame.contains("┃"), "thumb drawn scrolled up");
         assert!(frame.contains("↓ 7 lines · End"), "jump badge on composer");
-        let bar_col = format!(";80H{}", m.theme.page);
+        let plain_rows: Vec<String> = (1..=24)
+            .map(|r| {
+                let start = frame.find(&format!("\x1b[{};1H", r)).unwrap();
+                let end = frame
+                    .find(&format!("\x1b[{};1H", r + 1))
+                    .unwrap_or(frame.len());
+                strip_ansi(&frame[start..end])
+            })
+            .collect();
+        let has_thumb_at_right = plain_rows
+            .iter()
+            .any(|row| row.chars().count() == 80 && row.ends_with('┃'));
+        let has_track_at_right = plain_rows
+            .iter()
+            .any(|row| row.chars().count() == 80 && row.ends_with('│'));
+        assert!(has_thumb_at_right, "thumb rendered inline in column 80");
+        assert!(has_track_at_right, "track rendered inline in column 80");
         assert!(
-            frame.contains(&bar_col),
-            "scrollbar painted in rightmost column"
+            !frame.contains(";80H"),
+            "scrollbar must be rendered in one pass without second-pass cursor jumps"
         );
-        assert!(
-            frame[frame.find(&bar_col).unwrap()..].contains("┃")
-                || frame[frame.find(&bar_col).unwrap()..].contains("│"),
-            "scrollbar cell painted after cursor move"
-        );
+    }
+
+    #[test]
+    fn duplicate_user_message_seq_is_deduplicated() {
+        let mut m = Model::new(100, 30, "0.6.11", "");
+        let ev = crate::json::obj(vec![
+            ("type", crate::json::s("message")),
+            ("kind", crate::json::s("user")),
+            ("seq", crate::json::Value::Int(1)),
+            ("content", crate::json::s("first prompt")),
+        ]);
+        m.apply_event(&ev);
+        m.apply_event(&ev);
+        let users: Vec<_> = m.items.iter().filter(|it| it.kind == "user").collect();
+        assert_eq!(users.len(), 1, "replayed user message must not duplicate");
+        assert_eq!(users[0].seq, 1);
     }
 
     #[test]
