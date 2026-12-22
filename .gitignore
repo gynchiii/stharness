@@ -1,4 +1,6 @@
 /target
 /stharness
+/temp-prints/
+/temporary-notes.md
 /stharness-eval
 .DS_Store
