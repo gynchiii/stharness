@@ -9,7 +9,7 @@ use super::{completions, shared};
 const PROPS_PATH: &str = "/props";
 
 pub fn read_props(c: &Client, model: &str, cancel: &Cancel) -> Result<Props, ApiError> {
-    let url = completions::with_model(&c.base_url, PROPS_PATH, model);
+    let url = completions::with_model_autoload(&c.base_url, PROPS_PATH, model, false);
     let v = shared::get_json(c, "props", model, &url, cancel)?;
     Ok(props_from_value(&v))
 }
@@ -30,12 +30,18 @@ pub fn props_from_value(v: &Value) -> Props {
     if p.n_ctx == 0 {
         p.n_ctx = v.opt_int("n_ctx").unwrap_or(0);
     }
-    let template = v.opt_str("chat_template").unwrap_or_default();
-    let mut caps = Caps::known_default();
-    caps.reasoning_effort = template.contains("reasoning_effort");
-    caps.preserve_reasoning =
-        template.contains("reasoning_content") || template.contains("keep_reasoning");
-    p.caps = caps;
+    if let Some(c) = v.get("chat_template_caps") {
+        if !matches!(c, Value::Null) {
+            p.caps = Caps {
+                known: true,
+                tool_calls: c.opt_bool("supports_tool_calls").unwrap_or(false),
+                parallel_tool_calls: c.opt_bool("supports_parallel_tool_calls").unwrap_or(false),
+                reasoning_effort: c.opt_bool("supports_reasoning_effort").unwrap_or(false),
+                system_role: c.opt_bool("supports_system_role").unwrap_or(false),
+                preserve_reasoning: c.opt_bool("supports_preserve_reasoning").unwrap_or(false),
+            };
+        }
+    }
     p
 }
 
@@ -136,8 +142,62 @@ pub fn detect(c: &Client, cancel: &Cancel) -> Result<Info, ApiError> {
 }
 
 pub fn prepare(c: &Client, model: &str, cancel: &Cancel) -> Result<Ready, ApiError> {
-    let p = read_props(c, model, cancel)?;
+    prepare_with(c, model, cancel, false)
+}
+
+pub fn prepare_with(
+    c: &Client,
+    model: &str,
+    cancel: &Cancel,
+    basalt: bool,
+) -> Result<Ready, ApiError> {
+    let root = format!("{}{}", c.base_url, PROPS_PATH);
+    let v = shared::get_json(c, "prepare", "", &root, cancel)?;
+    let p = if basalt {
+        basalt_props_from_value(&v)
+    } else {
+        props_from_value(&v)
+    };
+    if v.str_or("role", "") != "router" {
+        return Ok(p.ready("props"));
+    }
+    if model.is_empty() {
+        return Err(ApiError {
+            kind: KIND_BAD_REQUEST.into(),
+            status: 400,
+            message: "No model was named: pick one from the model list".into(),
+            body: String::new(),
+            op: "prepare".into(),
+            retry_after: std::time::Duration::ZERO,
+        });
+    }
+    let autoload = match models(c, cancel) {
+        Ok(list) => !list.iter().any(|m| m.id == model && m.status == "loaded"),
+        Err(_) => true,
+    };
+    let url = completions::with_model_autoload(&c.base_url, PROPS_PATH, model, autoload);
+    let scoped = shared::get_json(c, "prepare", model, &url, cancel)?;
+    let p = if basalt {
+        basalt_props_from_value(&scoped)
+    } else {
+        props_from_value(&scoped)
+    };
     Ok(p.ready("props"))
+}
+
+pub fn basalt_props_from_value(v: &Value) -> Props {
+    let mut p = props_from_value(v);
+    if let Some(list) = v
+        .get("basalt")
+        .and_then(|b| b.get("capabilities"))
+        .and_then(|c| c.as_arr())
+    {
+        let has = |name: &str| list.iter().any(|x| x.str() == Some(name));
+        p.features.answer_now = has("answer_now");
+        p.features.documents = has("documents");
+        p.features.video = has("video");
+    }
+    p
 }
 
 pub fn props(c: &Client, model: &str, cancel: &Cancel) -> Result<Props, ApiError> {

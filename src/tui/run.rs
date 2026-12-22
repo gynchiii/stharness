@@ -8,10 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::json::{self, obj, s, Value};
+use crate::tui::attach;
 use crate::tui::client::{self, Client};
 use crate::tui::keys::{self, Key};
 use crate::tui::mentions;
 use crate::tui::model::{Model, Overlay};
+use crate::tui::selection;
 use crate::tui::theme;
 use crate::tui::view;
 
@@ -68,6 +70,10 @@ pub fn run(opt: Options) -> Result<(), String> {
     let guard = ScreenGuard::enter()?;
     let (w, h) = crate::term::size(1, 80, 24);
     let mut m = Model::new(w, h, &opt.version, &opt.home_dir);
+    // tmux already wraps client redraws in DEC 2026 on terminals that support
+    // it; nested per-frame sync updates make tmux repaint whole lines and
+    // flash when switching panes or sessions.
+    m.sync_updates = std::env::var_os("TMUX").is_none();
     if !opt.project.is_empty() {
         m.project = opt.project.clone();
     }
@@ -116,16 +122,24 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut quit = false;
 
     while !quit {
-        match key_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(k) => {
-                handle_key(&c, &mut m, k, &mut quit);
+        // When a redraw is already pending (including the initial frame), read
+        // only queued keys without blocking 25 ms before painting.
+        let first_key = if dirty {
+            key_rx.try_recv().ok()
+        } else {
+            key_rx.recv_timeout(Duration::from_millis(25)).ok()
+        };
+        if let Some(first) = first_key {
+            let mut batch = vec![first];
+            while batch.len() < 256 {
+                match key_rx.try_recv() {
+                    Ok(k) => batch.push(k),
+                    Err(_) => break,
+                }
+            }
+            if process_keys(&c, &mut m, &batch, &mut quit) {
                 dirty = true;
             }
-            Err(_) => {}
-        }
-        while let Ok(k) = key_rx.try_recv() {
-            handle_key(&c, &mut m, k, &mut quit);
-            dirty = true;
         }
         // Messages, tool calls and tool results update rows in place from
         // their SSE frames. Only these rare events need a canonical snapshot;
@@ -156,9 +170,12 @@ pub fn run(opt: Options) -> Result<(), String> {
                 dirty = true;
             }
         }
-        if last_clock.elapsed() > Duration::from_millis(50) || dirty {
-            last_clock = Instant::now();
-            m.tick = m.tick.wrapping_add(1);
+        let tick_due = last_clock.elapsed() >= Duration::from_millis(50);
+        if tick_due || dirty {
+            if tick_due {
+                last_clock = Instant::now();
+                m.tick = m.tick.wrapping_add(1);
+            }
             let (nw, nh) = crate::term::size(1, m.width, m.height);
             if apply_terminal_size(&mut m, nw, nh) {
                 // A pane resize while idle must repaint right away, otherwise
@@ -167,8 +184,14 @@ pub fn run(opt: Options) -> Result<(), String> {
             }
             if dirty || m.busy || m.overlay_changes_theme() {
                 if dirty || last_draw.elapsed() > Duration::from_millis(45) {
-                    let (frame, rows) = view::render_frame(&m);
+                    let (frame, rows, meta) = view::render_frame_meta(&m);
                     m.row_item = rows;
+                    m.header_rows = meta.header_rows;
+                    m.view_rows = meta.view_rows;
+                    m.total_rows = meta.total_rows;
+                    m.trans_plain = meta.trans_plain;
+                    m.box_top = meta.box_top;
+                    m.box_rows = meta.box_rows;
                     let mut out = std::io::stdout();
                     let _ = out.write_all(frame.as_bytes());
                     let _ = out.flush();
@@ -219,17 +242,32 @@ fn spawn_key_reader(tx: std::sync::mpsc::Sender<Key>) {
                 continue;
             }
             pending.extend_from_slice(&buf[..n as usize]);
-            let (keys, used) = keys::parse(&pending);
-            if used > 0 {
-                pending.drain(..used);
-            }
-            for k in keys {
+            for k in parse_pending(&mut pending) {
                 if tx.send(k).is_err() {
                     return;
                 }
             }
         }
     });
+}
+
+/// Parses every complete key in the pending buffer, repeating when the key
+/// parser stops at its batch cap so a long typed path does not strand the
+/// trailing keys (including Enter) until another read arrives.
+fn parse_pending(pending: &mut Vec<u8>) -> Vec<Key> {
+    let mut out = Vec::new();
+    loop {
+        let (keys, used) = keys::parse(pending);
+        if used == 0 {
+            break;
+        }
+        pending.drain(..used);
+        out.extend(keys);
+        if out.len() > 4096 {
+            break;
+        }
+    }
+    out
 }
 
 impl Model {
@@ -266,7 +304,11 @@ fn refresh_project_files(m: &mut Model) {
 
 fn open_session(c: &Client, m: &mut Model, id: &str) {
     m.remember_draft();
+    m.clear_input_selection();
+    m.clear_chat_selection();
+    m.hist_idx = -1;
     if let Ok(doc) = c.session(id) {
+        m.seed_history_from_session(&doc);
         m.apply_session(doc);
     }
     m.load_draft();
@@ -298,6 +340,10 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         }
         return;
     }
+    if k.is("copy-sel") {
+        copy_active_selection(m);
+        return;
+    }
     m.quit_armed = false;
     if m.overlay != Overlay::None {
         handle_overlay_key(c, m, &k, quit);
@@ -306,7 +352,11 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
     }
     match k.name.as_str() {
         "esc" => {
-            if m.busy {
+            if m.input_sel().is_some() {
+                m.clear_input_selection();
+            } else if m.chat_sel().is_some() {
+                m.clear_chat_selection();
+            } else if m.busy {
                 if m.stop_armed {
                     request_stop(c, m);
                 } else {
@@ -360,12 +410,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         }
         "delete" => m.delete(),
         "ctrl-w" => m.delete_word_back(),
-        "ctrl-u" => {
-            m.input.clear();
-            m.cursor = 0;
-            m.slash_index = 0;
-            m.mention_index = 0;
-        }
+        "ctrl-u" => m.clear_input(),
         "ctrl-n" => new_session(c, m),
         "ctrl-s" => {
             refresh_sessions(c, m);
@@ -384,7 +429,8 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             };
         }
         "ctrl-g" => open_git_viewer(c, m),
-        "ctrl-t" => m.overlay = Overlay::Drawer { tab: 0 },
+        "ctrl-t" => open_default_drawer(m),
+        "ctrl-l" => cycle_verbosity(m),
         "ctrl-e" => {
             let cur = m.effort();
             let idx = EFFORT_LEVELS
@@ -394,6 +440,16 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             m.overlay = Overlay::Effort { index: idx };
         }
         "shift-tab" => toggle_plan(c, m),
+        "shift-left" => extend_input_horizontal(m, -1),
+        "shift-right" => extend_input_horizontal(m, 1),
+        "shift-up" => {
+            let _ = extend_input_vertical(m, -1);
+        }
+        "shift-down" => {
+            let _ = extend_input_vertical(m, 1);
+        }
+        "word-left" => move_word(m, -1),
+        "word-right" => move_word(m, 1),
         "up" => {
             if let Some((_, cmds)) = view::slash_active(m) {
                 let n = cmds.len();
@@ -410,7 +466,19 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                     m.mention_index - 1
                 };
             } else {
-                m.scroll = m.scroll.saturating_add(1);
+                match input_move_vertical(m, -1) {
+                    InputMove::Moved => {}
+                    InputMove::AtTop => {
+                        if m.hist_idx >= 0 || m.input.is_empty() || input_cursor_row(m) == 0 {
+                            if !m.recall_history(-1) {
+                                scroll_by(m, 1);
+                            }
+                        } else {
+                            scroll_by(m, 1);
+                        }
+                    }
+                    InputMove::AtBottom => {}
+                }
             }
         }
         "down" => {
@@ -419,30 +487,78 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             } else if let Some(hits) = view::mention_active(m) {
                 m.mention_index = (m.mention_index + 1) % hits.len();
             } else {
-                m.scroll = m.scroll.saturating_sub(1);
+                let mut handled = false;
+                match input_move_vertical(m, 1) {
+                    InputMove::Moved => handled = true,
+                    InputMove::AtBottom => {
+                        if m.hist_idx >= 0 && m.recall_history(1) {
+                            handled = true;
+                        }
+                    }
+                    InputMove::AtTop => {}
+                }
+                if !handled {
+                    if m.scroll > 0 {
+                        scroll_by(m, -1);
+                    } else if m.question.is_none() {
+                        open_default_drawer(m);
+                    }
+                }
             }
         }
-        "pageup" => m.scroll = m.scroll.saturating_add(12),
-        "pagedown" => m.scroll = m.scroll.saturating_sub(12),
-        "left" => m.move_cursor(-1),
-        "right" => m.move_cursor(1),
-        "home" => m.cursor = 0,
-        "end" => m.cursor = m.input.chars().count(),
-        "wheel" => {
-            if k.button == 64 {
-                m.scroll = m.scroll.saturating_add(3);
+        "pageup" => scroll_by(m, 12),
+        "pagedown" => scroll_by(m, -12),
+        "left" => {
+            m.hist_idx = -1;
+            if let Some((lo, _)) = m.input_sel() {
+                m.cursor = lo;
+                m.clear_input_selection();
             } else {
-                m.scroll = m.scroll.saturating_sub(3);
+                m.move_cursor(-1);
             }
         }
-        "mouse" => {
-            // A left-button release is a single click; SGR sends press then
-            // release, so toggling on press would immediately fold back.
-            if !k.down && (k.button & 3) == 0 {
-                let _ = expand_at(m, k.y);
+        "right" => {
+            m.hist_idx = -1;
+            if let Some((_, hi)) = m.input_sel() {
+                m.cursor = hi;
+                m.clear_input_selection();
+            } else {
+                m.move_cursor(1);
             }
         }
-        "paste" => m.insert(&k.paste),
+        "home" => {
+            m.cursor = 0;
+            m.hist_idx = -1;
+        }
+        "end" => {
+            m.cursor = m.input.chars().count();
+            m.hist_idx = -1;
+        }
+        "wheel" => {
+            let delta = if k.button == 64 { 2 } else { -2 };
+            scroll_by(m, delta);
+        }
+        "mouse" => handle_mouse(c, m, &k),
+        "ctrl-v" | "empty-paste" => {
+            if m.question.is_none() {
+                paste_from_clipboard(c, m);
+            }
+        }
+        "paste" => {
+            if m.question.is_none() {
+                if let Some(paths) = attach::extract_dropped_paths(&k.paste) {
+                    for p in paths {
+                        let name = std::path::Path::new(&p)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        m.attach_local_path(&p, &name);
+                    }
+                } else {
+                    m.insert(&attach::normalize_pasted_text(&k.paste));
+                }
+            }
+        }
         _ => {
             if let Some(ch) = k.rune {
                 if ch == '\n' {
@@ -530,6 +646,64 @@ fn apply_terminal_size(m: &mut Model, width: usize, height: usize) -> bool {
     true
 }
 
+fn open_verbosity(m: &mut Model) {
+    let cur = if m.verbosity.is_empty() {
+        "medium"
+    } else {
+        m.verbosity.as_str()
+    };
+    let index = ["low", "medium", "high"]
+        .iter()
+        .position(|l| *l == cur)
+        .unwrap_or(1);
+    m.overlay = Overlay::Verbosity { index };
+}
+
+fn set_verbosity(m: &mut Model, level: &str) {
+    if !matches!(level, "low" | "medium" | "high") {
+        m.notice = Some("Verbosity must be low, medium or high".into());
+        return;
+    }
+    m.verbosity = level.to_string();
+    if !m.home_dir.is_empty() {
+        let _ = std::fs::create_dir_all(&m.home_dir);
+        let _ = std::fs::write(
+            format!("{}/tui-verbosity", m.home_dir),
+            format!("{}\n", level),
+        );
+    }
+    m.notice = Some(format!("Verbosity set to {}", level));
+}
+
+fn cycle_verbosity(m: &mut Model) {
+    let cur = if m.verbosity.is_empty() {
+        "medium"
+    } else {
+        m.verbosity.as_str()
+    };
+    let next = match cur {
+        "low" => "medium",
+        "medium" => "high",
+        _ => "low",
+    };
+    set_verbosity(m, next);
+}
+
+fn open_default_drawer(m: &mut Model) {
+    let has_todos = !m.todos().is_empty();
+    let has_kids = !m.children().is_empty();
+    let tab = if !has_todos && has_kids { 1 } else { 0 };
+    open_drawer(m, tab);
+}
+
+fn open_drawer(m: &mut Model, tab: usize) {
+    m.overlay = Overlay::Drawer {
+        tab,
+        cursor: 0,
+        show_inactive: false,
+    };
+}
+
 fn toggle_plan(c: &Client, m: &mut Model) {
     let next = if m.mode() == "PLAN" {
         "execute"
@@ -608,10 +782,10 @@ fn answer_selected(c: &Client, m: &mut Model) {
 /// Sends the composer text. Returns true when the TUI should quit.
 fn send_input(c: &Client, m: &mut Model) -> bool {
     let text = m.input.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && m.attachments.is_empty() {
         return false;
     }
-    if text.starts_with('/') {
+    if m.attachments.is_empty() && text.starts_with('/') {
         // Clear the composer before running the command so keys typed while a
         // stop request is in flight cannot append into the command and resend
         // it as chat text.
@@ -627,11 +801,20 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
             }
         }
     }
-    let files = mention_files(m, &text);
+    m.push_history(&text);
+    let mut files = mention_files(m, &text);
+    for att in &m.attachments {
+        files.push(att.path.clone());
+    }
     m.input.clear();
     m.cursor = 0;
+    m.clear_input_selection();
     m.slash_index = 0;
     m.mention_index = 0;
+    m.attachments.clear();
+    m.attach_seq = 0;
+    m.hist_idx = -1;
+    m.remember_draft();
     m.stop_armed = false;
     if m.session_id.is_empty() {
         match c.create_session(&m.project) {
@@ -675,6 +858,42 @@ fn request_stop(c: &Client, m: &mut Model) {
         let _ = client.stop(&id);
     });
     m.notice = Some("Stopping turn...".into());
+}
+
+fn paste_from_clipboard(c: &Client, m: &mut Model) {
+    if let Some((name, data)) = attach::read_clipboard_image() {
+        match c.paste_upload(&name, &data) {
+            Ok(saved) => m.attach_local_path(&saved, &name),
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        }
+        return;
+    }
+    if let Some(file) = attach::read_clipboard_file() {
+        let name = std::path::Path::new(&file)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        m.attach_local_path(&file, &name);
+        return;
+    }
+    if let Some(txt) = attach::read_clipboard_text() {
+        if let Some(paths) = attach::extract_dropped_paths(&txt) {
+            for p in paths {
+                let name = std::path::Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                m.attach_local_path(&p, &name);
+            }
+            return;
+        }
+        m.insert(&attach::normalize_pasted_text(&txt));
+        return;
+    }
+    m.notice = Some("Clipboard is empty".into());
 }
 
 fn mention_files(m: &Model, text: &str) -> Vec<String> {
@@ -943,8 +1162,9 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             m.overlay = Overlay::Agents { index: 0 };
         }
         "/status" => open_context(m),
-        "/todos" => m.overlay = Overlay::Drawer { tab: 0 },
-        "/ps" => m.overlay = Overlay::Drawer { tab: 2 },
+        "/todos" | "/tasks" => open_drawer(m, 0),
+        "/subagents" => open_drawer(m, 1),
+        "/ps" | "/proc" | "/processes" => open_drawer(m, 2),
         "/queue" => {
             m.notice = Some("No queued prompts".into());
         }
@@ -966,26 +1186,30 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                 .unwrap_or_else(|| "full".to_string());
             m.notice = Some(format!("Toolset: {}", toolset));
         }
-        "/verbosity" => {
+        "/verbosity" | "/verbose" => {
             if rest.is_empty() {
-                m.notice = Some(format!("Verbosity: {} (low, medium, high)", m.verbosity));
-            } else if ["low", "medium", "high"].contains(&rest) {
-                m.verbosity = rest.to_string();
-                if !m.home_dir.is_empty() {
-                    let _ = std::fs::create_dir_all(&m.home_dir);
-                    let _ = std::fs::write(
-                        format!("{}/tui-verbosity", m.home_dir),
-                        format!("{}\n", rest),
-                    );
-                }
-                m.notice = Some(format!("Verbosity: {}", rest));
+                open_verbosity(m);
             } else {
-                m.notice = Some("Verbosity is one of low, medium, high".into());
+                set_verbosity(m, &rest.to_lowercase());
             }
         }
-        "/attach" | "/paste" => {
-            m.notice = Some(format!("{}: attach files with @path in the composer", cmd));
+        "/attach" => {
+            if rest.is_empty() {
+                m.notice = Some("Type a local path after /attach, or use /paste".into());
+            } else if let Some(paths) = attach::extract_dropped_paths(rest) {
+                for p in paths {
+                    let name = std::path::Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    m.attach_local_path(&p, &name);
+                }
+            } else {
+                m.notice = Some(format!("File not found: {}", rest.trim()));
+                m.notice_err = true;
+            }
         }
+        "/paste" => paste_from_clipboard(c, m),
         "/execute" => {
             if !m.session_id.is_empty() {
                 if let Err(e) = c.set_mode(&m.session_id, "execute") {
@@ -1669,11 +1893,79 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
             _ if k.is("r") => refresh_mcp(c, m),
             _ => {}
         },
-        Overlay::Drawer { tab } => match k.name.as_str() {
+        Overlay::Drawer {
+            tab,
+            cursor,
+            show_inactive,
+        } => match k.name.as_str() {
             "esc" => m.overlay = Overlay::None,
-            "tab" | "right" => m.overlay = Overlay::Drawer { tab: (tab + 1) % 3 },
-            "shift-tab" | "left" => m.overlay = Overlay::Drawer { tab: (tab + 2) % 3 },
+            "tab" | "right" => open_drawer(m, (tab + 1) % 3),
+            "shift-tab" | "left" => open_drawer(m, (tab + 2) % 3),
+            "ctrl-a" => {
+                m.overlay = Overlay::Drawer {
+                    tab,
+                    cursor: 0,
+                    show_inactive: !show_inactive,
+                };
+            }
+            "up" => {
+                if cursor == 0 {
+                    m.overlay = Overlay::None;
+                } else {
+                    m.overlay = Overlay::Drawer {
+                        tab,
+                        cursor: cursor - 1,
+                        show_inactive,
+                    };
+                }
+            }
+            "down" => {
+                let n = drawer_count(m, tab, show_inactive);
+                m.overlay = Overlay::Drawer {
+                    tab,
+                    cursor: (cursor + 1).min(n.saturating_sub(1)),
+                    show_inactive,
+                };
+            }
+            "enter" if tab == 1 => {
+                let kids = drawer_children(m, show_inactive);
+                if let Some(kid) = kids.get(cursor) {
+                    let id = kid.str_or("id", "");
+                    m.overlay = Overlay::None;
+                    if !id.is_empty() {
+                        open_session(c, m, &id);
+                    }
+                }
+            }
             _ if k.is("q") => m.overlay = Overlay::None,
+            _ => {
+                let n = drawer_count(m, tab, show_inactive);
+                if n > 0 && cursor >= n {
+                    m.overlay = Overlay::Drawer {
+                        tab,
+                        cursor: n - 1,
+                        show_inactive,
+                    };
+                }
+            }
+        },
+        Overlay::Verbosity { index } => match k.name.as_str() {
+            "esc" => m.overlay = Overlay::None,
+            "up" => {
+                m.overlay = Overlay::Verbosity {
+                    index: index.saturating_sub(1),
+                };
+            }
+            "down" => {
+                m.overlay = Overlay::Verbosity {
+                    index: (index + 1).min(2),
+                };
+            }
+            "enter" => {
+                let level = ["low", "medium", "high"][index.min(2)];
+                set_verbosity(m, level);
+                m.overlay = Overlay::None;
+            }
             _ => {}
         },
         Overlay::Effort { index } => match k.name.as_str() {
@@ -1720,9 +2012,608 @@ fn lines_len(over: &Overlay, fallback: usize) -> usize {
     }
 }
 
+fn is_wheel(k: &Key) -> bool {
+    k.name == "wheel" && k.down && (k.button == 64 || k.button == 65)
+}
+
+fn wheel_step(k: &Key) -> i32 {
+    if k.button == 64 {
+        1
+    } else {
+        -1
+    }
+}
+
+fn scroll_max(m: &Model) -> Option<usize> {
+    if m.view_rows == 0 {
+        None
+    } else {
+        Some(m.total_rows.saturating_sub(m.view_rows))
+    }
+}
+
+fn scroll_by(m: &mut Model, delta: i32) {
+    if let Some(max) = scroll_max(m) {
+        let cur = m.scroll.min(max) as i32;
+        m.scroll = (cur + delta).clamp(0, max as i32) as usize;
+    } else if delta >= 0 {
+        m.scroll = m.scroll.saturating_add(delta as usize);
+    } else {
+        m.scroll = m.scroll.saturating_sub((-delta) as usize);
+    }
+}
+
+/// Applies a batch of terminal keys, coalescing trackpad wheel bursts so one
+/// frame moves a bounded number of rows and never overshoots the scroll ends.
+fn process_keys(c: &Client, m: &mut Model, batch: &[Key], quit: &mut bool) -> bool {
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < batch.len() {
+        if is_wheel(&batch[i]) && matches!(m.overlay, Overlay::None) {
+            let mut delta = 0i32;
+            let mut ticks = 0i32;
+            while i < batch.len() && is_wheel(&batch[i]) {
+                delta += wheel_step(&batch[i]);
+                ticks += 1;
+                i += 1;
+            }
+            if delta == 0 {
+                continue;
+            }
+            let step = if ticks == 1 { delta * 2 } else { delta };
+            let step = step.clamp(-10, 10);
+            let before = m.scroll;
+            scroll_by(m, step);
+            if m.scroll != before {
+                changed = true;
+            }
+            continue;
+        }
+        handle_key(c, m, batch[i].clone(), quit);
+        changed = true;
+        i += 1;
+        if *quit {
+            break;
+        }
+    }
+    changed
+}
+
+fn drawer_is_active(v: &Value) -> bool {
+    let st = v.str_or("state", "");
+    st != "" && st != "idle" && st != "stopped" && st != "failed"
+}
+
+fn drawer_children(m: &Model, show_inactive: bool) -> Vec<Value> {
+    m.children()
+        .into_iter()
+        .filter(|k| show_inactive || drawer_is_active(k))
+        .collect()
+}
+
+fn drawer_count(m: &Model, tab: usize, show_inactive: bool) -> usize {
+    match tab {
+        0 => m.todos().len(),
+        1 => drawer_children(m, show_inactive).len(),
+        _ => 0,
+    }
+}
+
+enum InputMove {
+    Moved,
+    AtTop,
+    AtBottom,
+}
+
+fn input_layout(m: &Model) -> (Vec<view::InputLine>, usize, usize, usize, usize, usize) {
+    let inner = view::composer_inner(m);
+    let layout = view::layout_input(&m.input, inner);
+    let (row, col) = view::cursor_in_layout(&layout, m.cursor);
+    let max_vis = (m.height.max(10) / 3).clamp(4, 14);
+    let vis = layout.len().min(max_vis);
+    let max_scroll = layout.len().saturating_sub(vis);
+    let mut sc = 0usize;
+    if row >= vis {
+        sc = row + 1 - vis;
+    }
+    sc = sc.min(max_scroll);
+    let left = view::composer_left(m);
+    (layout, left, sc, vis, row, col)
+}
+
+fn input_cursor_row(m: &Model) -> usize {
+    let (_, _, _, _, row, _) = input_layout(m);
+    row
+}
+
+fn input_move_vertical(m: &mut Model, dir: i32) -> InputMove {
+    if m.input.is_empty() {
+        return if dir < 0 {
+            InputMove::AtTop
+        } else {
+            InputMove::AtBottom
+        };
+    }
+    let (layout, _, _, _, row, col) = input_layout(m);
+    if dir < 0 {
+        if row > 0 {
+            m.cursor = view::rune_at_layout(&layout, row - 1, col);
+            m.clear_input_selection();
+            return InputMove::Moved;
+        }
+        InputMove::AtTop
+    } else {
+        if row + 1 < layout.len() {
+            m.cursor = view::rune_at_layout(&layout, row + 1, col);
+            m.clear_input_selection();
+            return InputMove::Moved;
+        }
+        InputMove::AtBottom
+    }
+}
+
+fn composer_rune_at(m: &Model, x: usize, y: usize) -> usize {
+    if m.box_top == 0 {
+        return m.cursor;
+    }
+    let (layout, left, sc, vis, _, _) = input_layout(m);
+    let text_start_x = left + 3;
+    let local = y as isize - (m.box_top as isize + 1);
+    if local < 0 || local >= vis as isize {
+        return m.cursor;
+    }
+    let row = sc + local as usize;
+    let col = x.saturating_sub(text_start_x);
+    view::rune_at_layout(&layout, row, col)
+}
+
+fn extend_input_horizontal(m: &mut Model, dir: isize) {
+    let n = m.input.chars().count() as isize;
+    if m.sel_anchor.is_none() {
+        m.sel_anchor = Some(m.cursor);
+    }
+    m.cursor = ((m.cursor as isize) + dir).clamp(0, n) as usize;
+    if Some(m.cursor) == m.sel_anchor {
+        m.sel_anchor = None;
+    }
+    m.hist_idx = -1;
+}
+
+fn extend_input_vertical(m: &mut Model, dir: i32) -> bool {
+    if m.input.is_empty() {
+        return false;
+    }
+    if m.sel_anchor.is_none() {
+        m.sel_anchor = Some(m.cursor);
+    }
+    let (layout, _, _, _, row, col) = input_layout(m);
+    if dir < 0 && row > 0 {
+        m.cursor = view::rune_at_layout(&layout, row - 1, col);
+    } else if dir > 0 && row + 1 < layout.len() {
+        m.cursor = view::rune_at_layout(&layout, row + 1, col);
+    }
+    if Some(m.cursor) == m.sel_anchor {
+        m.sel_anchor = None;
+    }
+    m.hist_idx = -1;
+    true
+}
+
+fn move_word(m: &mut Model, dir: isize) {
+    let chars: Vec<char> = m.input.chars().collect();
+    let mut pos = m.cursor.min(chars.len());
+    if dir < 0 {
+        while pos > 0 && chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        while pos > 0 && !chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+    } else {
+        while pos < chars.len() && !chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        while pos < chars.len() && chars[pos].is_whitespace() {
+            pos += 1;
+        }
+    }
+    m.cursor = pos;
+    m.clear_input_selection();
+    m.hist_idx = -1;
+}
+
+fn chat_start_row(m: &Model) -> usize {
+    let max_start = m.total_rows.saturating_sub(m.view_rows);
+    max_start.saturating_sub(m.scroll).min(max_start)
+}
+
+fn chat_coords(m: &Model, x: usize, y: usize) -> Option<(usize, usize)> {
+    if m.trans_plain.is_empty() || m.view_rows == 0 || y == 0 {
+        return None;
+    }
+    let rel = (y as isize - 1) - m.header_rows as isize;
+    if rel < 0 || rel >= m.view_rows as isize {
+        return None;
+    }
+    let row = chat_start_row(m) + rel as usize;
+    if row >= m.trans_plain.len() {
+        return None;
+    }
+    let line_w = m.trans_plain[row].chars().count();
+    let col = x.saturating_sub(1).min(line_w);
+    Some((row, col))
+}
+
+fn copy_input_selection(m: &mut Model) {
+    let Some((lo, hi)) = m.input_sel() else {
+        return;
+    };
+    let chars: Vec<char> = m.input.chars().collect();
+    let txt: String = chars[lo..hi].iter().collect();
+    if selection::write_clipboard_text(&txt) {
+        m.notice = Some(format!("Copied {} chars", txt.chars().count()));
+        m.notice_err = false;
+    }
+}
+
+fn copy_chat_selection(m: &mut Model) {
+    let txt = m.chat_selection_text();
+    if txt.is_empty() {
+        return;
+    }
+    if selection::write_clipboard_text(&txt) {
+        m.notice = Some(format!("Copied {} chars", txt.chars().count()));
+        m.notice_err = false;
+    }
+}
+
+fn copy_active_selection(m: &mut Model) {
+    if m.chat_sel().is_some() {
+        copy_chat_selection(m);
+    } else {
+        copy_input_selection(m);
+    }
+}
+
+fn handle_mouse(_c: &Client, m: &mut Model, k: &Key) {
+    let btn = k.button & !(4 | 8 | 16);
+    if !k.down {
+        let was_input = m.input_selecting;
+        let was_chat = m.chat_selecting;
+        m.input_selecting = false;
+        m.chat_selecting = false;
+        if was_input {
+            if m.input_sel().is_some() {
+                copy_input_selection(m);
+            } else {
+                m.clear_input_selection();
+            }
+            return;
+        }
+        if was_chat {
+            if m.chat_sel().is_some() {
+                copy_chat_selection(m);
+            } else {
+                m.clear_chat_selection();
+                let _ = expand_at(m, k.y);
+            }
+            return;
+        }
+        if (k.button & 3) == 0 && k.name == "mouse" {
+            let _ = expand_at(m, k.y);
+        }
+        return;
+    }
+    if btn == 32 {
+        if m.input_selecting && !m.input.is_empty() {
+            m.cursor = composer_rune_at(m, k.x, k.y);
+        } else if m.chat_selecting {
+            if let Some((row, col)) = chat_coords(m, k.x, k.y) {
+                m.chat_head = Some((row, col));
+            }
+        }
+        return;
+    }
+    if btn != 0 {}
+    if btn != 0 {
+        return;
+    }
+    let in_box = m.box_rows > 0 && k.y >= m.box_top && k.y < m.box_top + m.box_rows;
+    if in_box {
+        m.clear_chat_selection();
+        if !m.input.is_empty() {
+            let left = view::composer_left(m);
+            let (_, _, sc, vis, _, _) = input_layout(m);
+            let local = k.y as isize - (m.box_top as isize + 1);
+            if local >= 0 && (local as usize) < vis && k.x >= left + 3 {
+                let _ = sc;
+                let pos = composer_rune_at(m, k.x, k.y);
+                m.cursor = pos;
+                m.sel_anchor = Some(pos);
+                m.input_selecting = true;
+                m.hist_idx = -1;
+            }
+        } else {
+            m.clear_input_selection();
+        }
+        return;
+    }
+    if let Some((row, col)) = chat_coords(m, k.x, k.y) {
+        m.clear_input_selection();
+        m.chat_anchor = Some((row, col));
+        m.chat_head = Some((row, col));
+        m.chat_selecting = true;
+    } else {
+        m.clear_chat_selection();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_view(m: &mut Model) {
+        let (_, rows, meta) = view::render_frame_meta(m);
+        m.row_item = rows;
+        m.header_rows = meta.header_rows;
+        m.view_rows = meta.view_rows;
+        m.total_rows = meta.total_rows;
+        m.trans_plain = meta.trans_plain;
+        m.box_top = meta.box_top;
+        m.box_rows = meta.box_rows;
+    }
+
+    #[test]
+    fn verbosity_slash_opens_picker_and_applies_level() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let dir = std::env::temp_dir().join(format!("st-verb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut m = Model::new(80, 24, "0.6.9", &dir.to_string_lossy());
+        run_slash(&c, &mut m, "/verbosity");
+        assert_eq!(m.overlay, Overlay::Verbosity { index: 1 });
+        let frame = view::frame_text(&m);
+        assert!(frame.contains("Verbosity"));
+        assert!(frame.contains("low"));
+        assert!(frame.contains("high"));
+        let down = Key::named("down");
+        handle_overlay_key(&c, &mut m, &down, &mut false);
+        assert_eq!(m.overlay, Overlay::Verbosity { index: 2 });
+        let enter = Key::named("enter");
+        handle_overlay_key(&c, &mut m, &enter, &mut false);
+        assert_eq!(m.overlay, Overlay::None);
+        assert_eq!(m.verbosity, "high");
+        let saved = std::fs::read_to_string(dir.join("tui-verbosity")).unwrap_or_default();
+        assert_eq!(saved.trim(), "high");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_l_cycles_verbosity_and_drawer_opens_on_down_at_bottom() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        let ctrl_l = Key::named("ctrl-l");
+        let mut quit = false;
+        handle_key(&c, &mut m, ctrl_l.clone(), &mut quit);
+        assert_eq!(m.verbosity, "high");
+        handle_key(&c, &mut m, ctrl_l, &mut quit);
+        assert_eq!(m.verbosity, "low");
+        m.session = Some(
+            json::parse(
+                r#"{"id":"s1","mode":"execute","todos":[{"content":"Lint project","status":"completed"},{"content":"Run tests","status":"in_progress"}],"children":[{"id":"sub_1","agent":"Reviewer","title":"Audit PR","state":"idle"}]}"#,
+            )
+            .unwrap(),
+        );
+        m.session_id = "s1".into();
+        let down = Key::named("down");
+        handle_key(&c, &mut m, down.clone(), &mut quit);
+        assert!(matches!(
+            m.overlay,
+            Overlay::Drawer {
+                tab: 0,
+                cursor: 0,
+                show_inactive: false
+            }
+        ));
+        let frame = view::frame_text(&m);
+        for want in [
+            "Todos 1/2",
+            "Subagents",
+            "Shells",
+            "[✓] Lint project",
+            "[▸] Run tests",
+            "tabs ←/→",
+        ] {
+            assert!(frame.contains(want), "drawer missing {}", want);
+        }
+        let right = Key::named("right");
+        handle_overlay_key(&c, &mut m, &right, &mut quit);
+        assert!(matches!(
+            m.overlay,
+            Overlay::Drawer {
+                tab: 1,
+                cursor: 0,
+                show_inactive: false
+            }
+        ));
+        let frame = view::frame_text(&m);
+        assert!(frame.contains("No active subagents"));
+        let ctrl_a = Key::named("ctrl-a");
+        handle_overlay_key(&c, &mut m, &ctrl_a, &mut quit);
+        let frame = view::frame_text(&m);
+        assert!(frame.contains("Audit PR"));
+        let up = Key::named("up");
+        handle_overlay_key(&c, &mut m, &up, &mut quit);
+        assert_eq!(m.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn down_while_scrolled_up_scrolls_instead_of_opening_drawer() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.scroll = 5;
+        let mut quit = false;
+        handle_key(&c, &mut m, Key::named("down"), &mut quit);
+        assert_eq!(m.overlay, Overlay::None);
+        assert_eq!(m.scroll, 4);
+    }
+
+    #[test]
+    fn up_down_recall_input_history_then_open_drawer() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.push_history("first");
+        m.push_history("second");
+        let mut quit = false;
+        let up = Key::named("up");
+        let down = Key::named("down");
+        handle_key(&c, &mut m, up.clone(), &mut quit);
+        assert_eq!(m.input, "second");
+        handle_key(&c, &mut m, up.clone(), &mut quit);
+        assert_eq!(m.input, "first");
+        handle_key(&c, &mut m, down.clone(), &mut quit);
+        assert_eq!(m.input, "second");
+        handle_key(&c, &mut m, down.clone(), &mut quit);
+        assert_eq!(m.input, "");
+        assert_eq!(m.hist_idx, -1);
+        handle_key(&c, &mut m, down, &mut quit);
+        assert!(matches!(m.overlay, Overlay::Drawer { tab: 0, .. }));
+    }
+
+    #[test]
+    fn multiline_composer_up_moves_cursor_without_touching_history() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.push_history("old");
+        m.input = "row one\nrow two".into();
+        m.cursor = m.input.chars().count();
+        let mut quit = false;
+        handle_key(&c, &mut m, Key::named("up"), &mut quit);
+        assert_eq!(m.input, "row one\nrow two");
+        assert!(m.cursor < m.input.chars().count());
+        assert_eq!(m.scroll, 0);
+    }
+
+    #[test]
+    fn shift_arrows_select_input_and_typing_replaces_selection() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.session_id = "s1".into();
+        m.input = "abcdef".into();
+        m.cursor = 1;
+        let mut quit = false;
+        let right = Key::named("shift-right");
+        for _ in 0..3 {
+            handle_key(&c, &mut m, right.clone(), &mut quit);
+        }
+        assert_eq!(m.input_sel(), Some((1, 4)));
+        let frame = view::frame_text(&m);
+        assert!(!frame.contains("\x1b[7m"));
+        assert!(frame.contains(&format!("{}bcd", m.theme.edge)));
+        handle_key(&c, &mut m, Key::named("backspace"), &mut quit);
+        assert_eq!(m.input, "aef");
+        assert_eq!(m.cursor, 1);
+        m.cursor = 0;
+        handle_key(&c, &mut m, right.clone(), &mut quit);
+        handle_key(&c, &mut m, right, &mut quit);
+        let ch = Key::ch('X');
+        handle_key(&c, &mut m, ch, &mut quit);
+        assert_eq!(m.input, "Xf");
+    }
+
+    #[test]
+    fn mouse_drag_selects_composer_text_and_highlights_it() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.session_id = "s1".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "hi".into(),
+            ..Default::default()
+        });
+        m.input = "hello world today".into();
+        m.cursor = m.input.chars().count();
+        sync_view(&mut m);
+        let left = view::composer_left(&m);
+        let text_x = left + 3;
+        let text_y = m.box_top + 1;
+        let mut press = Key::named("mouse");
+        press.x = text_x + 6;
+        press.y = text_y;
+        press.down = true;
+        handle_key(&c, &mut m, press, &mut false);
+        let mut drag = Key::named("mouse");
+        drag.button = 32;
+        drag.x = text_x + 11;
+        drag.y = text_y;
+        drag.down = true;
+        handle_key(&c, &mut m, drag, &mut false);
+        assert_eq!(m.input_sel(), Some((6, 11)));
+        let frame = view::frame_text(&m);
+        assert!(!frame.contains("\x1b[7m"));
+        assert!(frame.contains(&format!("{}world", m.theme.edge)));
+        let mut release = Key::named("mouse");
+        release.x = text_x + 11;
+        release.y = text_y;
+        handle_key(&c, &mut m, release, &mut false);
+        m.insert("ronto");
+        assert_eq!(m.input, "hello ronto today");
+    }
+
+    #[test]
+    fn mouse_drag_selects_chat_text_and_esc_clears() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.session_id = "s1".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "First line alpha beta\nSecond line gamma delta".into(),
+            ..Default::default()
+        });
+        sync_view(&mut m);
+        let (row, col) = m
+            .trans_plain
+            .iter()
+            .enumerate()
+            .find_map(|(i, l)| {
+                l.find("alpha beta")
+                    .map(|byte| (i, l[..byte].chars().count()))
+            })
+            .expect("assistant row with alpha beta");
+        let max_start = m.total_rows.saturating_sub(m.view_rows);
+        let start = max_start.saturating_sub(m.scroll).min(max_start);
+        let screen_y = m.header_rows + (row - start) + 1;
+        let mut press = Key::named("mouse");
+        press.x = col + 1;
+        press.y = screen_y;
+        press.down = true;
+        handle_key(&c, &mut m, press, &mut false);
+        let mut drag = Key::named("mouse");
+        drag.button = 32;
+        drag.x = col + 11;
+        drag.y = screen_y;
+        drag.down = true;
+        handle_key(&c, &mut m, drag, &mut false);
+        assert_eq!(m.chat_selection_text(), "alpha beta");
+        let frame = view::frame_text(&m);
+        assert!(frame.contains("\x1b[7m"));
+        let mut release = Key::named("mouse");
+        release.x = col + 11;
+        release.y = screen_y;
+        handle_key(&c, &mut m, release, &mut false);
+        assert_eq!(m.chat_selection_text(), "alpha beta");
+        handle_key(&c, &mut m, Key::named("esc"), &mut false);
+        assert!(m.chat_sel().is_none());
+    }
+
+    #[test]
+    fn copy_sel_key_parses_from_kitty_cmd_c() {
+        let keys = keys::parse(b"\x1b[99;9u\x1b[1;2C").0;
+        assert_eq!(keys[0].name, "copy-sel");
+        assert_eq!(keys[1].name, "shift-right");
+    }
 
     #[test]
     fn terminal_resize_marks_frame_changed() {
@@ -1868,5 +2759,161 @@ mod tests {
         assert!(m.input.is_empty());
         assert_eq!(m.notice.as_deref(), Some("Stopping turn..."));
         assert!(!m.stop_armed);
+    }
+
+    fn wheel(button: i32) -> Key {
+        Key {
+            name: "wheel".into(),
+            button,
+            down: true,
+            ..Key::named("wheel")
+        }
+    }
+
+    #[test]
+    fn wheel_bursts_are_coalesced_and_clamped_at_ends() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.total_rows = 100;
+        m.view_rows = 10;
+        m.scroll = 1;
+        let mut quit = false;
+        let burst: Vec<Key> = (0..20).map(|_| wheel(64)).collect();
+        assert!(process_keys(&c, &mut m, &burst, &mut quit));
+        assert_eq!(m.scroll, 11, "burst capped at ten rows per tick");
+        assert!(process_keys(&c, &mut m, &[wheel(65)], &mut quit));
+        assert_eq!(m.scroll, 9, "single notch moves two rows");
+        m.scroll = 90;
+        assert!(
+            !process_keys(&c, &mut m, &[wheel(64)], &mut quit),
+            "top clamp"
+        );
+        assert_eq!(m.scroll, 90);
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        assert_eq!(m.scroll, 66);
+        m.scroll = 0;
+        handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
+        assert_eq!(m.scroll, 0);
+    }
+
+    #[test]
+    fn pending_buffer_parses_past_the_key_batch_cap() {
+        let mut pending = Vec::new();
+        let line = format!("/attach /tmp/a very long file path with words and spaces\r");
+        pending.extend_from_slice(line.as_bytes());
+        let parsed = parse_pending(&mut pending);
+        assert_eq!(parsed.len(), line.chars().count());
+        assert_eq!(parsed.last().unwrap().name, "enter");
+        assert!(pending.is_empty());
+        let mut partial = "é".as_bytes()[..1].to_vec();
+        assert!(parse_pending(&mut partial).is_empty());
+        assert_eq!(partial.len(), 1, "incomplete rune stays pending");
+    }
+
+    #[test]
+    fn bracketed_paste_crlf_is_normalized_and_files_become_badges() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let dir = std::env::temp_dir().join(format!("st-paste-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("demo.png");
+        std::fs::write(&img, b"png").unwrap();
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        let mut quit = false;
+        let mut paste = Key::named("paste");
+        paste.paste = "one\r\ntwo\rthree\r\n".into();
+        handle_key(&c, &mut m, paste.clone(), &mut quit);
+        assert_eq!(m.input, "one\ntwo\nthree\n");
+        for _ in 0..12 {
+            handle_key(&c, &mut m, paste.clone(), &mut quit);
+        }
+        let layout = view::layout_input(&m.input, 30);
+        assert!(layout.len() > 10, "multiline paste wraps into rows");
+        assert!(!m.input.contains('\r'));
+
+        // Dropped file path arrives as a bracketed paste and queues a badge.
+        let mut drop = Key::named("paste");
+        drop.paste = img.to_string_lossy().replace(' ', "\\ ");
+        handle_key(&c, &mut m, drop.clone(), &mut quit);
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].tag, "[Image 1]");
+        assert!(m.attachments[0].is_image);
+        assert!(m.input.contains("[Image 1] "));
+        handle_key(&c, &mut m, Key::named("ctrl-u"), &mut quit);
+        assert!(m.input.is_empty());
+        assert!(m.attachments.is_empty());
+        assert_eq!(m.attach_seq, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_badge_deletes_atomically_and_cursor_steps_over_it() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let dir = std::env::temp_dir().join(format!("st-badge-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"png").unwrap();
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.insert("see ");
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        assert_eq!(m.input, "see [Image 1] ");
+        let mut quit = false;
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        handle_key(&c, &mut m, Key::named("backspace"), &mut quit);
+        assert_eq!(m.input, "see  ", "one backspace removes the whole token");
+        assert!(m.attachments.is_empty());
+
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        assert_eq!(m.cursor, 4, "left arrow jumps cleanly over the badge");
+        handle_key(&c, &mut m, Key::named("delete"), &mut quit);
+        assert_eq!(m.input, "see   ", "one delete removes the whole token");
+        assert!(m.attachments.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_persists_attachments_and_drops_removed_files() {
+        let dir = std::env::temp_dir().join(format!("st-draft-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"png").unwrap();
+        let home = dir.to_string_lossy().to_string();
+        let mut m = Model::new(80, 24, "0.6.9", &home);
+        m.session_id = "sess_A".into();
+        m.insert("check ");
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        m.remember_draft();
+
+        let mut b = Model::new(80, 24, "0.6.9", &home);
+        b.session_id = "sess_A".into();
+        b.load_draft();
+        assert_eq!(b.input, m.input);
+        assert_eq!(b.attachments.len(), 1);
+        assert_eq!(b.attachments[0].tag, "[Image 1]");
+        assert_eq!(b.attach_seq, 1);
+
+        std::fs::remove_file(&img).unwrap();
+        b.load_draft();
+        assert_eq!(b.attachments.len(), 0, "missing local file is dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_wheel_notch_moves_two_rows() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.total_rows = 100;
+        m.view_rows = 10;
+        let mut quit = false;
+        assert!(process_keys(&c, &mut m, &[wheel(64)], &mut quit));
+        assert_eq!(m.scroll, 2);
+        assert!(process_keys(&c, &mut m, &[wheel(65)], &mut quit));
+        assert_eq!(m.scroll, 0);
+        assert!(!process_keys(&c, &mut m, &[wheel(65)], &mut quit));
     }
 }

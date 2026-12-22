@@ -4,6 +4,7 @@
 //! palette and inline slash/@ completion.
 
 use crate::json::{self, Value};
+use crate::tui::attach;
 use crate::tui::border;
 use crate::tui::markdown;
 use crate::tui::mentions;
@@ -11,9 +12,12 @@ use crate::tui::model::{Item, Model, Overlay, TurnFooter};
 use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 
 const BOX_LEFT: usize = 2;
+const CARD_LEAD: usize = 4;
+const CARD_RIGHT_PAD: usize = 2;
 const PLACEHOLDER: &str = r#"Ask anything... "SHIP IT!!!" /commands"#;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SCRIM_PREFIX: &str = "\x1b[48;2;9;8;10m\x1b[2m\x1b[38;2;117;106;112m";
+const SHADOW_BG: &str = "\x1b[48;2;2;2;4m";
 
 /// Visible width of a styled string, ignoring ANSI escapes.
 pub fn width_of(s: &str) -> usize {
@@ -54,6 +58,22 @@ fn strip_ansi(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Background text on the same row as a modal box, split around its columns
+/// so the dimmed transcript stays visible in the margins instead of being
+/// replaced by a blank scrim rectangle.
+fn dim_margins(base: &str, line: &str, w: usize, oleft: usize) -> (String, String) {
+    let plain = strip_ansi(base);
+    let mut chars: Vec<char> = plain.chars().take(w).collect();
+    while chars.len() < w {
+        chars.push(' ');
+    }
+    let left_end = oleft.min(w);
+    let left: String = chars[..left_end].iter().collect();
+    let right_start = (oleft + width_of(line)).min(w);
+    let right: String = chars[right_start..].iter().collect();
+    (left, right)
 }
 
 fn clip_plain(s: &str, w: usize) -> String {
@@ -188,14 +208,28 @@ fn lines_of(s: &str) -> Vec<String> {
 }
 
 pub fn render(m: &Model, out_writer: impl FnOnce(String)) {
-    let (out, _) = render_frame(m);
+    let (out, _, _) = render_frame_meta(m);
     out_writer(out);
 }
 
-/// Renders the frame and also returns, for every terminal row, the transcript
-/// item index that owns it (-1 for chrome or gaps). Mouse click-to-expand maps
-/// a click row back through this owner list.
+#[derive(Debug, Clone, Default)]
+pub struct FrameMeta {
+    pub header_rows: usize,
+    pub view_rows: usize,
+    pub total_rows: usize,
+    pub trans_plain: Vec<String>,
+    pub box_top: usize,
+    pub box_rows: usize,
+}
+
+/// Renders the frame and returns, for every terminal row, the transcript item
+/// index that owns it (-1 for chrome or gaps).
 pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
+    let (s, r, _) = render_frame_meta(m);
+    (s, r)
+}
+
+pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     let h = m.height.max(10);
     let w = m.width.max(24);
     let th = &m.theme;
@@ -209,7 +243,12 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
 
     let dock = dock_lines(m, w, left, th);
     let card = m.permission.is_some() || m.question.is_some();
-    let (box_rows, cursor_row, cursor_col, cursor_visible) = composer_box(m, w, h, th, left, card);
+    let (mut box_rows, cursor_row, cursor_col, cursor_visible) =
+        composer_box(m, w, h, th, left, card);
+    let mut meta = FrameMeta {
+        box_rows: box_rows.len(),
+        ..Default::default()
+    };
     let header = if blank {
         Vec::new()
     } else {
@@ -227,6 +266,9 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
 
     let mut frame: Vec<String> = Vec::new();
     let mut row_items: Vec<i64> = Vec::new();
+    let mut view_start = 0usize;
+    let mut view_total = 0usize;
+    let mut view_max_start = 0usize;
     if blank {
         let hero = hero_block(m, w, th);
         let content_h = hero.len() + dock.len() + box_rows.len();
@@ -240,10 +282,26 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
         let total = content.len();
         let max_start = total.saturating_sub(trans_rows);
         let start = max_start.saturating_sub(m.scroll).min(max_start);
+        view_start = start;
+        view_total = total;
+        view_max_start = max_start;
+        meta.header_rows = header_len;
+        meta.view_rows = trans_rows;
+        meta.total_rows = total;
+        meta.trans_plain = content.iter().map(|s| strip_ansi(s)).collect();
+        let chat_sel = m.chat_sel();
         for i in 0..trans_rows {
             if start + i < total {
-                frame.push(content[start + i].clone());
-                let owner = owners.get(start + i).copied().unwrap_or(-1);
+                let idx = start + i;
+                let mut line = content[idx].clone();
+                if let Some(sel) = chat_sel {
+                    let line_w = meta.trans_plain[idx].chars().count();
+                    if let Some((lo, hi)) = sel.row_cols(idx, line_w) {
+                        line = crate::tui::selection::highlight_ansi_range(&line, lo, hi, th);
+                    }
+                }
+                frame.push(line);
+                let owner = owners.get(idx).copied().unwrap_or(-1);
                 row_items.push(owner);
             } else {
                 frame.push(String::new());
@@ -252,7 +310,12 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
         }
     }
     frame.extend(dock);
+    if !blank && !box_rows.is_empty() && view_total > trans_rows && view_start < view_max_start {
+        let below = view_total - trans_rows - view_start;
+        box_rows[0] = patch_scroll_badge(&box_rows[0], below, w, left, th);
+    }
     let box_top = frame.len();
+    meta.box_top = box_top + 1;
     let has_box = !box_rows.is_empty();
     frame.extend(box_rows);
     if blank {
@@ -273,9 +336,14 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
 
     let mut overlay_active = false;
     let mut live_preview = false;
+    let mut shadow: Option<(usize, usize, usize, usize)> = None;
     if let Some((box_lines, top, oleft, lp)) = build_overlay(m, w, h, th) {
         overlay_active = true;
         live_preview = lp;
+        let box_w = box_lines.first().map(|l| width_of(l)).unwrap_or(0);
+        if box_w > 0 {
+            shadow = Some((top, oleft, box_w, box_lines.len()));
+        }
         let mut next = vec![String::new(); h];
         for row in 0..h {
             let base = frame.get(row).cloned().unwrap_or_default();
@@ -283,31 +351,17 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
             if live_preview {
                 if in_box {
                     let line = &box_lines[row - top];
-                    let lw = width_of(line);
-                    let right = w.saturating_sub(oleft + lw);
-                    next[row] = format!(
-                        "\x1b[2m{}{}{}\x1b[2m{}\x1b[0m",
-                        " ".repeat(oleft),
-                        line,
-                        RESET,
-                        " ".repeat(right)
-                    );
+                    let (left, right) = dim_margins(&base, line, w, oleft);
+                    next[row] = format!("\x1b[2m{}{}{}\x1b[0m", left, line, right);
                 } else {
                     next[row] = format!("\x1b[2m{}\x1b[0m", base);
                 }
             } else if in_box {
                 let line = &box_lines[row - top];
-                let lw = width_of(line);
-                let right = w.saturating_sub(oleft + lw);
+                let (left, right) = dim_margins(&base, line, w, oleft);
                 next[row] = format!(
                     "{}{}{}{}{}{}{}",
-                    SCRIM_PREFIX,
-                    " ".repeat(oleft),
-                    RESET,
-                    line,
-                    SCRIM_PREFIX,
-                    " ".repeat(right),
-                    RESET
+                    SCRIM_PREFIX, left, RESET, line, SCRIM_PREFIX, right, RESET
                 );
             } else {
                 let plain = clip_styled(&strip_ansi(&base), w);
@@ -325,17 +379,75 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     }
 
     let mut out = String::new();
-    out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    if m.sync_updates {
+        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    } else {
+        out.push_str("\x1b[?25l\x1b[H");
+    }
     for i in 0..h {
         let line = write_line(&frame[i], w, &th.page);
         out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
     }
+    if !overlay_active && !blank && view_total > trans_rows {
+        let (thumb_top, thumb_bot) = scroll_thumb(view_start, trans_rows, view_total);
+        for row_idx in 0..trans_rows {
+            let frame_row = header_len + row_idx;
+            if frame_row >= h {
+                break;
+            }
+            let bar = if row_idx >= thumb_top && row_idx < thumb_bot {
+                format!("{}{}{}", th.ok, "┃", RESET)
+            } else {
+                format!("{}{}{}", th.muted, "│", RESET)
+            };
+            out.push_str(&format!("\x1b[{};{}H{}{}", frame_row + 1, w, th.page, bar));
+        }
+    }
+    if let Some((top, oleft, box_w, box_h)) = shadow {
+        // Drop shadow on the right and bottom edges of the modal gives the
+        // window depth over the dimmed backdrop without a full screen box.
+        for i in 1..box_h {
+            let row = top + i + 1;
+            if row < 1 || row > h {
+                continue;
+            }
+            if oleft + box_w + 1 <= w {
+                let sw = 2usize.min(w.saturating_sub(oleft + box_w));
+                out.push_str(&format!(
+                    "\x1b[{};{}H{}{}{}",
+                    row,
+                    oleft + box_w + 1,
+                    SHADOW_BG,
+                    " ".repeat(sw),
+                    RESET
+                ));
+            }
+        }
+        let bot_row = top + box_h + 1;
+        if bot_row >= 1 && bot_row <= h && oleft + 3 <= w {
+            let sw = box_w.min(w.saturating_sub(oleft + 2));
+            out.push_str(&format!(
+                "\x1b[{};{}H{}{}{}",
+                bot_row,
+                oleft + 3,
+                SHADOW_BG,
+                " ".repeat(sw),
+                RESET
+            ));
+        }
+    }
     if !overlay_active && cursor_visible && has_box {
         let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
-        out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
-    } else {
+        if m.sync_updates {
+            out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
+        } else {
+            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
+        }
+    } else if m.sync_updates {
         out.push_str("\x1b[?25l\x1b[?2026l");
+    } else {
+        out.push_str("\x1b[?25l");
     }
     let mut row_map = vec![-1i64; h];
     if !blank {
@@ -346,7 +458,41 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
             }
         }
     }
-    (out, row_map)
+    (out, row_map, meta)
+}
+
+pub fn scroll_thumb(start: usize, view: usize, total: usize) -> (usize, usize) {
+    if total <= view || view == 0 {
+        return (0, 0);
+    }
+    let size = ((view * view) / total).max(1);
+    let max_start = total - view;
+    let top = if max_start > 0 {
+        (start * (view - size)) / max_start
+    } else {
+        0
+    };
+    (top, top + size)
+}
+
+fn patch_scroll_badge(_existing: &str, below: usize, w: usize, left: usize, th: &Theme) -> String {
+    let badge = format!(" ↓ {} lines · End ", below);
+    let badge_w = badge.chars().count();
+    let dashes = w.saturating_sub(2 * left + badge_w).max(1);
+    let gap = format!("{}{}", th.page, " ".repeat(left));
+    format!(
+        "{}{}{}{}{}{}{}{}{}{}",
+        th.page,
+        " ".repeat(left),
+        th.bg_user,
+        th.ok,
+        "╴".repeat(dashes),
+        BOLD,
+        badge,
+        BOLD_OFF,
+        RESET,
+        gap
+    )
 }
 
 fn write_line(s: &str, w: usize, page: &str) -> String {
@@ -860,39 +1006,43 @@ fn composer_box(
     let max_vis = (h / 3).clamp(4, 14);
     let margin = " ".repeat(left);
 
-    let (rows, cursor_row0, cursor_col, total): (Vec<String>, usize, usize, usize) =
-        if m.input.is_empty() {
-            let ph = if m.question.is_some() {
-                "Type your custom answer and press Enter (Esc to go back)"
-            } else {
-                PLACEHOLDER
-            };
-            let mut wrapped = wrap_text(ph, inner.max(1));
-            if wrapped.is_empty() {
-                wrapped.push(String::new());
-            }
-            let total = wrapped.len();
-            (wrapped, 0, 0, total)
+    let (rows, line_starts, cursor_row0, cursor_col, total): (
+        Vec<String>,
+        Vec<usize>,
+        usize,
+        usize,
+        usize,
+    ) = if m.input.is_empty() {
+        let ph = if m.question.is_some() {
+            "Type your custom answer and press Enter (Esc to go back)"
         } else {
-            let layout = layout_input(&m.input, inner);
-            let (r, c) = cursor_in_layout(&layout, m.cursor);
-            let total = layout.len();
-            let vis = layout.len().min(max_vis);
-            let max_scroll = layout.len().saturating_sub(vis);
-            let mut sc = m.scroll.min(max_scroll);
-            if sc > r {
-                sc = r;
-            } else if r >= sc + vis {
-                sc = r + 1 - vis;
-            }
-            sc = sc.min(max_scroll);
-            let rows: Vec<String> = layout[sc..sc + vis]
-                .iter()
-                .map(|l| l.text.clone())
-                .collect();
-            let cr = r.saturating_sub(sc);
-            (rows, cr, c, total)
+            PLACEHOLDER
         };
+        let mut wrapped = wrap_text(ph, inner.max(1));
+        if wrapped.is_empty() {
+            wrapped.push(String::new());
+        }
+        let total = wrapped.len();
+        (wrapped, Vec::new(), 0, 0, total)
+    } else {
+        let layout = layout_input(&m.input, inner);
+        let (r, c) = cursor_in_layout(&layout, m.cursor);
+        let total = layout.len();
+        let vis = layout.len().min(max_vis);
+        let max_scroll = layout.len().saturating_sub(vis);
+        let mut sc = 0usize;
+        if r >= vis {
+            sc = r + 1 - vis;
+        }
+        sc = sc.min(max_scroll);
+        let rows: Vec<String> = layout[sc..sc + vis]
+            .iter()
+            .map(|l| l.text.clone())
+            .collect();
+        let starts: Vec<usize> = layout[sc..sc + vis].iter().map(|l| l.start).collect();
+        let cr = r.saturating_sub(sc);
+        (rows, starts, cr, c, total)
+    };
     let empty_input = m.input.is_empty();
     let animating = m.busy;
     let title = composer_title(m);
@@ -949,11 +1099,16 @@ fn composer_box(
 
     let mut out: Vec<String> = Vec::new();
     out.push(top);
+    let input_sel = m.input_sel();
     for (i, r) in rows.iter().enumerate() {
+        let clipped = clip_plain(r, inner);
         let content = if empty_input {
-            format!("{}{}{}", th.muted, clip_plain(r, inner), RESET)
+            format!("{}{}{}", th.muted, clipped, RESET)
+        } else if let Some((lo, hi)) = input_sel {
+            let start = line_starts.get(i).copied().unwrap_or(0);
+            crate::tui::selection::style_input_selection(&clipped, start, lo, hi, th)
         } else {
-            format!("{}{}{}", th.text, clip_plain(r, inner), RESET)
+            style_input_with_tags(&clipped, th)
         };
         out.push(line(&content, (i + 1) as f64, i == 0));
     }
@@ -1031,19 +1186,19 @@ fn composer_box(
     );
     out.push(bottom);
 
-    let cursor_visible = empty_input || cursor_row0 < rows.len();
+    let cursor_visible = (empty_input || cursor_row0 < rows.len()) && input_sel.is_none();
     (out, cursor_row0, cursor_col, cursor_visible)
 }
 
 #[derive(Debug, Clone, Default)]
-struct InputLine {
-    text: String,
-    start: usize,
-    end: usize,
-    next: usize,
+pub struct InputLine {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub next: usize,
 }
 
-fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
+pub fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
     let w = w.max(1);
     let mut out: Vec<InputLine> = Vec::new();
     let mut pos = 0usize;
@@ -1070,7 +1225,7 @@ fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
             if rem > w {
                 take = w;
                 next_off = offset + w;
-                for k in (offset + w..=offset + w).rev() {
+                for k in (offset + 1..=offset + w).rev() {
                     if k > offset && chars[k - 1] == ' ' {
                         take = k - offset;
                         next_off = k;
@@ -1111,7 +1266,7 @@ fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
     out
 }
 
-fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
+pub fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
     if lines.is_empty() {
         return (0, 0);
     }
@@ -1140,33 +1295,35 @@ fn cursor_in_layout(lines: &[InputLine], cursor: usize) -> (usize, usize) {
     (lines.len() - 1, last.text.chars().count())
 }
 
+pub fn rune_at_layout(lines: &[InputLine], row: usize, col: usize) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let row = row.min(lines.len() - 1);
+    let l = &lines[row];
+    let line_len = l.end.saturating_sub(l.start);
+    l.start + col.min(line_len)
+}
+
+pub fn composer_left(m: &Model) -> usize {
+    let w = m.width.max(24);
+    if empty(m) {
+        let bw = w.saturating_sub(4).min(84);
+        (w.saturating_sub(bw) / 2).max(1)
+    } else {
+        BOX_LEFT
+    }
+}
+
+pub fn composer_inner(m: &Model) -> usize {
+    let w = m.width.max(24);
+    w.saturating_sub(2 * composer_left(m) + 3).max(1)
+}
+
 fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
     let mut chips: Vec<String> = Vec::new();
-    if m.project.is_empty() || m.input.is_empty() {
-        return chips;
-    }
-    for tok in m.input.split_whitespace() {
-        let t = tok.trim_start_matches(['(', '[', '"', '\'']);
-        let Some(rest) = t.strip_prefix('@') else {
-            continue;
-        };
-        let p = rest.trim_end_matches([')', ']', '"', '\'', ',', '.', ';', ':']);
-        if p.is_empty() {
-            continue;
-        }
-        let full = std::path::Path::new(&m.project).join(p);
-        if !full.is_file() {
-            continue;
-        }
-        let base = std::path::Path::new(p)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| p.to_string());
-        let lower = p.to_lowercase();
-        let is_img = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-            .iter()
-            .any(|ext| lower.ends_with(ext));
-        let (badge, col) = if is_img {
+    for pa in &m.attachments {
+        let (badge, col) = if pa.is_image {
             ("img", th.warn.as_str())
         } else {
             ("file", th.accent.as_str())
@@ -1180,11 +1337,42 @@ fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
             BOLD_OFF,
             RESET,
             th.subtle,
-            clip_plain(&base, 22)
+            clip_plain(&pa.name, 22)
         ));
         chips.last_mut().unwrap().push_str(RESET);
     }
     chips
+}
+
+/// Highlights `[Image N]` and `[File N]` attachment badges inside a composer
+/// line without changing its visible column width.
+fn style_input_with_tags(s: &str, th: &Theme) -> String {
+    let spans = attach::attach_rune_spans(s);
+    if spans.is_empty() {
+        return format!("{}{}{}", th.text, s, RESET);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut prev = 0usize;
+    for (lo, hi) in spans {
+        if lo > prev {
+            out.push_str(&th.text);
+            out.extend(&chars[prev..lo]);
+        }
+        out.push_str(&th.bg_select);
+        out.push_str(BOLD);
+        out.push_str(&th.warn);
+        out.extend(&chars[lo..hi]);
+        out.push_str(BOLD_OFF);
+        out.push_str(RESET);
+        prev = hi;
+    }
+    if prev < chars.len() {
+        out.push_str(&th.text);
+        out.extend(&chars[prev..]);
+    }
+    out.push_str(RESET);
+    out
 }
 
 fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
@@ -1196,7 +1384,45 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
     };
     let mut lines: Vec<String> = Vec::new();
     let mut owners: Vec<i64> = Vec::new();
-    for (i, it) in m.items.iter().enumerate() {
+    let mut explore = ExploreCounts::default();
+    let mut explore_owner = 0usize;
+    let mut explore_active = false;
+    let mut i = 0usize;
+    while i < m.items.len() {
+        let it = &m.items[i];
+        // A granted permission is already visible on the tool row that follows
+        // it; keeping the pre-tool confirmation row duplicated every command.
+        if it.kind == "permission" && it.outcome != "deny" && it.outcome != "denied" {
+            i += 1;
+            continue;
+        }
+        let explore_kind = if verb == "low" && it.kind == "tool" && !it.expanded {
+            let failed = it.exit.map(|c| c != 0).unwrap_or(false);
+            let skipped = it.output.starts_with("not run:");
+            if failed || skipped {
+                None
+            } else {
+                explore_kind_for(&it.tool_name)
+            }
+        } else {
+            None
+        };
+        if let Some(kind) = explore_kind {
+            if !explore_active {
+                explore_active = true;
+                explore_owner = i;
+                explore = ExploreCounts::default();
+            }
+            explore.add(kind);
+            i += 1;
+            continue;
+        }
+        if explore_active {
+            let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+            lines.push(row);
+            owners.push(explore_owner as i64);
+            explore_active = false;
+        }
         let spin = m.tick as usize;
         let rendered = match it.kind.as_str() {
             "user" => render_user(it, w, inner, th),
@@ -1217,25 +1443,39 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
             _ => Vec::new(),
         };
         if rendered.is_empty() {
+            i += 1;
             continue;
+        }
+        let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
+        if verb == "low" && is_card && lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+            lines.push(String::new());
+            owners.push(-1);
         }
         let mut item_lines: Vec<String> = Vec::new();
         if it.kind == "reasoning" {
-            let expanded = it.expanded || verb == "high";
-            if expanded {
-                for l in rendered {
-                    item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_think, th));
-                }
-            } else {
-                // Collapsed thoughts read as a single Grok-like muted line.
+            if verb == "low" && !it.expanded {
+                // One compact amber line replaces the tinted card so thoughts
+                // stay identifiable without competing with tool output.
                 for l in rendered {
                     item_lines.push(format!("{}  {}", th.page, l));
                 }
+            } else {
+                let rail = format!("{}┊{}", th.warn, RESET);
+                item_lines.extend(rail_card(&rendered, w, &th.bg_think, &rail, th));
             }
         } else if it.kind == "tool" || it.kind == "proc" {
-            for l in rendered {
-                item_lines.push(span_with_body(&l, w, BOX_LEFT, BOX_LEFT, &th.bg_code, th));
+            if verb == "low" {
+                // Low verbosity keeps tools as one flat line; read-only runs
+                // were collapsed above into an Explored summary.
+                for l in rendered {
+                    item_lines.push(format!("{}  {}", th.page, l));
+                }
+            } else {
+                let rail = format!("{}▌{}", tool_color(&it.tool_name, th), RESET);
+                item_lines.extend(rail_card(&rendered, w, &th.bg_code, &rail, th));
             }
+        } else if it.kind == "assistant" {
+            item_lines.extend(frame_assistant_card(&rendered, w, BOX_LEFT, th));
         } else if it.kind == "user" && it.agent.is_empty() {
             item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
         } else {
@@ -1247,9 +1487,23 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
             lines.push(l);
             owners.push(i as i64);
         }
-        // The gap after a card is not clickable, like the Go owner list.
-        lines.push(String::new());
-        owners.push(-1);
+        let low_flat = verb == "low"
+            && !is_card
+            && matches!(
+                it.kind.as_str(),
+                "reasoning" | "tool" | "proc" | "permission" | "status"
+            );
+        if !low_flat {
+            // The gap after a card is not clickable, like the Go owner list.
+            lines.push(String::new());
+            owners.push(-1);
+        }
+        i += 1;
+    }
+    if explore_active {
+        let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+        lines.push(row);
+        owners.push(explore_owner as i64);
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -1258,59 +1512,163 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
     (lines, owners)
 }
 
-fn span_with_body(body: &str, w: usize, left: usize, right: usize, bg: &str, th: &Theme) -> String {
+#[derive(Clone, Copy, PartialEq)]
+enum ExploreKind {
+    Read,
+    Search,
+    Fetch,
+}
+
+#[derive(Default)]
+struct ExploreCounts {
+    reads: usize,
+    searches: usize,
+    fetches: usize,
+}
+
+impl ExploreCounts {
+    fn add(&mut self, kind: ExploreKind) {
+        match kind {
+            ExploreKind::Read => self.reads += 1,
+            ExploreKind::Search => self.searches += 1,
+            ExploreKind::Fetch => self.fetches += 1,
+        }
+    }
+}
+
+fn explore_kind_for(name: &str) -> Option<ExploreKind> {
+    match name {
+        "read" | "read_image" => Some(ExploreKind::Read),
+        "grep" | "web_search" => Some(ExploreKind::Search),
+        "web_fetch" => Some(ExploreKind::Fetch),
+        _ => None,
+    }
+}
+
+fn explore_summary(c: &ExploreCounts, th: &Theme) -> String {
+    fn plural(n: usize, one: &str, many: &str) -> String {
+        format!("{} {}", n, if n == 1 { one } else { many })
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if c.reads > 0 {
+        parts.push(plural(c.reads, "read", "reads"));
+    }
+    if c.searches > 0 {
+        parts.push(plural(c.searches, "search", "searches"));
+    }
+    if c.fetches > 0 {
+        parts.push(plural(c.fetches, "fetch", "fetches"));
+    }
+    format!(
+        "{}→{} {}{}Explored:{} {}{}{}",
+        th.teal,
+        RESET,
+        BOLD,
+        th.teal,
+        RESET,
+        th.subtle,
+        parts.join(", "),
+        RESET
+    )
+}
+
+fn tool_color<'a>(name: &str, th: &'a Theme) -> &'a str {
+    match name {
+        "bash" => th.text.as_str(),
+        "edit" | "write" => th.accent.as_str(),
+        "read" | "read_image" | "grep" | "web_search" | "web_fetch" => th.teal.as_str(),
+        "subagent" | "send_message" => th.edge.as_str(),
+        _ => th.accent.as_str(),
+    }
+}
+
+fn rail_pad_row(w: usize, left: usize, right: usize, bg: &str, rail: &str, th: &Theme) -> String {
     let inner = w.saturating_sub(left + right).max(1);
-    let pad_body = format!(" {}", body);
-    let clipped = clip_styled(&pad_body, inner);
-    let content = reapply_bg(&clipped, bg);
-    let pad = inner.saturating_sub(width_of(&content));
     format!(
         "{}{}{}{}{}{}{}{}{}{}",
         th.page,
         " ".repeat(left),
+        bg,
+        rail,
+        bg,
+        " ".repeat(inner.saturating_sub(1)),
+        RESET,
+        th.page,
+        " ".repeat(right),
+        ""
+    )
+}
+
+fn span_with_rail(
+    body: &str,
+    w: usize,
+    left: usize,
+    right: usize,
+    bg: &str,
+    rail: &str,
+    th: &Theme,
+) -> String {
+    let inner = w.saturating_sub(left + right).max(1);
+    let content_w = inner.saturating_sub(CARD_LEAD + CARD_RIGHT_PAD).max(1);
+    let clipped = clip_styled(body, content_w);
+    let content = reapply_bg(&clipped, bg);
+    let pad = content_w.saturating_sub(width_of(&content)) + CARD_RIGHT_PAD;
+    format!(
+        "{}{}{}{}{}   {}{}{}{}{}{}",
+        th.page,
+        " ".repeat(left),
+        bg,
+        rail,
         bg,
         content,
         " ".repeat(pad),
         RESET,
         th.page,
         " ".repeat(right),
-        RESET,
         ""
     )
 }
 
-fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
-    let box_w = w.saturating_sub(2 * margin).max(8);
-    let inner = box_w.saturating_sub(2).max(1);
-    let bg = &th.bg_user;
-    let margin_s = " ".repeat(margin);
-    let mut out: Vec<String> = Vec::new();
-    for (k, l) in body.iter().enumerate() {
-        let clipped = clip_styled(l, inner);
-        let content = reapply_bg(&clipped, bg);
-        let pad = inner.saturating_sub(width_of(&content));
-        let lead = if k == 0 {
-            format!("{}❯{} ", th.accent, bg)
-        } else {
-            format!("{}  ", bg)
-        };
-        out.push(format!(
-            "{}{}{}{}{}{}{}{}{}",
-            th.page,
-            margin_s,
-            bg,
-            lead,
-            content,
-            " ".repeat(pad),
-            RESET,
-            th.page,
-            margin_s
-        ));
+fn rail_card(body: &[String], w: usize, bg: &str, rail: &str, th: &Theme) -> Vec<String> {
+    let mut out = vec![rail_pad_row(w, BOX_LEFT, BOX_LEFT, bg, rail, th)];
+    for l in body {
+        out.push(span_with_rail(l, w, BOX_LEFT, BOX_LEFT, bg, rail, th));
     }
+    out.push(rail_pad_row(w, BOX_LEFT, BOX_LEFT, bg, rail, th));
     out
 }
 
-fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
+fn frame_message_card(
+    body: &[String],
+    w: usize,
+    margin: usize,
+    bg: &str,
+    head_rail: &str,
+    cont_rail: &str,
+    th: &Theme,
+) -> Vec<String> {
+    let mut out = vec![rail_pad_row(w, margin, margin, bg, cont_rail, th)];
+    for (k, l) in body.iter().enumerate() {
+        let rail = if k == 0 { head_rail } else { cont_rail };
+        out.push(span_with_rail(l, w, margin, margin, bg, rail, th));
+    }
+    out.push(rail_pad_row(w, margin, margin, bg, cont_rail, th));
+    out
+}
+
+fn frame_assistant_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
+    let head = format!("{}◆{}", th.accent, RESET);
+    let cont = format!("{}▏{}", th.accent, RESET);
+    frame_message_card(body, w, margin, &th.bg_card, &head, &cont, th)
+}
+
+fn frame_user_card(body: &[String], w: usize, margin: usize, th: &Theme) -> Vec<String> {
+    let head = format!("{}❯{}", th.accent, RESET);
+    let cont = format!("{}▌{}", th.edge, RESET);
+    frame_message_card(body, w, margin, &th.bg_user, &head, &cont, th)
+}
+
+fn render_user(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !it.agent.is_empty() {
         let body = {
@@ -1334,7 +1692,7 @@ fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
             }
         }
     } else {
-        let mut body = wrap_text(&it.content, w.saturating_sub(6).max(4));
+        let mut body = wrap_text(&it.content, inner.saturating_sub(3).max(4));
         if body.is_empty() {
             body.push(String::new());
         }
@@ -1399,7 +1757,7 @@ fn render_user(it: &Item, w: usize, _inner: usize, th: &Theme) -> Vec<String> {
 }
 
 fn render_assistant(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
-    let mut out = markdown::render(&it.content, inner.saturating_sub(2).max(8), th);
+    let mut out = markdown::render(&it.content, inner.saturating_sub(3).max(8), th);
     if let Some(f) = &it.footer {
         if let Some(line) = render_turn_footer(f, th) {
             out.push(String::new());
@@ -1440,18 +1798,30 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
 }
 
 fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) -> Vec<String> {
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let full = wrap_text(&it.content, content_w.saturating_sub(4).max(8));
     if verb == "low" && !it.expanded {
-        return Vec::new();
+        let preview = clip_plain(&one_line(&it.content), w.saturating_sub(19).max(12));
+        return vec![format!(
+            "{}✦{} {}{}Thought{} · {}{}{}",
+            th.warn, RESET, BOLD, th.warn, RESET, th.subtle, preview, RESET
+        )];
     }
-    let full = wrap_text(&it.content, w.saturating_sub(5).max(8));
     if it.expanded || verb == "high" {
         let mut out = vec![format!(
-            "{}▾ Thought{}{} · {}{}{}",
-            th.subtle,
+            "{}▾{} {}{}Thought{} · {}{}{} lines{}",
+            th.warn,
+            RESET,
+            BOLD,
+            th.warn,
             RESET,
             th.muted,
             full.len(),
-            " lines",
+            "",
             RESET
         )];
         for l in full {
@@ -1459,18 +1829,20 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
         }
         return out;
     }
-    let preview = clip_plain(&one_line(&it.content), w.saturating_sub(22).max(10));
     let meta = if full.len() > 1 {
         format!("{} ({} lines){}", th.muted, full.len(), RESET)
     } else {
         String::new()
     };
-    vec![
-        format!(
-            "{}▸ Thought{}{} · {}{}",
-            th.subtle, RESET, meta, preview, th.muted
-        ) + RESET,
-    ]
+    let fixed = if full.len() > 1 { 23 } else { 12 };
+    let preview = clip_plain(
+        &one_line(&it.content),
+        content_w.saturating_sub(fixed).max(10),
+    );
+    vec![format!(
+        "{}▸{} {}{}Thought{}{}{} · {}{}{}",
+        th.warn, RESET, BOLD, th.warn, RESET, meta, RESET, th.subtle, preview, RESET
+    )]
 }
 
 fn render_tool(
@@ -1497,9 +1869,18 @@ fn render_tool(
     } else {
         ("done", th.ok.as_str())
     };
-    let right = format!("{}[{}]{}", state_col, state_label, RESET);
+    let mut right = format!("{}[{}]{}", state_col, state_label, RESET);
+    if verb == "low" && state_label == "done" {
+        right.clear();
+    }
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let text_w = content_w.saturating_sub(4).max(4);
     let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
-    let avail = w.saturating_sub(5).max(1);
+    let avail = content_w.max(1);
     let rw = width_of(&right);
     // Reserve the icon, its space, the gap and the whole status badge first.
     // The right side used to overflow by one cell and the frame clipped ']'.
@@ -1519,7 +1900,8 @@ fn render_tool(
     if !detail_raw.is_empty() && text_budget > used + 1 {
         detail_clip = clip_plain(&detail_raw, text_budget - used - 1);
     }
-    let mut head = format!("{} {}{}{}{}", icon, BOLD, th.accent, label_clip, RESET);
+    let label_col = tool_color(&it.tool_name, th);
+    let mut head = format!("{} {}{}{}{}", icon, BOLD, label_col, label_clip, RESET);
     if !summary_clip.is_empty() {
         head.push_str(&format!(" {}{}{}", th.text, summary_clip, RESET));
     }
@@ -1533,7 +1915,11 @@ fn render_tool(
     let mut out = vec![head];
     if !output.is_empty() && (verb != "low" || it.expanded || failed || skipped) {
         let body = lines_of(output);
-        let limit = if verb == "high" { 40 } else { 8 };
+        let limit = match verb {
+            "high" => 40,
+            "low" => 4,
+            _ => 4,
+        };
         let mut show = body.len();
         if !it.expanded && show > limit {
             show = limit;
@@ -1545,7 +1931,7 @@ fn render_tool(
                     "{}  │ {}{}",
                     th.muted,
                     RESET,
-                    style_diff_line(l, w.saturating_sub(5).max(4), th)
+                    style_diff_line(l, text_w, th)
                 ));
             } else {
                 out.push(format!(
@@ -1553,7 +1939,7 @@ fn render_tool(
                     th.muted,
                     RESET,
                     th.subtle,
-                    clip_plain(&sanitize_text(l), w.saturating_sub(5).max(4)),
+                    clip_plain(&sanitize_text(l), text_w),
                     RESET
                 ));
             }
@@ -2697,20 +3083,18 @@ fn build_overlay(
             Some((b, t, l, true))
         }
         Overlay::Sessions { index } => {
+            // Show only the (clipped) conversation title; internal session ids
+            // and timestamps were noisy in the session picker.
             let lines: Vec<String> = m
                 .sessions
                 .iter()
                 .map(|x| {
-                    format!(
-                        "{} {} {}",
-                        x.str_or("id", ""),
-                        if x.str_or("title", "").is_empty() {
-                            "untitled".into()
-                        } else {
-                            x.str_or("title", "")
-                        },
-                        x.str_or("updated", "")
-                    )
+                    let title = x.str_or("title", "");
+                    if title.is_empty() {
+                        "untitled".into()
+                    } else {
+                        title
+                    }
                 })
                 .collect();
             let lines = if lines.is_empty() {
@@ -2973,40 +3357,96 @@ fn build_overlay(
             );
             Some((b, t, l, false))
         }
-        Overlay::Drawer { tab } => {
-            let tabs = ["Todos", "Agents", "Shells"];
+        Overlay::Drawer {
+            tab,
+            cursor,
+            show_inactive,
+        } => {
+            let todos = m.todos();
+            let todo_done = todos
+                .iter()
+                .filter(|(_, s)| s == "done" || s == "completed")
+                .count();
+            let kids_all = m.children();
+            let kid_active = |k: &Value| {
+                let s = k.str_or("state", "");
+                s != "" && s != "idle" && s != "stopped" && s != "failed"
+            };
+            let kids: Vec<Value> = kids_all
+                .iter()
+                .filter(|k| *show_inactive || kid_active(k))
+                .cloned()
+                .collect();
+            let active_kids = kids_all.iter().filter(|k| kid_active(k)).count();
+            let mut todo_tab = format!("Todos {}/{}", todo_done, todos.len());
+            if todos.is_empty() {
+                todo_tab = "Todos".into();
+            }
+            let mut sub_tab = "Subagents".to_string();
+            if active_kids > 0 {
+                sub_tab.push_str(&format!(" {}", active_kids));
+            } else if *show_inactive && !kids_all.is_empty() {
+                sub_tab.push_str(&format!(" {}", kids_all.len()));
+            }
+            let tabs = [todo_tab, sub_tab, "Shells".to_string()];
             let mut lines: Vec<String> = Vec::new();
             match *tab {
                 0 => {
-                    let todos = m.todos();
                     if todos.is_empty() {
-                        lines.push("No todos in this session".to_string());
+                        lines.push("No active todos".to_string());
                     }
-                    for (c, st) in todos {
+                    let start = cursor.saturating_sub(3).min(todos.len().saturating_sub(7));
+                    for (_i, (c, st)) in todos.iter().enumerate().skip(start).take(7) {
                         let mark = match st.as_str() {
-                            "completed" | "done" => "✓",
-                            "in_progress" | "running" => "…",
-                            _ => "·",
+                            "completed" | "done" => "[✓]",
+                            "in_progress" | "running" => "[▸]",
+                            _ => "[ ]",
                         };
                         lines.push(format!("{} {}", mark, c));
                     }
                 }
                 1 => {
-                    let kids = m.children();
                     if kids.is_empty() {
-                        lines.push("No subagents in this session".to_string());
+                        if !kids_all.is_empty() && !*show_inactive {
+                            lines.push(format!(
+                                "No active subagents ({} finished, press ctrl+a to show)",
+                                kids_all.len()
+                            ));
+                        } else {
+                            lines.push("No active subagents".to_string());
+                        }
                     }
-                    for k in kids {
-                        lines.push(format!(
-                            "{} {} {}",
-                            k.str_or("id", ""),
-                            k.str_or("title", ""),
-                            k.str_or("state", "")
-                        ));
+                    for (_i, k) in kids.iter().enumerate().take(7) {
+                        let dot = if kid_active(k) { "●" } else { "○" };
+                        let title = {
+                            let t = k.str_or("title", "");
+                            if t.is_empty() {
+                                k.str_or("id", "").to_string()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let agent = {
+                            let a = k.str_or("agent", "");
+                            if a.is_empty() {
+                                "agent".to_string()
+                            } else {
+                                a.to_string()
+                            }
+                        };
+                        let state = {
+                            let s = k.str_or("state", "");
+                            if s.is_empty() {
+                                "idle".to_string()
+                            } else {
+                                s.to_string()
+                            }
+                        };
+                        lines.push(format!("{} {} {} · {}", dot, title, agent, state));
                     }
                 }
                 _ => {
-                    lines.push("Background shells are listed by the processes tool".to_string());
+                    lines.push("No active background shells".to_string());
                 }
             }
             let sub = tabs
@@ -3031,14 +3471,15 @@ fn build_overlay(
                     active: false,
                 })
                 .collect();
+            let cur = (*cursor).min(items.len().saturating_sub(1));
             let (b, t, l) = palette_box(
                 "Activity",
                 false,
                 "",
                 &sub,
                 &items,
-                0,
-                "Tab/←→ switch · Esc close",
+                cur,
+                "tabs ←/→ · ↑↓ move · ctrl+a inactive · Esc close",
                 w,
                 h,
                 th,
@@ -3073,6 +3514,51 @@ fn build_overlay(
             );
             Some((b, t, l, false))
         }
+        Overlay::Verbosity { index } => {
+            let levels: [(&str, &str); 3] = [
+                (
+                    "low",
+                    "Quiet: compact thoughts, one-line tools, grouped exploration",
+                ),
+                (
+                    "medium",
+                    "Balanced: collapsed thoughts and up to 4 lines of tool output",
+                ),
+                (
+                    "high",
+                    "Full detail: expanded thoughts and up to 40 lines of tool output",
+                ),
+            ];
+            let cur_level = if m.verbosity.is_empty() {
+                "medium"
+            } else {
+                m.verbosity.as_str()
+            };
+            let items: Vec<PaletteItem> = levels
+                .iter()
+                .map(|(l, hint)| PaletteItem {
+                    name: l.to_string(),
+                    badge: String::new(),
+                    category: String::new(),
+                    hint: hint.to_string(),
+                    active: *l == cur_level,
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Verbosity",
+                false,
+                "",
+                "Controls transcript detail (saved in tui-verbosity)",
+                &items,
+                cur,
+                "↑↓ move · Enter apply · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
     }
 }
 
@@ -3086,7 +3572,7 @@ pub fn frame_text(m: &Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::model::Model;
+    use crate::tui::model::{AttachmentView, Model};
 
     #[test]
     fn home_frame_has_emblem_wordmark_and_palette() {
@@ -3137,7 +3623,10 @@ mod tests {
         });
         let chat = frame_text(&m);
         let plain = strip_ansi(&chat);
-        assert!(plain.contains("❯ ship it"));
+        assert!(
+            plain.contains("❯   ship it"),
+            "user card has horizontal padding"
+        );
         assert!(plain.contains("[done]"));
         assert!(plain.contains("echo hi"));
         assert!(plain.contains("╭"));
@@ -3203,6 +3692,186 @@ mod tests {
         assert!(frame.contains("New session"));
         assert!(frame.contains("ctrl+n"));
         assert!(frame.contains("Model & agent"));
+        assert!(
+            frame.contains(SHADOW_BG),
+            "modal draws a right/bottom drop shadow"
+        );
+    }
+
+    #[test]
+    fn assistant_card_low_verbosity_and_reasoning_tints_differ() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "Final answer line one\nFinal answer line two".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: "thinking hard".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let medium = frame_text(&m);
+        assert!(medium.contains("◆"), "assistant card gets an accent marker");
+        assert!(medium.contains(&m.theme.bg_card), "assistant body tinted");
+        assert!(medium.contains(&m.theme.bg_think), "reasoning tinted");
+        assert!(
+            medium.contains(&m.theme.bg_code),
+            "tool card tinted at medium"
+        );
+        assert!(medium.contains("[done]"), "medium shows done badge");
+        m.verbosity = "low".into();
+        let low = frame_text(&m);
+        assert!(low.contains("◆"));
+        assert!(
+            !low.contains(&m.theme.bg_code),
+            "low verbosity tools stay flat"
+        );
+        assert!(low.contains("echo hi"));
+        assert!(!low.contains("[done]"), "low drops the done badge");
+    }
+
+    #[test]
+    fn modal_keeps_dimmed_transcript_in_the_margins() {
+        let mut m = Model::new(120, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        let body = (0..30)
+            .map(|i| format!("MARGIN{} ", i).repeat(14))
+            .collect::<Vec<_>>()
+            .join("\n");
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: body,
+            ..Default::default()
+        });
+        m.overlay = Overlay::Commands {
+            filter: String::new(),
+            index: 0,
+        };
+        let frame = frame_text(&m);
+        let mut rows: Vec<String> = Vec::new();
+        for row in 1..=34 {
+            let start = frame.find(&format!("\x1b[{};1H", row)).unwrap();
+            let end = frame
+                .find(&format!("\x1b[{};1H", row + 1))
+                .unwrap_or(frame.len());
+            rows.push(strip_ansi(&frame[start..end]));
+        }
+        let mut kept = false;
+        for r in rows.iter().filter(|r| r.contains('│') || r.contains('╭')) {
+            let Some(border) = r.find('│').or_else(|| r.find('╭')) else {
+                continue;
+            };
+            let prefix = &r[..border];
+            let after = r
+                .rfind('│')
+                .or_else(|| r.rfind('╮'))
+                .map(|i| &r[i + 3..])
+                .unwrap_or("");
+            if prefix.contains("MARGIN") && after.contains('M') {
+                kept = true;
+                break;
+            }
+        }
+        assert!(
+            kept,
+            "dimmed transcript should remain in both margins around the modal"
+        );
+    }
+
+    #[test]
+    fn low_verbosity_groups_exploration_and_drops_duplicate_permissions() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.verbosity = "low".into();
+        m.items.push(Item {
+            kind: "permission".into(),
+            role: "system".into(),
+            content: "DUPLICATE_CMD".into(),
+            tool_name: "bash".into(),
+            outcome: "once".into(),
+            ..Default::default()
+        });
+        for path in ["a.rs", "b.rs"] {
+            m.items.push(Item {
+                kind: "tool".into(),
+                role: "tool".into(),
+                tool_name: "read".into(),
+                args: json::write_compact(&json::obj(vec![("path", json::s(path))])),
+                output: "OUTPUT_HIDDEN_AT_LOW".into(),
+                exit: Some(0),
+                ..Default::default()
+            });
+        }
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: json::write_compact(&json::obj(vec![("command", json::s("echo hi"))])),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let plain = strip_ansi(&frame_text(&m));
+        assert!(plain.contains("Explored: 2 reads"), "{:?}", plain);
+        assert!(plain.contains("echo hi"));
+        assert_eq!(plain.matches("echo hi").count(), 1);
+        assert!(!plain.contains("DUPLICATE_CMD"), "permission row folded");
+        assert!(!plain.contains("OUTPUT_HIDDEN_AT_LOW"));
+        assert!(!plain.contains("[done]"));
+    }
+
+    #[test]
+    fn verbosity_tiers_differ_in_thought_and_output_depth() {
+        let mut m = Model::new(100, 34, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: (1..=6)
+                .map(|n| format!("thought line {}", n))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 8"}"#.into(),
+            output: (1..=8)
+                .map(|n| format!("out {}", n))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            exit: Some(0),
+            ..Default::default()
+        });
+        m.verbosity = "low".into();
+        let low = strip_ansi(&frame_text(&m));
+        assert!(!low.contains("out 1"), "low hides successful output");
+        m.verbosity = "medium".into();
+        let medium = strip_ansi(&frame_text(&m));
+        assert!(medium.contains("out 4"), "medium shows preview");
+        assert!(!medium.contains("out 5"), "medium caps preview at 4 lines");
+        assert!(medium.contains("thought line 1"));
+        m.verbosity = "high".into();
+        let high = strip_ansi(&frame_text(&m));
+        assert!(high.contains("out 8"), "high expands tool output");
+        assert!(high.contains("thought line 6"), "high expands thoughts");
+        assert!(high.contains("(6 lines)") || high.contains("6 lines"));
     }
 
     #[test]
@@ -3368,7 +4037,11 @@ mod tests {
                     ..Default::default()
                 });
                 let (lines, _) = transcript(&m, width, &m.theme);
-                let hit = strip_ansi(&lines[0]);
+                let hit = lines
+                    .iter()
+                    .map(|l| strip_ansi(l))
+                    .find(|l| l.contains('$'))
+                    .unwrap_or_default();
                 assert!(
                     hit.trim_end().ends_with(want),
                     "width {} missing {} badge in {:?}",
@@ -3378,5 +4051,207 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn user_card_renders_attachment_chips_and_composer_shows_pending_chips() {
+        let mut m = Model::new(100, 32, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "check [Image 1]".into(),
+            attachments: vec![
+                AttachmentView {
+                    path: "/tmp/space.png".into(),
+                    kind: "image".into(),
+                    refused: String::new(),
+                },
+                AttachmentView {
+                    path: "/tmp/notes.txt".into(),
+                    kind: "file".into(),
+                    refused: String::new(),
+                },
+            ],
+            ..Default::default()
+        });
+        let plain = strip_ansi(&frame_text(&m));
+        for want in ["[Image 1]", "img", "space.png", "file", "notes.txt"] {
+            assert!(plain.contains(want), "user card missing {}", want);
+        }
+
+        m.attachments.push(crate::tui::model::PendingAttachment {
+            tag: "[Image 1]".into(),
+            name: "space.png".into(),
+            path: "/tmp/space.png".into(),
+            is_image: true,
+        });
+        m.attachments.push(crate::tui::model::PendingAttachment {
+            tag: "[File 2]".into(),
+            name: "notes.txt".into(),
+            path: "/tmp/notes.txt".into(),
+            is_image: false,
+        });
+        m.input = "look [Image 1] [File 2]".into();
+        m.cursor = m.input.chars().count();
+        let frame = frame_text(&m);
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("img space.png"), "composer chip missing");
+        assert!(plain.contains("file notes.txt"), "composer chip missing");
+        assert!(
+            frame.contains(&m.theme.bg_select),
+            "attachment tags highlighted"
+        );
+        assert!(frame.contains(&m.theme.warn), "image tag uses warn color");
+    }
+
+    #[test]
+    fn scroll_thumb_tracks_start_and_has_one_row_minimum() {
+        assert_eq!(scroll_thumb(0, 10, 10), (0, 0));
+        assert_eq!(scroll_thumb(0, 0, 50), (0, 0));
+        assert_eq!(scroll_thumb(0, 10, 100), (0, 1));
+        assert_eq!(scroll_thumb(45, 10, 100), (4, 5));
+        assert_eq!(scroll_thumb(90, 10, 100), (9, 10));
+        assert_eq!(scroll_thumb(5, 10, 30), (1, 4));
+    }
+
+    #[test]
+    fn transcript_scrollbar_and_jump_badge_render_when_scrolled_up() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.session_id = "s1".into();
+        for i in 0..60 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let frame = frame_text(&m);
+        assert!(frame.contains("┃"), "thumb drawn at bottom");
+        assert!(frame.contains("│"), "track drawn");
+        assert!(!frame.contains("lines · End"), "no jump badge at bottom");
+        m.scroll = 7;
+        let frame = frame_text(&m);
+        assert!(frame.contains("┃"), "thumb drawn scrolled up");
+        assert!(frame.contains("↓ 7 lines · End"), "jump badge on composer");
+        let bar_col = format!(";80H{}", m.theme.page);
+        assert!(
+            frame.contains(&bar_col),
+            "scrollbar painted in rightmost column"
+        );
+        assert!(
+            frame[frame.find(&bar_col).unwrap()..].contains("┃")
+                || frame[frame.find(&bar_col).unwrap()..].contains("│"),
+            "scrollbar cell painted after cursor move"
+        );
+    }
+
+    #[test]
+    fn transcript_cards_pad_content_on_both_axes() {
+        let mut m = Model::new(100, 34, "0.6.9", "");
+        m.session_id = "s1".into();
+        m.verbosity = "medium".into();
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "ship it".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "reasoning".into(),
+            role: "assistant".into(),
+            content: "thinking".into(),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"echo hi"}"#.into(),
+            output: "hi".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        m.items.push(Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "final".into(),
+            ..Default::default()
+        });
+        let (lines, _) = transcript(&m, 100, &m.theme);
+        let plains: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        let user = plains.iter().position(|l| l.contains("ship it")).unwrap();
+        assert!(lines[user - 1].contains(&m.theme.bg_user));
+        assert!(lines[user + 1].contains(&m.theme.bg_user));
+        assert!(!plains[user - 1].contains("ship it"));
+        assert!(plains[user].contains("❯   ship it"), "{:?}", plains[user]);
+        let thought = plains.iter().position(|l| l.contains("Thought")).unwrap();
+        assert!(lines[thought - 1].contains(&m.theme.bg_think));
+        assert!(lines[thought + 1].contains(&m.theme.bg_think));
+        assert!(
+            plains[thought].contains("┊   ▸ Thought"),
+            "{:?}",
+            plains[thought]
+        );
+        let tool = plains.iter().position(|l| l.contains("echo hi")).unwrap();
+        assert!(lines[tool - 1].contains(&m.theme.bg_code));
+        assert!(lines[tool + 1].contains(&m.theme.bg_code));
+        assert!(plains[tool].contains("▌   ✓ $"), "{:?}", plains[tool]);
+        let assistant = plains.iter().position(|l| l.contains("final")).unwrap();
+        assert!(lines[assistant - 1].contains(&m.theme.bg_card));
+        assert!(lines[assistant + 1].contains(&m.theme.bg_card));
+        assert!(
+            plains[assistant].contains("◆   ") && plains[assistant].contains("final"),
+            "{:?}",
+            plains[assistant]
+        );
+    }
+
+    #[test]
+    fn sessions_overlay_shows_only_the_conversation_title() {
+        let mut m = Model::new(100, 30, "0.6.9", "");
+        m.sessions.push(
+            json::parse(
+                r#"{"id":"s_deadbeef","title":"Fix modal backdrop","updated":"2026-12-22T00:00:00Z"}"#,
+            )
+            .unwrap(),
+        );
+        m.overlay = Overlay::Sessions { index: 0 };
+        let plain = strip_ansi(&frame_text(&m));
+        assert!(plain.contains("Fix modal backdrop"), "{:?}", plain);
+        assert!(!plain.contains("s_deadbeef"), "session id hidden");
+        assert!(!plain.contains("2026-12-22"), "timestamp hidden");
+    }
+
+    #[test]
+    fn composer_keeps_natural_leading_between_input_and_status_chips() {
+        let m = Model::new(100, 30, "0.6.9", "");
+        let (rows, _, _, _) = composer_box(&m, 100, 30, &m.theme, BOX_LEFT, false);
+        let plains: Vec<String> = rows.iter().map(|l| strip_ansi(l)).collect();
+        let input = plains
+            .iter()
+            .position(|l| l.contains("Ask anything"))
+            .unwrap();
+        let meta = plains.iter().position(|l| l.contains("execute")).unwrap();
+        assert_eq!(
+            meta,
+            input + 1,
+            "one extra blank row looked too tall: {:?}",
+            plains
+        );
+    }
+
+    #[test]
+    fn synchronized_updates_are_optional_for_tmux() {
+        let mut m = Model::new(100, 30, "0.6.9", "");
+        assert!(m.sync_updates);
+        let on = frame_text(&m);
+        assert!(on.contains("\x1b[?2026h"));
+        assert!(on.contains("\x1b[?2026l"));
+        m.sync_updates = false;
+        let off = frame_text(&m);
+        assert!(!off.contains("2026"), "no nested sync mode under tmux");
+        assert!(off.contains("\x1b[?25h"));
     }
 }

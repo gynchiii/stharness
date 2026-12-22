@@ -94,6 +94,17 @@ impl Client {
         self.request("POST", &format!("/api/sessions/{}/message", id), Some(&b))
     }
 
+    /// Stores pasted image or file bytes in the harness's local uploads
+    /// directory and returns the saved path.
+    pub fn paste_upload(&self, name: &str, data: &[u8]) -> std::result::Result<String, String> {
+        let b = obj(vec![
+            ("name", s(name)),
+            ("data", s(&crate::base64::encode(data))),
+        ]);
+        let v = self.request("POST", "/api/fs/paste", Some(&b))?;
+        Ok(v.str_or("path", "").to_string())
+    }
+
     pub fn stop(&self, id: &str) -> std::result::Result<Value, String> {
         self.request("POST", &format!("/api/sessions/{}/stop", id), None)
     }

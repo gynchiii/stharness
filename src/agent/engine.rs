@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::agent::event::{self, Publisher};
 use crate::agent::session::{Live, LiveState, Question, STATE_COMPACTING};
 use crate::agent::session::{
-    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_PREFLIGHT,
-    STATE_STOPPED, STATE_STREAMING,
+    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_LOADING,
+    STATE_PREFLIGHT, STATE_STOPPED, STATE_STREAMING,
 };
 use crate::config::config::{self, Config};
 use crate::config::Store;
@@ -333,7 +333,13 @@ impl Engine {
         if let Some(l) = self.live.lock().unwrap().get(id) {
             return Ok(l.clone());
         }
-        let sess = self.sessions.load(id)?;
+        let mut sess = self.sessions.load(id)?;
+        // A todo list left by an ordinary task with no approved plan is stale
+        // once the daemon reloads the session; clear it so old [3/5] strips do
+        // not outlive the work that created them.
+        if clear_stale_execute_todos(&mut sess) {
+            let _ = self.sessions.save(&sess);
+        }
         let live = Arc::new(Live::new(sess));
         let mut held = self.live.lock().unwrap();
         let entry = held.entry(id.to_string()).or_insert_with(|| live.clone());
@@ -464,8 +470,18 @@ impl Engine {
             if sess.title.is_empty() && !sess.named {
                 sess.title = store::title_from(text);
             }
+            let cleared = clear_stale_execute_todos(&mut sess);
             self.sessions.save(&sess)?;
             self.publish(id, event::message_event(&e));
+            if cleared {
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("todos")),
+                        ("todos", Value::Arr(Vec::new())),
+                    ]),
+                );
+            }
             seq
         };
         live.cancel
@@ -590,6 +606,9 @@ impl Engine {
         if !sess.model.is_empty() {
             fields.push(("model".to_string(), json::s(&sess.model)));
         }
+        if !sess.mode.is_empty() {
+            fields.push(("mode".to_string(), json::s(&sess.mode)));
+        }
         Some(Value::Obj(fields))
     }
 
@@ -611,6 +630,24 @@ impl Engine {
 
     fn run_turn(self: &Arc<Self>, id: &str, live: &Arc<Live>) {
         let started = Instant::now();
+        // A list whose every step is completed is cleared at the start of the
+        // next turn so an old plan never sticks in the activity strip.
+        {
+            let finished = {
+                let mut sess = live.session.lock().unwrap();
+                clear_finished_todos(&mut sess)
+            };
+            if finished {
+                let _ = self.save(live);
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("todos")),
+                        ("todos", Value::Arr(Vec::new())),
+                    ]),
+                );
+            }
+        }
         let result = self.run_turn_inner(id, live);
         let card = self.turn_card(live, started);
         self.note_card(live, &card);
@@ -672,13 +709,50 @@ impl Engine {
         if agent.url.is_empty() || agent.model.is_empty() {
             return Err("The active agent has no address or model: edit it in /agent".to_string());
         }
-        {
-            let mut sess = live.session.lock().unwrap();
-            sess.agent = agent.id.clone();
-            sess.model = agent.model.clone();
-        }
         let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
         let back: Arc<dyn Backend> = backend::make(client.clone());
+        let need_prepare = {
+            let mut sess = live.session.lock().unwrap();
+            if sess.agent != agent.id || sess.model != agent.model {
+                sess.agent = agent.id.clone();
+                sess.model = agent.model.clone();
+                sess.n_ctx = 0;
+                sess.n_ctx_source.clear();
+                sess.caps = Caps::default();
+                sess.features = Features::default();
+                sess.prepared = false;
+            }
+            !sess.prepared
+        };
+        // A router keeps a model unloaded until its first use. Preparing the
+        // model before the turn makes it answerable and reads its window and
+        // template once, so the first token does not pay for that discovery.
+        if need_prepare {
+            self.set_state(live, id, STATE_LOADING, true);
+            let cancel = live.cancel.clone();
+            let ready = match back.prepare(&agent.model, &cancel) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Err(if e.kind == KIND_CANCELED {
+                        "stopped".to_string()
+                    } else {
+                        e.message
+                    });
+                }
+            };
+            let mut sess = live.session.lock().unwrap();
+            if sess.agent == agent.id && sess.model == agent.model {
+                if ready.n_ctx > 0 {
+                    sess.n_ctx = ready.n_ctx;
+                    sess.n_ctx_source = ready.source.clone();
+                }
+                sess.caps = ready.caps.clone();
+                sess.features = ready.features.clone();
+                sess.prepared = true;
+            }
+            drop(sess);
+            let _ = self.save(live);
+        }
         let runner = self.runner_for(live, &cfg);
 
         // Undo snapshots reset per turn.
@@ -703,6 +777,9 @@ impl Engine {
         let max_calls = cfg.max_tool_calls.max(0);
         let mut calls_made = 0i64;
         let mut iteration = 0usize;
+        let mut carry_rounds = 0i32;
+        let mut carry_stalled = 0i32;
+        let mut carry_done = -1i32;
         let mut last_status = STATE_PREFLIGHT.to_string();
         loop {
             if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -769,7 +846,7 @@ impl Engine {
                 seed: agent.seed,
                 top_k: agent.top_k,
                 repeat_penalty: agent.repeat_penalty,
-                caps: llm::types::Caps::known_default(),
+                caps: sess_snap.caps.clone(),
                 max_tokens: agent.max_tokens.unwrap_or(0),
                 session: id.to_string(),
                 request_id: format!("req-{}", now_ms()),
@@ -875,8 +952,20 @@ impl Engine {
                 .ok();
 
             if res.tool_calls.is_empty() {
-                // No tool calls: the turn ended on the reply.
+                // No tool calls: the turn ended on the reply unless an approved
+                // plan still has steps left and this turn is its kickoff.
                 let _ = assistant_seq;
+                if !llm::types::cut_off(&res.finish_reason)
+                    && self.carry_on(
+                        id,
+                        live,
+                        &mut carry_rounds,
+                        &mut carry_stalled,
+                        &mut carry_done,
+                    )
+                {
+                    continue;
+                }
                 let _ = finish;
                 break;
             }
@@ -1288,10 +1377,22 @@ impl Engine {
                 slots: a.concurrency,
             })
             .collect();
-        let sv = prompts::SystemVars {
+        let fallback_today = today();
+        let head_date = prompt_date(sess, &fallback_today);
+        let session_ctx = prompts::session_context(&prompts::SessionContextVars {
             project: sess.project.clone(),
+            rules,
+            rules_name: rules_name.to_string(),
+            memory,
+        });
+        // Keep per-project path, project rules and session memory out of the
+        // system message. Chat templates place tool schemas after the system
+        // message, so keeping the system head project-agnostic preserves the
+        // entire system + tools KV prefix cache across projects and sessions.
+        let sv = prompts::SystemVars {
+            project: String::new(),
             os: std::env::consts::OS.to_string(),
-            date: today(),
+            date: head_date.clone(),
             can_ask: tool_names.iter().any(|t| t == "ask_user_question"),
             can_message: tool_names.iter().any(|t| t == "send_message"),
             can_search: tool_names.iter().any(|t| t == "web_search"),
@@ -1299,11 +1400,11 @@ impl Engine {
             subagent_wait: cfg.subagent_wait,
             launcher: String::new(),
             instructions: agent.instructions.clone(),
-            memory,
+            memory: Vec::new(),
             global_rules,
             global_rules_path: paths.home.join("AGENTS.md").to_string_lossy().to_string(),
-            rules,
-            rules_name: rules_name.to_string(),
+            rules: String::new(),
+            rules_name: String::new(),
             tools: tool_names.to_vec(),
             not_all_tools: sess.toolset != config::TOOLSET_FULL,
             mcp_servers: {
@@ -1338,6 +1439,12 @@ impl Engine {
             }
         }
         let mut out = vec![Message::text("system", &prompts::system(&sv))];
+        // The system prompt keeps the calendar day pinned to the session head,
+        // so the prompt prefix stays byte-identical across days and the KV
+        // cache is kept. A later day is announced by a note in the message
+        // history where the day actually changed, like ronto.
+        let mut cur_date = head_date.clone();
+        let mut ctx_injected = session_ctx.is_empty();
         for e in &sess.entries {
             if !e.in_context {
                 continue;
@@ -1345,6 +1452,21 @@ impl Engine {
             match e.kind.as_str() {
                 "user" => {
                     let mut text = e.content.clone();
+                    if let Some(note) = date_change_note(&mut cur_date, &e.at) {
+                        if text.is_empty() {
+                            text = note;
+                        } else {
+                            text = format!("{}\n\n{}", note, text);
+                        }
+                    }
+                    if !ctx_injected {
+                        ctx_injected = true;
+                        if text.is_empty() {
+                            text = session_ctx.clone();
+                        } else {
+                            text = format!("{}\n\n{}", session_ctx, text);
+                        }
+                    }
                     let mut parts: Vec<Part> = Vec::new();
                     for a in &e.attachments {
                         match a.kind.as_str() {
@@ -1411,7 +1533,17 @@ impl Engine {
                     out.push(m);
                 }
                 "compaction" => {
-                    out.push(Message::text("user", &e.content));
+                    let text = if !ctx_injected {
+                        ctx_injected = true;
+                        if e.content.is_empty() {
+                            session_ctx.clone()
+                        } else {
+                            format!("{}\n\n{}", session_ctx, e.content)
+                        }
+                    } else {
+                        e.content.clone()
+                    };
+                    out.push(Message::text("user", &text));
                 }
                 _ => {}
             }
@@ -1440,40 +1572,41 @@ impl Engine {
                 }
                 live.session.lock().unwrap().todos = todos.clone();
                 let _ = self.save(live);
-                self.publish(id, json::obj(vec![("type", json::s("todos"))]));
+                let list = Value::Arr(
+                    todos
+                        .iter()
+                        .map(|t| {
+                            json::obj(vec![
+                                ("content", json::s(&t.content)),
+                                ("status", json::s(&t.status)),
+                            ])
+                        })
+                        .collect(),
+                );
+                self.publish(
+                    id,
+                    json::obj(vec![("type", json::s("todos")), ("todos", list)]),
+                );
                 Ok(format!("{} todos", todos.len()))
             }
             "write_plan" => {
-                let plan = store::Plan {
-                    title: args.str_or("title", ""),
-                    goal: args.str_or("goal", ""),
-                    code: json::str_list(args, "code"),
-                    tests: json::str_list(args, "tests"),
-                    validation: json::str_list(args, "validation"),
-                    migration: args.str_or("migration", ""),
-                    risks: json::str_list(args, "risks"),
-                    steps: json::str_list(args, "steps"),
-                    execution: args
-                        .get("execution")
-                        .and_then(|e| e.as_arr())
-                        .map(|a| {
-                            a.iter()
-                                .map(|x| {
-                                    (
-                                        x.opt_int("agent").unwrap_or(0),
-                                        x.str_or("label", ""),
-                                        x.str_or("goal", ""),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    open: json::str_list(args, "open"),
-                    preview: args.str_or("preview", ""),
-                };
+                // Sections merge into the session draft so writing the plan in
+                // pieces keeps every earlier section.
+                let existing = live
+                    .session
+                    .lock()
+                    .unwrap()
+                    .draft
+                    .clone()
+                    .unwrap_or_default();
+                let plan = merge_plan(existing, args);
+                let plan_json = plan.to_json();
                 live.session.lock().unwrap().draft = Some(plan);
                 let _ = self.save(live);
-                self.publish(id, json::obj(vec![("type", json::s("plan"))]));
+                self.publish(
+                    id,
+                    json::obj(vec![("type", json::s("plan_draft")), ("plan", plan_json)]),
+                );
                 Ok(format!(
                     "{} written to the plan",
                     args.str_or("title", "Plan")
@@ -1504,29 +1637,63 @@ impl Engine {
                     let execution = draft.execution.len() > 1;
                     sess.plan = Some(draft.clone());
                     sess.mode = config::WORK_EXECUTE.into();
-                    let todos: Vec<store::Todo> = draft
-                        .steps
-                        .iter()
-                        .map(|s| store::Todo {
-                            content: s.clone(),
-                            status: "pending".into(),
-                        })
-                        .collect();
-                    if !todos.is_empty() {
-                        sess.todos = todos;
-                    }
+                    sess.todos = seed_todos(&draft);
                     self.sessions.save(&sess).ok();
                     (draft.title.clone(), rendered, execution)
                 };
-                self.publish(id, json::obj(vec![("type", json::s("compacted"))]));
+                // The approved plan starts its work with a kickoff message,
+                // like ronto's takeApproval, so execute mode continues it.
+                {
+                    let mut sess = live.session.lock().unwrap();
+                    let content = prompts::plan_approved(&title, &text, exec);
+                    let __seq = next_seq(&sess);
+                    let __entry = Entry {
+                        seq: __seq,
+                        kind: "user".into(),
+                        role: "user".into(),
+                        content,
+                        in_context: true,
+                        visible: true,
+                        at: store::now_rfc3339(),
+                        meta: vec![
+                            ("mode".into(), json::s(config::WORK_EXECUTE)),
+                            ("kickoff".into(), Value::Bool(true)),
+                        ],
+                        ..Default::default()
+                    };
+                    sess.entries.push(__entry.clone());
+                    self.sessions.save_no_sync(&sess).ok();
+                    self.publish(id, event::message_event(&__entry));
+                }
+                {
+                    let list = Value::Arr(
+                        live.session
+                            .lock()
+                            .unwrap()
+                            .todos
+                            .iter()
+                            .map(|t| {
+                                json::obj(vec![
+                                    ("content", json::s(&t.content)),
+                                    ("status", json::s(&t.status)),
+                                ])
+                            })
+                            .collect(),
+                    );
+                    self.publish(
+                        id,
+                        json::obj(vec![("type", json::s("todos")), ("todos", list)]),
+                    );
+                }
                 self.publish(
                     id,
                     json::obj(vec![
                         ("type", json::s("mode")),
                         ("mode", json::s("execute")),
+                        ("kickoff", Value::Bool(true)),
                     ]),
                 );
-                Ok(prompts::plan_approved(&title, &text, exec))
+                Ok("approved".into())
             }
             "ask_user_question" => {
                 let qid = perms::new_request_id();
@@ -1621,6 +1788,118 @@ impl Engine {
             "processes" => Ok("No background processes.".into()),
             _ => Err(format!("No tool named {}", name)),
         }
+    }
+
+    /// Sends a turn that ended short of its approved plan back to the next step.
+    fn carry_on(
+        &self,
+        id: &str,
+        live: &Live,
+        rounds: &mut i32,
+        stalled: &mut i32,
+        done_prev: &mut i32,
+    ) -> bool {
+        const MAX_CARRY_ROUNDS: i32 = 20;
+        const MAX_STALLED: i32 = 2;
+        let mut sess = live.session.lock().unwrap();
+        if sess.mode != config::WORK_EXECUTE || !sess.parent.is_empty() || sess.plan.is_none() {
+            return false;
+        }
+        if sess.todos.is_empty() {
+            return false;
+        }
+        let total = sess.todos.len() as i32;
+        let done = sess
+            .todos
+            .iter()
+            .filter(|t| t.status == "completed" || t.status == "done")
+            .count() as i32;
+        if done == total {
+            return false;
+        }
+        // Only a turn answering the approved plan's kickoff keeps carrying on.
+        let kickoff = sess
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.kind == "user"
+                    && !e
+                        .meta
+                        .iter()
+                        .any(|(k, v)| k == "continue" && *v == Value::Bool(true))
+            })
+            .map(|e| {
+                e.meta
+                    .iter()
+                    .any(|(k, v)| k == "kickoff" && *v == Value::Bool(true))
+            })
+            .unwrap_or(false);
+        if !kickoff {
+            return false;
+        }
+        if done > *done_prev {
+            *stalled = 0;
+        } else {
+            *stalled += 1;
+        }
+        *done_prev = done;
+        if *stalled >= MAX_STALLED || *rounds >= MAX_CARRY_ROUNDS {
+            return false;
+        }
+        *rounds += 1;
+        let next = sess
+            .todos
+            .iter()
+            .find(|t| t.status == "in_progress" || t.status == "running")
+            .or_else(|| {
+                sess.todos
+                    .iter()
+                    .find(|t| t.status != "completed" && t.status != "done")
+            })
+            .map(|t| t.content.clone())
+            .unwrap_or_default();
+        let left = total - done;
+        let content = prompts::plan_continue(left as i64, total as i64, &next);
+        let msg_seq = next_seq(&sess);
+        let msg = Entry {
+            seq: msg_seq,
+            kind: "user".into(),
+            role: "user".into(),
+            content,
+            in_context: true,
+            visible: false,
+            at: store::now_rfc3339(),
+            meta: vec![
+                ("mode".into(), json::s(config::WORK_EXECUTE)),
+                ("continue".into(), Value::Bool(true)),
+            ],
+            ..Default::default()
+        };
+        let note_text = format!("The plan has {} of {} steps left: carrying on", left, total);
+        let note = Entry {
+            seq: msg_seq + 1,
+            kind: "status".into(),
+            role: "system".into(),
+            content: note_text.clone(),
+            in_context: false,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        sess.entries.push(msg.clone());
+        sess.entries.push(note.clone());
+        self.sessions.save_no_sync(&sess).ok();
+        drop(sess);
+        self.publish(id, event::message_event(&msg));
+        self.publish(
+            id,
+            json::obj(vec![
+                ("type", json::s("status_entry")),
+                ("content", json::s(&note_text)),
+            ]),
+        );
+        true
     }
 
     fn start_child_turn(&self, id: &str, live: &Arc<Live>, agent: &config::Agent, task: &str) {
@@ -1924,6 +2203,7 @@ impl Engine {
                 .unwrap_or_else(|| sess.entries[idx].content.clone());
             // Drop everything from this message onwards, then send it again.
             sess.entries.truncate(idx);
+            restore_todos(&mut sess);
             new_text
         };
         self.send(id, &content, &[])?;
@@ -1931,6 +2211,13 @@ impl Engine {
     }
 
     /// Undo file writes made in the last turn by restoring the saved copies.
+    pub fn restore_todos_for(&self, id: &str) {
+        if let Ok(live) = self.live_for(id) {
+            let mut sess = live.session.lock().unwrap();
+            restore_todos(&mut sess);
+        }
+    }
+
     pub fn undo(&self, id: &str) -> CrateResult<i64> {
         let live = self.live_for(id)?;
         let items = std::mem::take(&mut *live.undo.lock().unwrap());
@@ -1985,6 +2272,137 @@ impl Engine {
     }
 }
 
+// restore_todos rewinds the todo list to the newest todo_write call among the
+// surviving entries, falling back to the approved plan's steps.
+fn restore_todos(sess: &mut store::Session) {
+    for i in (0..sess.entries.len()).rev() {
+        let e = &sess.entries[i];
+        if e.kind == "tool" && e.tool_name == "exit_plan_mode" {
+            if let Some(plan) = &sess.plan {
+                sess.todos = seed_todos(plan);
+                return;
+            }
+            continue;
+        }
+        if e.kind != "tool" || e.tool_name != "todo_write" {
+            continue;
+        }
+        let call_id = &e.tool_call_id;
+        let mut args: Option<String> = None;
+        for a in sess.entries.iter().rev() {
+            if a.kind != "assistant" {
+                continue;
+            }
+            if let Some(c) = a.tool_calls.iter().find(|c| c.id == *call_id) {
+                args = Some(c.args.clone());
+                break;
+            }
+        }
+        let Some(raw) = args else {
+            continue;
+        };
+        let Ok(v) = json::parse(&raw) else {
+            continue;
+        };
+        let Some(list) = v.get("todos").and_then(|t| t.as_arr()) else {
+            continue;
+        };
+        sess.todos = list
+            .iter()
+            .map(|t| store::Todo {
+                content: t.str_or("content", ""),
+                status: t.str_or("status", "pending"),
+            })
+            .collect();
+        return;
+    }
+    sess.todos.clear();
+}
+
+fn seed_todos(plan: &store::Plan) -> Vec<store::Todo> {
+    plan.steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| store::Todo {
+            content: s.clone(),
+            status: if i == 0 { "in_progress" } else { "pending" }.into(),
+        })
+        .collect()
+}
+
+fn clear_stale_execute_todos(sess: &mut store::Session) -> bool {
+    if sess.plan.is_none() && !sess.todos.is_empty() {
+        sess.todos.clear();
+        true
+    } else {
+        false
+    }
+}
+
+fn clear_finished_todos(sess: &mut store::Session) -> bool {
+    let todos = &sess.todos;
+    let finished = !todos.is_empty()
+        && todos
+            .iter()
+            .all(|t| t.status == "done" || t.status == "completed");
+    if finished {
+        sess.todos.clear();
+    }
+    finished
+}
+
+fn merge_plan(existing: store::Plan, args: &Value) -> store::Plan {
+    let mut plan = existing;
+    if let Some(v) = args.get("title").and_then(|v| v.str()) {
+        plan.title = v.to_string();
+    }
+    if let Some(v) = args.get("goal").and_then(|v| v.str()) {
+        plan.goal = v.to_string();
+    }
+    if args.get("code").is_some() {
+        plan.code = json::str_list(args, "code");
+    }
+    if args.get("tests").is_some() {
+        plan.tests = json::str_list(args, "tests");
+    }
+    if args.get("validation").is_some() {
+        plan.validation = json::str_list(args, "validation");
+    }
+    if let Some(v) = args.get("migration").and_then(|v| v.str()) {
+        plan.migration = v.to_string();
+    }
+    if args.get("risks").is_some() {
+        plan.risks = json::str_list(args, "risks");
+    }
+    if args.get("steps").is_some() {
+        plan.steps = json::str_list(args, "steps");
+    }
+    if args.get("execution").is_some() {
+        plan.execution = args
+            .get("execution")
+            .and_then(|e| e.as_arr())
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        (
+                            x.opt_int("agent").unwrap_or(0),
+                            x.str_or("label", ""),
+                            x.str_or("goal", ""),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if args.get("open").is_some() {
+        plan.open = json::str_list(args, "open");
+    }
+    if let Some(v) = args.get("preview").and_then(|v| v.str()) {
+        plan.preview = v.to_string();
+    }
+    plan
+}
+
 trait RequestExt {
     fn outside_hint(&mut self, outside: bool, runner: &Runner);
 }
@@ -2013,7 +2431,98 @@ fn next_seq(sess: &Session) -> i64 {
 }
 
 fn today() -> String {
-    store::now_rfc3339().chars().take(10).collect()
+    local_day(&store::now_rfc3339())
+        .unwrap_or_else(|| store::now_rfc3339().chars().take(10).collect())
+}
+
+/// Calendar day in the host timezone for one stored RFC3339 timestamp.
+fn local_day(at: &str) -> Option<String> {
+    let secs = parse_at_epoch(at)?;
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let p = unsafe { libc::localtime_r(&t, &mut tm) };
+    if p.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    ))
+}
+
+fn parse_at_epoch(s: &str) -> Option<i64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    let mut epoch = days * 86400 + hh * 3600 + mm * 60 + ss;
+    let tail = &s[19..];
+    let plus = tail.strip_prefix('+').map(|r| (true, r));
+    let minus = tail.strip_prefix('-').map(|r| (false, r));
+    if let Some((positive, off)) = plus.or(minus) {
+        if let Some((oh, om)) = off.split_once(':') {
+            if let (Ok(oh), Ok(om)) = (oh.parse::<i64>(), om.parse::<i64>()) {
+                let delta = oh.abs() * 3600 + om.abs() * 60;
+                if positive {
+                    epoch -= delta;
+                } else {
+                    epoch += delta;
+                }
+            }
+        }
+    }
+    Some(epoch)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The day pinned at the head of the system prompt: the latest in-context
+/// compaction, else the session creation day, else today.
+fn prompt_date(sess: &Session, fallback: &str) -> String {
+    if let Some(e) = sess
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.kind == "compaction" && e.in_context)
+    {
+        if let Some(day) = local_day(&e.at) {
+            return day;
+        }
+    }
+    if let Some(day) = local_day(&sess.created) {
+        return day;
+    }
+    fallback.to_string()
+}
+
+/// Returns the date-change note when a message lands on a new calendar day,
+/// updating the running date so only the transition carries the note.
+fn date_change_note(cur_date: &mut String, at: &str) -> Option<String> {
+    let day = local_day(at)?;
+    if cur_date.is_empty() || day == *cur_date {
+        if cur_date.is_empty() {
+            *cur_date = day;
+        }
+        return None;
+    }
+    *cur_date = day.clone();
+    Some(prompts::date_change(&day))
 }
 
 fn mime_of(data: &[u8], name: &str) -> String {
@@ -2030,5 +2539,418 @@ fn mime_of(data: &[u8], name: &str) -> String {
         "text/plain".into()
     } else {
         "application/octet-stream".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_date_is_pinned_and_day_changes_become_notes() {
+        let day1_at = "2026-12-20T12:00:00Z";
+        let day2_at = "2026-12-21T12:00:00Z";
+        let day3_at = "2026-12-23T12:00:00Z";
+        let day1 = local_day(day1_at).unwrap();
+        let day2 = local_day(day2_at).unwrap();
+        let day3 = local_day(day3_at).unwrap();
+        assert_ne!(day1, day2);
+        assert_ne!(day2, day3);
+
+        let mut sess = store::Session {
+            created: day1_at.into(),
+            entries: vec![
+                Entry {
+                    kind: "user".into(),
+                    in_context: true,
+                    at: day2_at.into(),
+                    ..Default::default()
+                },
+                Entry {
+                    kind: "compaction".into(),
+                    in_context: false,
+                    at: day3_at.into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(prompt_date(&sess, "fallback"), day1);
+        // A compaction becomes the new head, pinning its own day.
+        sess.entries[1].in_context = true;
+        assert_eq!(prompt_date(&sess, "fallback"), day3);
+
+        let mut cur = day1.clone();
+        assert!(date_change_note(&mut cur, day1_at).is_none());
+        let note = date_change_note(&mut cur, day2_at).expect("new day note");
+        assert_eq!(note, prompts::date_change(&day2));
+        assert!(note.contains(&day2));
+        assert_eq!(cur, day2);
+        assert!(date_change_note(&mut cur, day2_at).is_none());
+
+        // Dates with an offset convert to the same instant as UTC.
+        assert_eq!(
+            parse_at_epoch("2026-12-21T03:00:00-03:00"),
+            parse_at_epoch("2026-12-21T06:00:00Z")
+        );
+    }
+
+    struct RecEvents(std::sync::Arc<Mutex<Vec<Value>>>);
+    impl Publisher for RecEvents {
+        fn publish(&self, _sid: &str, ev: Value) {
+            self.0.lock().unwrap().push(ev);
+        }
+    }
+
+    fn fake_model_server(
+        paths: std::sync::Arc<Mutex<Vec<String>>>,
+        bodies: std::sync::Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                paths.lock().unwrap().push(target.clone());
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[head_end..])
+                    .chars()
+                    .take(content_len)
+                    .collect::<String>();
+                if target.starts_with("/v1/chat/completions") {
+                    bodies.lock().unwrap().push(body);
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        sse
+                    );
+                } else {
+                    let props = r#"{"model_alias":"TestModel","default_generation_settings":{"n_ctx":4096},"chat_template_caps":{"supports_tool_calls":true,"supports_parallel_tool_calls":true,"supports_reasoning_effort":false,"supports_system_role":true,"supports_preserve_reasoning":true}}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        props
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[test]
+    fn first_turn_prepares_model_before_chat_and_applies_ready() {
+        let paths_seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_seen = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = fake_model_server(paths_seen.clone(), bodies_seen.clone());
+        let root = std::env::temp_dir().join(format!("st-prepare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::paths::discover_paths_in(&root);
+        paths.ensure_dirs().unwrap();
+        let store = crate::config::store::open(paths.clone()).unwrap();
+        store
+            .update(|c| {
+                c.agent_id = "agt_test".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "llamacpp".into(),
+                    model: "TestModel".into(),
+                    effort: "medium".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let store = std::sync::Arc::new(store);
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions.clone(), files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(root.to_str().unwrap()).unwrap();
+        let day1_at = "2026-12-20T12:00:00Z";
+        let day2_at = "2026-12-21T12:00:00Z";
+        let day1_label = local_day(day1_at).unwrap();
+        let day2_label = local_day(day2_at).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            let mut s = live.session.lock().unwrap();
+            s.created = day1_at.into();
+            s.updated = day1_at.into();
+            let seq = next_seq(&s);
+            s.entries.push(Entry {
+                seq,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "earlier".into(),
+                in_context: true,
+                visible: true,
+                at: day2_at.into(),
+                ..Default::default()
+            });
+        }
+        engine.send(&sess.id, "hello", &[]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.str_or("type", "") == "done")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e.str_or("type", "") == "done"));
+        let statuses: Vec<String> = evs
+            .iter()
+            .filter(|e| e.str_or("type", "") == "status")
+            .map(|e| e.str_or("status", ""))
+            .collect();
+        assert!(
+            statuses.first().map(|s| s.as_str()) == Some(STATE_LOADING),
+            "first status = {:?}",
+            statuses
+        );
+        let p = paths_seen.lock().unwrap().clone();
+        assert_eq!(p.len(), 2, "paths = {:?}", p);
+        assert_eq!(p[0], "/props", "prepare reads props before chat");
+        assert!(p[1].starts_with("/v1/chat/completions"));
+        let b = bodies_seen.lock().unwrap().clone();
+        assert!(
+            b[0].contains("\"reasoning_budget\":8192"),
+            "body = {}",
+            b[0]
+        );
+        assert!(!b[0].contains("\"reasoning_effort\""));
+        assert!(
+            b[0].contains(&format!("Today's date is {}.", day1_label)),
+            "system prompt keeps the creation day pinned: {}",
+            b[0]
+        );
+        assert!(
+            b[0].contains(&prompts::date_change(&day2_label)),
+            "a later calendar day lands as a note: {}",
+            b[0]
+        );
+        let got = engine.get(&sess.id).unwrap();
+        assert_eq!(got.n_ctx, 4096);
+        assert_eq!(got.n_ctx_source, "props");
+        assert!(got.prepared);
+        assert!(got.caps.known && got.caps.preserve_reasoning && !got.caps.reasoning_effort);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_todos_without_a_plan_are_cleared() {
+        let mut sess = store::Session {
+            todos: vec![store::Todo {
+                content: "old".into(),
+                status: "in_progress".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(clear_stale_execute_todos(&mut sess));
+        assert!(sess.todos.is_empty());
+        sess.plan = Some(store::Plan {
+            steps: vec!["a".into()],
+            ..Default::default()
+        });
+        sess.todos = vec![store::Todo {
+            content: "a".into(),
+            status: "pending".into(),
+        }];
+        assert!(!clear_stale_execute_todos(&mut sess));
+        assert_eq!(sess.todos.len(), 1);
+    }
+
+    #[test]
+    fn build_messages_keeps_system_identical_across_projects() {
+        let root = std::env::temp_dir().join(format!("st-sys-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::write(proj_a.join("AGENTS.md"), "Rule A").unwrap();
+        std::fs::write(proj_b.join("AGENTS.md"), "Rule B").unwrap();
+
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions, files, pool, broker);
+
+        let cfg = store.config();
+        let agent = config::Agent {
+            id: "agt_1".into(),
+            name: "Test".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let tools = vec!["read".to_string(), "edit".to_string()];
+        let make_sess = |proj: &std::path::Path| store::Session {
+            project: proj.to_string_lossy().to_string(),
+            created: "2026-12-22T10:00:00Z".into(),
+            entries: vec![Entry {
+                seq: 1,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "Reply with OK.".into(),
+                in_context: true,
+                visible: true,
+                at: "2026-12-22T10:00:00Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ma = engine.build_messages(&make_sess(&proj_a), &cfg, &agent, &tools);
+        let mb = engine.build_messages(&make_sess(&proj_b), &cfg, &agent, &tools);
+
+        assert_eq!(ma[0].role, "system");
+        assert_eq!(ma[0].content, mb[0].content);
+        assert!(!ma[0].content.contains("proj-a"));
+        assert!(!mb[0].content.contains("proj-b"));
+        assert!(ma[1].content.contains("proj-a"));
+        assert!(ma[1].content.contains("Rule A"));
+        assert!(ma[1].content.contains("Reply with OK."));
+        assert!(mb[1].content.contains("proj-b"));
+        assert!(mb[1].content.contains("Rule B"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finished_todo_list_is_cleared_before_the_next_turn() {
+        let mut sess = store::Session {
+            todos: vec![
+                store::Todo {
+                    content: "a".into(),
+                    status: "completed".into(),
+                },
+                store::Todo {
+                    content: "b".into(),
+                    status: "done".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(clear_finished_todos(&mut sess));
+        assert!(sess.todos.is_empty());
+        sess.todos = vec![store::Todo {
+            content: "a".into(),
+            status: "in_progress".into(),
+        }];
+        assert!(!clear_finished_todos(&mut sess));
+        assert_eq!(sess.todos.len(), 1);
+    }
+
+    #[test]
+    fn plan_sections_merge_and_seed_first_step_in_progress() {
+        let draft = store::Plan {
+            title: "Ship".into(),
+            goal: "port".into(),
+            ..Default::default()
+        };
+        let args = json::parse(r#"{"tests":["cargo test"],"steps":["edit","test"]}"#).unwrap();
+        let merged = merge_plan(draft, &args);
+        assert_eq!(merged.title, "Ship");
+        assert_eq!(merged.goal, "port");
+        assert_eq!(merged.tests, vec!["cargo test"]);
+        let todos = seed_todos(&merged);
+        assert_eq!(todos.len(), 2);
+        assert_eq!(todos[0].status, "in_progress");
+        assert_eq!(todos[1].status, "pending");
+    }
+
+    #[test]
+    fn restore_todos_rewinds_to_last_todo_write_or_plan() {
+        use crate::llm::types::ToolCall;
+        let mut sess = store::Session {
+            entries: vec![
+                store::Entry {
+                    seq: 2,
+                    kind: "assistant".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "todo_write".into(),
+                        args: r#"{"todos":[{"content":"one","status":"in_progress"},{"content":"two","status":"pending"}]}"#.into(),
+                    }],
+                    ..Default::default()
+                },
+                store::Entry {
+                    seq: 3,
+                    kind: "tool".into(),
+                    tool_name: "todo_write".into(),
+                    tool_call_id: "c1".into(),
+                    ..Default::default()
+                },
+            ],
+            todos: vec![store::Todo {
+                content: "stale".into(),
+                status: "done".into(),
+            }],
+            ..Default::default()
+        };
+        restore_todos(&mut sess);
+        assert_eq!(sess.todos.len(), 2);
+        assert_eq!(sess.todos[0].content, "one");
+        assert_eq!(sess.todos[0].status, "in_progress");
+        sess.entries.clear();
+        restore_todos(&mut sess);
+        assert!(sess.todos.is_empty());
     }
 }

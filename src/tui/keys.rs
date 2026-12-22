@@ -58,6 +58,21 @@ fn modified_key(code: u32, mods: u32) -> Key {
     let shift = bits & 1 != 0;
     let alt = bits & 2 != 0;
     let ctrl = bits & 4 != 0;
+    let sup = bits & 8 != 0;
+    if (sup && !ctrl && !alt) || (ctrl && shift && !alt) {
+        match code {
+            86 | 118 => return Key::named("ctrl-v"),
+            67 | 99 => return Key::named("copy-sel"),
+            _ => {}
+        }
+    }
+    if alt && !ctrl {
+        match code {
+            98 | 66 => return Key::named("word-left"),
+            102 | 70 => return Key::named("word-right"),
+            _ => {}
+        }
+    }
     let make = |name: String, rune: Option<char>| Key {
         name,
         rune,
@@ -159,11 +174,36 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                     }
                     let seq = String::from_utf8_lossy(&data[i + 2..=j]).to_string();
                     let fin = data[j] as char;
+                    let params = seq
+                        .char_indices()
+                        .next_back()
+                        .map(|(idx, _)| seq[..idx].to_string())
+                        .unwrap_or_default();
                     match fin {
-                        'A' => keys.push(Key::named("up")),
-                        'B' => keys.push(Key::named("down")),
-                        'C' => keys.push(Key::named("right")),
-                        'D' => keys.push(Key::named("left")),
+                        'A' => {
+                            if params == "1;2" {
+                                keys.push(Key::named("shift-up"));
+                            } else {
+                                keys.push(Key::named("up"));
+                            }
+                        }
+                        'B' => {
+                            if params == "1;2" {
+                                keys.push(Key::named("shift-down"));
+                            } else {
+                                keys.push(Key::named("down"));
+                            }
+                        }
+                        'C' => match params.as_str() {
+                            "1;2" => keys.push(Key::named("shift-right")),
+                            "1;3" | "1;5" | "1;9" => keys.push(Key::named("word-right")),
+                            _ => keys.push(Key::named("right")),
+                        },
+                        'D' => match params.as_str() {
+                            "1;2" => keys.push(Key::named("shift-left")),
+                            "1;3" | "1;5" | "1;9" => keys.push(Key::named("word-left")),
+                            _ => keys.push(Key::named("left")),
+                        },
                         'H' => keys.push(Key::named("home")),
                         'F' => keys.push(Key::named("end")),
                         'Z' => keys.push(Key::named("shift-tab")),
@@ -187,8 +227,13 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                                         if let Some(pos) = end {
                                             let text =
                                                 String::from_utf8_lossy(&rest[..pos]).to_string();
+                                            let name = if text.is_empty() {
+                                                "empty-paste"
+                                            } else {
+                                                "paste"
+                                            };
                                             keys.push(Key {
-                                                name: "paste".into(),
+                                                name: name.into(),
                                                 rune: None,
                                                 paste: text,
                                                 x: 0,
@@ -369,6 +414,10 @@ mod tests {
         assert_eq!(keys[0].paste, "hello world");
         assert_eq!(keys[1].rune, Some('x'));
         assert_eq!(used, 24);
+        let (keys, used) = parse(b"\x1b[200~\x1b[201~");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "empty-paste");
+        assert_eq!(used, 12);
     }
 
     #[test]

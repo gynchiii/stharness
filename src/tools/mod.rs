@@ -172,6 +172,10 @@ impl Runner {
     }
 }
 
+/// Text attachments are inlined into the prompt, so they are held small; an
+/// image is sent as data and the model server resizes it.
+pub const MAX_ATTACHMENT: u64 = 256 << 10;
+
 /// Tool names served by the runner as opposed to the agent.
 pub const MACHINE_TOOLS: &[&str] = &[
     "read",

@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::base64;
 use crate::config::config;
 use crate::http::{ResponseWriter, ServerRequest};
 use crate::json::{self, obj, s, str_list, Value};
@@ -14,6 +15,16 @@ use super::hub::Emitted;
 use super::server::Server;
 
 impl Server {
+    /// Warms the active agent's probe at startup so the first state read does
+    /// not wait on the model server. With no agent selected there is nothing
+    /// to read.
+    pub fn detect(&self) {
+        let cfg = self.cfg.config();
+        if cfg.agent().is_some() {
+            let _ = self.probe_active(&cfg);
+        }
+    }
+
     /// Dispatch one /api/* route. Err carries the status and the reader message.
     pub fn route(
         &self,
@@ -59,6 +70,11 @@ impl Server {
                         ),
                     ])),
                 );
+                Ok(())
+            }
+            ("POST", ["api", "fs", "paste"]) => {
+                let path = paste_upload(&self.uploads, &req.body)?;
+                out.json(200, &json::write_compact(&obj(vec![("path", s(&path))])));
                 Ok(())
             }
             ("POST", ["api", "projects"]) => {
@@ -1396,6 +1412,114 @@ fn apply_search_fields(search: &mut config::Search, b: &Value) {
                 }
             }
         }
+    }
+}
+
+/// Stores bytes the browser has no path for, which is an image or a block of
+/// text pasted into the composer. What comes back is a path, so the message
+/// that carries it attaches a file like any other.
+pub fn paste_upload(uploads: &crate::store::Uploads, raw: &[u8]) -> Result<String, (u16, String)> {
+    let budget = 2 * crate::tools::image::MAX_IMAGE as usize;
+    if raw.len() > budget {
+        return Err((
+            400,
+            "The pasted file did not arrive whole: paste a smaller one".into(),
+        ));
+    }
+    let Ok(body) = json::parse(&String::from_utf8_lossy(raw)) else {
+        return Err((
+            400,
+            "The pasted file did not arrive whole: paste a smaller one".into(),
+        ));
+    };
+    let name = body.str_or("name", "");
+    let encoded = body.str_or("data", "");
+    let Some(data) = base64::decode(&encoded) else {
+        return Err((400, "The pasted file is not encoded as base64".into()));
+    };
+    if data.is_empty() {
+        return Err((400, "The pasted file is empty".into()));
+    }
+    // Text is inlined into the prompt and held to a smaller limit than an
+    // image, so what a paste is decides the size it may be.
+    let head = &data[..data.len().min(512)];
+    let limit = if crate::tools::image::detect_image(head).is_some() {
+        crate::tools::image::MAX_IMAGE
+    } else {
+        crate::tools::MAX_ATTACHMENT
+    };
+    if data.len() as u64 > limit {
+        return Err((
+            413,
+            format!(
+                "The pasted file is {} kb, the limit is {} kb",
+                data.len() / 1024,
+                limit as usize / 1024
+            ),
+        ));
+    }
+    let name = if name.trim().is_empty() {
+        "Pasted file".to_string()
+    } else {
+        name
+    };
+    uploads.prune();
+    uploads.save(&name, &data).map_err(|e| (500, e.to_string()))
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    fn body(name: &str, data: &[u8]) -> Vec<u8> {
+        json::write_compact(&obj(vec![
+            ("name", s(name)),
+            ("data", s(&base64::encode(data))),
+        ]))
+        .into_bytes()
+    }
+
+    #[test]
+    fn paste_stores_file_and_rejects_bad_input() {
+        let root = std::env::temp_dir().join(format!("st-paste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uploads = crate::store::open_uploads(&root).unwrap();
+        let path = paste_upload(&uploads, &body("Pasted text.txt", b"pasted words\n")).unwrap();
+        assert_eq!(
+            std::path::Path::new(&path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "Pasted text.txt"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"pasted words\n");
+
+        let escaped = paste_upload(&uploads, &body("../../escape.txt", b"x")).unwrap();
+        let ep = std::path::Path::new(&escaped);
+        assert_eq!(ep.file_name().unwrap().to_string_lossy(), "escape.txt");
+        assert_eq!(
+            ep.parent().unwrap().parent().unwrap(),
+            root.as_path(),
+            "escaped the uploads directory"
+        );
+
+        let big = vec![b'a'; (crate::tools::MAX_ATTACHMENT as usize) + 1];
+        let err = paste_upload(&uploads, &body("Huge.txt", &big)).unwrap_err();
+        assert_eq!(err.0, 413);
+        assert!(err.1.contains("the limit is 256 kb"), "body = {}", err.1);
+
+        let empty = paste_upload(&uploads, &body("Empty.txt", b"")).unwrap_err();
+        assert_eq!(empty.0, 400);
+        assert_eq!(empty.1, "The pasted file is empty");
+        let bad = json::write_compact(&obj(vec![
+            ("name", s("Bad.png")),
+            ("data", s("not base64!")),
+        ]))
+        .into_bytes();
+        let err = paste_upload(&uploads, &bad).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "The pasted file is not encoded as base64");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

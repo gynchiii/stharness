@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config;
 use crate::json::{self, obj, s, Value};
-use crate::llm::types::ToolCall;
+use crate::llm::types::{Caps, Features, ToolCall};
 use crate::Result as CrateResult;
 
 pub const ERR_NOT_FOUND: &str = "No session with that id";
@@ -427,6 +427,11 @@ pub struct Session {
     pub routine_mode: String,
     pub memory: Vec<String>,
     pub entries: Vec<Entry>,
+    /// Runtime preparation state, read once per session from the model server.
+    /// Not serialized: a restart reads the model again before its next turn.
+    pub caps: Caps,
+    pub features: Features,
+    pub prepared: bool,
 }
 
 impl Session {
@@ -558,6 +563,9 @@ impl Session {
                 .and_then(|e| e.as_arr())
                 .map(|a| a.iter().map(Entry::from_json).collect())
                 .unwrap_or_default(),
+            caps: Caps::default(),
+            features: Features::default(),
+            prepared: false,
         }
     }
 }

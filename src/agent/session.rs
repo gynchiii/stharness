@@ -14,6 +14,7 @@ pub const STATE_DECIDING: &str = "deciding";
 pub const STATE_EXECUTING: &str = "executing";
 pub const STATE_FINAL: &str = "final";
 pub const STATE_COMPACTING: &str = "compacting";
+pub const STATE_LOADING: &str = "loading";
 pub const STATE_STOPPED: &str = "stopped";
 pub const STATE_FAILED: &str = "failed";
 
