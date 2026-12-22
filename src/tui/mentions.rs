@@ -1,5 +1,6 @@
 //! @file and @/folder mentions in the composer.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 pub const MAX_MENTION_FILES: usize = 4000;
@@ -64,41 +65,37 @@ pub fn apply_mention(
 }
 
 fn skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "node_modules"
-            | "vendor"
-            | "dist"
-            | "build"
-            | "target"
-            | ".next"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-    ) || (name.starts_with('.') && name != ".github")
+    // Only git metadata is kept out of mention suggestions. Gitignored files
+    // and folders (target/, build/, hidden .env-style dirs) stay addressable
+    // with @ just like tracked sources.
+    name == ".git"
 }
 
-/// Walks a root up to limit entries, folders with a trailing slash included.
+/// Walks a root up to limit entries breadth-first, folders with a trailing
+/// slash included. Breadth-first keeps shallow project folders and files
+/// ahead of the deep trees inside ignored build and dependency directories,
+/// so those ignored paths remain reachable without crowding out the sources.
 pub fn list_project_files(root: &str, limit: usize) -> Vec<String> {
     if root.is_empty() || limit == 0 {
         return Vec::new();
     }
     let base = PathBuf::from(root);
     let mut entries: Vec<String> = Vec::new();
-    fn walk(base: &Path, dir: &Path, entries: &mut Vec<String>, limit: usize) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(base.clone());
+    while let Some(dir) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
         };
         let mut items: Vec<_> = rd.flatten().collect();
         items.sort_by_key(|e| e.file_name());
         for e in items {
             if entries.len() >= limit {
-                return;
+                break;
             }
             let name = e.file_name().to_string_lossy().to_string();
             let p = e.path();
-            let Ok(rel) = p.strip_prefix(base) else {
+            let Ok(rel) = p.strip_prefix(&base) else {
                 continue;
             };
             let rel = rel.to_string_lossy().replace('\\', "/");
@@ -110,13 +107,15 @@ pub fn list_project_files(root: &str, limit: usize) -> Vec<String> {
                     continue;
                 }
                 entries.push(format!("{}/", rel));
-                walk(base, &p, entries, limit);
+                queue.push_back(p);
             } else {
                 entries.push(rel);
             }
         }
+        if entries.len() >= limit {
+            break;
+        }
     }
-    walk(&base, &base, &mut entries, limit);
     entries.sort();
     entries
 }
@@ -263,5 +262,102 @@ mod tests {
         let dirs = filter_mentions(&entries, "/", 10);
         assert_eq!(dirs.len(), 1);
         assert_eq!(dirs[0].0, "src/");
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, b"x").unwrap();
+    }
+
+    #[test]
+    fn includes_gitignored_and_hidden_folders_and_files() {
+        let root = std::env::temp_dir().join(format!("st-mentions-ign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for rel in [
+            ".git/config",
+            ".gitignore",
+            "ignored.txt",
+            ".env",
+            ".hidden/secret.txt",
+            "target/debug/keep.rs",
+            "build/out.txt",
+            "dist/app.js",
+            "node_modules/pkg/index.js",
+            "vendor/lib.go",
+            ".next/cache.json",
+            "__pycache__/x.pyc",
+            "venv/bin/python",
+            ".venv/conf",
+            "temp-prints/shot.png",
+            "src/main.rs",
+        ] {
+            touch(&root, rel);
+        }
+        std::fs::write(
+            root.join(".gitignore"),
+            "ignored.txt\n.hidden/\ntarget/\nbuild/\n",
+        )
+        .unwrap();
+
+        let entries = list_project_files(root.to_str().unwrap(), 100);
+        for want in [
+            ".gitignore",
+            ".env",
+            ".hidden/",
+            ".hidden/secret.txt",
+            "ignored.txt",
+            "target/",
+            "target/debug/",
+            "target/debug/keep.rs",
+            "build/",
+            "build/out.txt",
+            "dist/app.js",
+            "node_modules/pkg/index.js",
+            "vendor/lib.go",
+            ".next/",
+            "__pycache__/x.pyc",
+            "venv/bin/python",
+            ".venv/conf",
+            "temp-prints/shot.png",
+            "src/",
+            "src/main.rs",
+        ] {
+            assert!(entries.contains(&want.to_string()), "missing {}", want);
+        }
+        assert!(
+            !entries.iter().any(|e| e.starts_with(".git/")),
+            "git metadata skipped"
+        );
+
+        let keep = filter_mentions(&entries, "keep", 10);
+        assert_eq!(keep[0].0, "target/debug/keep.rs");
+        let secret = filter_mentions(&entries, "secret", 10);
+        assert_eq!(secret[0].0, ".hidden/secret.txt");
+        let shot = filter_mentions(&entries, "shot", 10);
+        assert_eq!(shot[0].0, "temp-prints/shot.png");
+        let dirs = filter_mentions(&entries, "/", 20);
+        let names: Vec<&str> = dirs.iter().map(|(p, _)| p.as_str()).collect();
+        for want in ["build/", "target/", ".hidden/", "src/"] {
+            assert!(names.contains(&want), "@/ missing {}", want);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn breadth_first_keeps_shallow_sources_ahead_of_deep_ignored_trees() {
+        let root = std::env::temp_dir().join(format!("st-mentions-bfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        touch(&root, "src/keep.rs");
+        for i in 0..40 {
+            touch(&root, &format!("target/debug/deep/f{:02}.o", i));
+        }
+        let entries = list_project_files(root.to_str().unwrap(), 20);
+        assert!(entries.contains(&"src/keep.rs".to_string()));
+        assert!(entries.contains(&"src/".to_string()));
+        assert!(entries.contains(&"target/".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
