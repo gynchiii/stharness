@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::json::{self, obj, s, Value};
+use crate::tui::attach;
 use crate::tui::client::{self, Client};
 use crate::tui::keys::{self, Key};
 use crate::tui::mentions;
@@ -230,17 +231,32 @@ fn spawn_key_reader(tx: std::sync::mpsc::Sender<Key>) {
                 continue;
             }
             pending.extend_from_slice(&buf[..n as usize]);
-            let (keys, used) = keys::parse(&pending);
-            if used > 0 {
-                pending.drain(..used);
-            }
-            for k in keys {
+            for k in parse_pending(&mut pending) {
                 if tx.send(k).is_err() {
                     return;
                 }
             }
         }
     });
+}
+
+/// Parses every complete key in the pending buffer, repeating when the key
+/// parser stops at its batch cap so a long typed path does not strand the
+/// trailing keys (including Enter) until another read arrives.
+fn parse_pending(pending: &mut Vec<u8>) -> Vec<Key> {
+    let mut out = Vec::new();
+    loop {
+        let (keys, used) = keys::parse(pending);
+        if used == 0 {
+            break;
+        }
+        pending.drain(..used);
+        out.extend(keys);
+        if out.len() > 4096 {
+            break;
+        }
+    }
+    out
 }
 
 impl Model {
@@ -383,14 +399,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         }
         "delete" => m.delete(),
         "ctrl-w" => m.delete_word_back(),
-        "ctrl-u" => {
-            m.input.clear();
-            m.cursor = 0;
-            m.hist_idx = -1;
-            m.clear_input_selection();
-            m.slash_index = 0;
-            m.mention_index = 0;
-        }
+        "ctrl-u" => m.clear_input(),
         "ctrl-n" => new_session(c, m),
         "ctrl-s" => {
             refresh_sessions(c, m);
@@ -519,7 +528,26 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             scroll_by(m, delta);
         }
         "mouse" => handle_mouse(c, m, &k),
-        "paste" => m.insert(&k.paste),
+        "ctrl-v" | "empty-paste" => {
+            if m.question.is_none() {
+                paste_from_clipboard(c, m);
+            }
+        }
+        "paste" => {
+            if m.question.is_none() {
+                if let Some(paths) = attach::extract_dropped_paths(&k.paste) {
+                    for p in paths {
+                        let name = std::path::Path::new(&p)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        m.attach_local_path(&p, &name);
+                    }
+                } else {
+                    m.insert(&attach::normalize_pasted_text(&k.paste));
+                }
+            }
+        }
         _ => {
             if let Some(ch) = k.rune {
                 if ch == '\n' {
@@ -743,10 +771,10 @@ fn answer_selected(c: &Client, m: &mut Model) {
 /// Sends the composer text. Returns true when the TUI should quit.
 fn send_input(c: &Client, m: &mut Model) -> bool {
     let text = m.input.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && m.attachments.is_empty() {
         return false;
     }
-    if text.starts_with('/') {
+    if m.attachments.is_empty() && text.starts_with('/') {
         // Clear the composer before running the command so keys typed while a
         // stop request is in flight cannot append into the command and resend
         // it as chat text.
@@ -763,12 +791,19 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
         }
     }
     m.push_history(&text);
-    let files = mention_files(m, &text);
+    let mut files = mention_files(m, &text);
+    for att in &m.attachments {
+        files.push(att.path.clone());
+    }
     m.input.clear();
     m.cursor = 0;
     m.clear_input_selection();
     m.slash_index = 0;
     m.mention_index = 0;
+    m.attachments.clear();
+    m.attach_seq = 0;
+    m.hist_idx = -1;
+    m.remember_draft();
     m.stop_armed = false;
     if m.session_id.is_empty() {
         match c.create_session(&m.project) {
@@ -812,6 +847,42 @@ fn request_stop(c: &Client, m: &mut Model) {
         let _ = client.stop(&id);
     });
     m.notice = Some("Stopping turn...".into());
+}
+
+fn paste_from_clipboard(c: &Client, m: &mut Model) {
+    if let Some((name, data)) = attach::read_clipboard_image() {
+        match c.paste_upload(&name, &data) {
+            Ok(saved) => m.attach_local_path(&saved, &name),
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        }
+        return;
+    }
+    if let Some(file) = attach::read_clipboard_file() {
+        let name = std::path::Path::new(&file)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        m.attach_local_path(&file, &name);
+        return;
+    }
+    if let Some(txt) = attach::read_clipboard_text() {
+        if let Some(paths) = attach::extract_dropped_paths(&txt) {
+            for p in paths {
+                let name = std::path::Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                m.attach_local_path(&p, &name);
+            }
+            return;
+        }
+        m.insert(&attach::normalize_pasted_text(&txt));
+        return;
+    }
+    m.notice = Some("Clipboard is empty".into());
 }
 
 fn mention_files(m: &Model, text: &str) -> Vec<String> {
@@ -1111,9 +1182,23 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                 set_verbosity(m, &rest.to_lowercase());
             }
         }
-        "/attach" | "/paste" => {
-            m.notice = Some(format!("{}: attach files with @path in the composer", cmd));
+        "/attach" => {
+            if rest.is_empty() {
+                m.notice = Some("Type a local path after /attach, or use /paste".into());
+            } else if let Some(paths) = attach::extract_dropped_paths(rest) {
+                for p in paths {
+                    let name = std::path::Path::new(&p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    m.attach_local_path(&p, &name);
+                }
+            } else {
+                m.notice = Some(format!("File not found: {}", rest.trim()));
+                m.notice_err = true;
+            }
         }
+        "/paste" => paste_from_clipboard(c, m),
         "/execute" => {
             if !m.session_id.is_empty() {
                 if let Err(e) = c.set_mode(&m.session_id, "execute") {
@@ -2697,6 +2782,112 @@ mod tests {
         m.scroll = 0;
         handle_key(&c, &mut m, Key::named("pagedown"), &mut quit);
         assert_eq!(m.scroll, 0);
+    }
+
+    #[test]
+    fn pending_buffer_parses_past_the_key_batch_cap() {
+        let mut pending = Vec::new();
+        let line = format!("/attach /tmp/a very long file path with words and spaces\r");
+        pending.extend_from_slice(line.as_bytes());
+        let parsed = parse_pending(&mut pending);
+        assert_eq!(parsed.len(), line.chars().count());
+        assert_eq!(parsed.last().unwrap().name, "enter");
+        assert!(pending.is_empty());
+        let mut partial = "é".as_bytes()[..1].to_vec();
+        assert!(parse_pending(&mut partial).is_empty());
+        assert_eq!(partial.len(), 1, "incomplete rune stays pending");
+    }
+
+    #[test]
+    fn bracketed_paste_crlf_is_normalized_and_files_become_badges() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let dir = std::env::temp_dir().join(format!("st-paste-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("demo.png");
+        std::fs::write(&img, b"png").unwrap();
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        let mut quit = false;
+        let mut paste = Key::named("paste");
+        paste.paste = "one\r\ntwo\rthree\r\n".into();
+        handle_key(&c, &mut m, paste.clone(), &mut quit);
+        assert_eq!(m.input, "one\ntwo\nthree\n");
+        for _ in 0..12 {
+            handle_key(&c, &mut m, paste.clone(), &mut quit);
+        }
+        let layout = view::layout_input(&m.input, 30);
+        assert!(layout.len() > 10, "multiline paste wraps into rows");
+        assert!(!m.input.contains('\r'));
+
+        // Dropped file path arrives as a bracketed paste and queues a badge.
+        let mut drop = Key::named("paste");
+        drop.paste = img.to_string_lossy().replace(' ', "\\ ");
+        handle_key(&c, &mut m, drop.clone(), &mut quit);
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].tag, "[Image 1]");
+        assert!(m.attachments[0].is_image);
+        assert!(m.input.contains("[Image 1] "));
+        handle_key(&c, &mut m, Key::named("ctrl-u"), &mut quit);
+        assert!(m.input.is_empty());
+        assert!(m.attachments.is_empty());
+        assert_eq!(m.attach_seq, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_badge_deletes_atomically_and_cursor_steps_over_it() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let dir = std::env::temp_dir().join(format!("st-badge-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"png").unwrap();
+        let mut m = Model::new(80, 24, "0.6.9", "");
+        m.insert("see ");
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        assert_eq!(m.input, "see [Image 1] ");
+        let mut quit = false;
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        handle_key(&c, &mut m, Key::named("backspace"), &mut quit);
+        assert_eq!(m.input, "see  ", "one backspace removes the whole token");
+        assert!(m.attachments.is_empty());
+
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        handle_key(&c, &mut m, Key::named("left"), &mut quit);
+        assert_eq!(m.cursor, 4, "left arrow jumps cleanly over the badge");
+        handle_key(&c, &mut m, Key::named("delete"), &mut quit);
+        assert_eq!(m.input, "see   ", "one delete removes the whole token");
+        assert!(m.attachments.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_persists_attachments_and_drops_removed_files() {
+        let dir = std::env::temp_dir().join(format!("st-draft-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"png").unwrap();
+        let home = dir.to_string_lossy().to_string();
+        let mut m = Model::new(80, 24, "0.6.9", &home);
+        m.session_id = "sess_A".into();
+        m.insert("check ");
+        m.attach_local_path(img.to_str().unwrap(), "shot.png");
+        m.remember_draft();
+
+        let mut b = Model::new(80, 24, "0.6.9", &home);
+        b.session_id = "sess_A".into();
+        b.load_draft();
+        assert_eq!(b.input, m.input);
+        assert_eq!(b.attachments.len(), 1);
+        assert_eq!(b.attachments[0].tag, "[Image 1]");
+        assert_eq!(b.attach_seq, 1);
+
+        std::fs::remove_file(&img).unwrap();
+        b.load_draft();
+        assert_eq!(b.attachments.len(), 0, "missing local file is dropped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! palette and inline slash/@ completion.
 
 use crate::json::{self, Value};
+use crate::tui::attach;
 use crate::tui::border;
 use crate::tui::markdown;
 use crate::tui::mentions;
@@ -1093,7 +1094,7 @@ fn composer_box(
             let start = line_starts.get(i).copied().unwrap_or(0);
             crate::tui::selection::style_input_selection(&clipped, start, lo, hi, th)
         } else {
-            format!("{}{}{}", th.text, clipped, RESET)
+            style_input_with_tags(&clipped, th)
         };
         out.push(line(&content, (i + 1) as f64, i == 0));
     }
@@ -1210,7 +1211,7 @@ pub fn layout_input(input: &str, w: usize) -> Vec<InputLine> {
             if rem > w {
                 take = w;
                 next_off = offset + w;
-                for k in (offset + w..=offset + w).rev() {
+                for k in (offset + 1..=offset + w).rev() {
                     if k > offset && chars[k - 1] == ' ' {
                         take = k - offset;
                         next_off = k;
@@ -1307,31 +1308,8 @@ pub fn composer_inner(m: &Model) -> usize {
 
 fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
     let mut chips: Vec<String> = Vec::new();
-    if m.project.is_empty() || m.input.is_empty() {
-        return chips;
-    }
-    for tok in m.input.split_whitespace() {
-        let t = tok.trim_start_matches(['(', '[', '"', '\'']);
-        let Some(rest) = t.strip_prefix('@') else {
-            continue;
-        };
-        let p = rest.trim_end_matches([')', ']', '"', '\'', ',', '.', ';', ':']);
-        if p.is_empty() {
-            continue;
-        }
-        let full = std::path::Path::new(&m.project).join(p);
-        if !full.is_file() {
-            continue;
-        }
-        let base = std::path::Path::new(p)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| p.to_string());
-        let lower = p.to_lowercase();
-        let is_img = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-            .iter()
-            .any(|ext| lower.ends_with(ext));
-        let (badge, col) = if is_img {
+    for pa in &m.attachments {
+        let (badge, col) = if pa.is_image {
             ("img", th.warn.as_str())
         } else {
             ("file", th.accent.as_str())
@@ -1345,11 +1323,42 @@ fn pending_chips(m: &Model, th: &Theme) -> Vec<String> {
             BOLD_OFF,
             RESET,
             th.subtle,
-            clip_plain(&base, 22)
+            clip_plain(&pa.name, 22)
         ));
         chips.last_mut().unwrap().push_str(RESET);
     }
     chips
+}
+
+/// Highlights `[Image N]` and `[File N]` attachment badges inside a composer
+/// line without changing its visible column width.
+fn style_input_with_tags(s: &str, th: &Theme) -> String {
+    let spans = attach::attach_rune_spans(s);
+    if spans.is_empty() {
+        return format!("{}{}{}", th.text, s, RESET);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut prev = 0usize;
+    for (lo, hi) in spans {
+        if lo > prev {
+            out.push_str(&th.text);
+            out.extend(&chars[prev..lo]);
+        }
+        out.push_str(&th.bg_select);
+        out.push_str(BOLD);
+        out.push_str(&th.warn);
+        out.extend(&chars[lo..hi]);
+        out.push_str(BOLD_OFF);
+        out.push_str(RESET);
+        prev = hi;
+    }
+    if prev < chars.len() {
+        out.push_str(&th.text);
+        out.extend(&chars[prev..]);
+    }
+    out.push_str(RESET);
+    out
 }
 
 fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
@@ -3395,7 +3404,7 @@ pub fn frame_text(m: &Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::model::Model;
+    use crate::tui::model::{AttachmentView, Model};
 
     #[test]
     fn home_frame_has_emblem_wordmark_and_palette() {
@@ -3734,6 +3743,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn user_card_renders_attachment_chips_and_composer_shows_pending_chips() {
+        let mut m = Model::new(100, 32, "0.6.0", "");
+        m.session_id = "s1".into();
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "check [Image 1]".into(),
+            attachments: vec![
+                AttachmentView {
+                    path: "/tmp/space.png".into(),
+                    kind: "image".into(),
+                    refused: String::new(),
+                },
+                AttachmentView {
+                    path: "/tmp/notes.txt".into(),
+                    kind: "file".into(),
+                    refused: String::new(),
+                },
+            ],
+            ..Default::default()
+        });
+        let plain = strip_ansi(&frame_text(&m));
+        for want in ["[Image 1]", "img", "space.png", "file", "notes.txt"] {
+            assert!(plain.contains(want), "user card missing {}", want);
+        }
+
+        m.attachments.push(crate::tui::model::PendingAttachment {
+            tag: "[Image 1]".into(),
+            name: "space.png".into(),
+            path: "/tmp/space.png".into(),
+            is_image: true,
+        });
+        m.attachments.push(crate::tui::model::PendingAttachment {
+            tag: "[File 2]".into(),
+            name: "notes.txt".into(),
+            path: "/tmp/notes.txt".into(),
+            is_image: false,
+        });
+        m.input = "look [Image 1] [File 2]".into();
+        m.cursor = m.input.chars().count();
+        let frame = frame_text(&m);
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("img space.png"), "composer chip missing");
+        assert!(plain.contains("file notes.txt"), "composer chip missing");
+        assert!(
+            frame.contains(&m.theme.bg_select),
+            "attachment tags highlighted"
+        );
+        assert!(frame.contains(&m.theme.warn), "image tag uses warn color");
     }
 
     #[test]

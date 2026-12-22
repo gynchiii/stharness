@@ -227,8 +227,13 @@ pub fn parse(data: &[u8]) -> (Vec<Key>, usize) {
                                         if let Some(pos) = end {
                                             let text =
                                                 String::from_utf8_lossy(&rest[..pos]).to_string();
+                                            let name = if text.is_empty() {
+                                                "empty-paste"
+                                            } else {
+                                                "paste"
+                                            };
                                             keys.push(Key {
-                                                name: "paste".into(),
+                                                name: name.into(),
                                                 rune: None,
                                                 paste: text,
                                                 x: 0,
@@ -409,6 +414,10 @@ mod tests {
         assert_eq!(keys[0].paste, "hello world");
         assert_eq!(keys[1].rune, Some('x'));
         assert_eq!(used, 24);
+        let (keys, used) = parse(b"\x1b[200~\x1b[201~");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "empty-paste");
+        assert_eq!(used, 12);
     }
 
     #[test]

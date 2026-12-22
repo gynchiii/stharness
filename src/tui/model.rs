@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::json::{self, obj, s, Value};
+use crate::tui::attach;
 use crate::tui::theme::{self, Theme};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +55,14 @@ pub struct AttachmentView {
     pub path: String,
     pub kind: String,
     pub refused: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAttachment {
+    pub tag: String,
+    pub name: String,
+    pub path: String,
+    pub is_image: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +158,8 @@ pub struct Model {
     pub total_rows: usize,
     pub box_top: usize,
     pub box_rows: usize,
+    pub attachments: Vec<PendingAttachment>,
+    pub attach_seq: usize,
 }
 
 impl Model {
@@ -180,7 +191,12 @@ impl Model {
                 if let Ok(Value::Obj(fields)) = json::parse(&raw) {
                     for (k, v) in fields {
                         let input = v.str_or("input", "");
-                        if !input.is_empty() {
+                        let has_att = v
+                            .get("attachments")
+                            .and_then(|a| a.as_arr())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !input.is_empty() || has_att {
                             drafts.insert(k, v);
                         }
                     }
@@ -273,6 +289,8 @@ impl Model {
             total_rows: 0,
             box_top: 0,
             box_rows: 0,
+            attachments: Vec::new(),
+            attach_seq: 0,
         }
     }
 
@@ -284,34 +302,96 @@ impl Model {
         }
     }
 
-    /// Stores the composer text for the current session and persists the map.
+    /// Stores the composer text and pending attachments for the current
+    /// session and persists the map.
     pub fn remember_draft(&mut self) {
         let key = self.draft_key();
-        if self.input.is_empty() {
+        if self.input.is_empty() && self.attachments.is_empty() {
             self.drafts.remove(&key);
         } else {
-            self.drafts.insert(
-                key,
-                obj(vec![
-                    ("input", s(&self.input)),
-                    ("cursor", Value::Int(self.cursor as i64)),
-                ]),
-            );
+            let mut fields = vec![
+                ("input".to_string(), s(&self.input)),
+                ("cursor".to_string(), Value::Int(self.cursor as i64)),
+            ];
+            if !self.attachments.is_empty() {
+                let arr = self
+                    .attachments
+                    .iter()
+                    .map(|a| {
+                        obj(vec![
+                            ("Tag", s(&a.tag)),
+                            ("Name", s(&a.name)),
+                            ("Path", s(&a.path)),
+                            ("IsImage", Value::Bool(a.is_image)),
+                        ])
+                    })
+                    .collect();
+                fields.push(("attachments".to_string(), Value::Arr(arr)));
+            }
+            if self.attach_seq > 0 {
+                fields.push(("attach_seq".to_string(), Value::Int(self.attach_seq as i64)));
+            }
+            self.drafts.insert(key, Value::Obj(fields));
         }
         self.save_drafts();
     }
 
     pub fn load_draft(&mut self) {
         let key = self.draft_key();
-        let (input, cursor) = match self.drafts.get(&key) {
-            Some(v) => (
-                v.str_or("input", ""),
-                v.opt_int("cursor").unwrap_or(0).max(0) as usize,
-            ),
-            None => (String::new(), 0),
+        let Some(v) = self.drafts.get(&key) else {
+            self.input.clear();
+            self.cursor = 0;
+            self.attachments.clear();
+            self.attach_seq = 0;
+            self.hist_idx = -1;
+            self.slash_index = 0;
+            self.mention_index = 0;
+            self.clear_input_selection();
+            return;
         };
+        let input = v.str_or("input", "");
+        let cursor = v.opt_int("cursor").unwrap_or(0).max(0) as usize;
+        let mut attachments = Vec::new();
+        if let Some(list) = v.get("attachments").and_then(|a| a.as_arr()) {
+            for item in list {
+                let tag = item
+                    .opt_str("Tag")
+                    .or_else(|| item.opt_str("tag"))
+                    .unwrap_or_default();
+                let name = item
+                    .opt_str("Name")
+                    .or_else(|| item.opt_str("name"))
+                    .unwrap_or_default();
+                let path = item
+                    .opt_str("Path")
+                    .or_else(|| item.opt_str("path"))
+                    .unwrap_or_default();
+                let is_image = item
+                    .get("IsImage")
+                    .and_then(|x| x.bool())
+                    .or_else(|| item.get("is_image").and_then(|x| x.bool()))
+                    .unwrap_or(false);
+                if path.is_empty() || std::fs::metadata(&path).is_err() {
+                    continue;
+                }
+                attachments.push(PendingAttachment {
+                    tag,
+                    name,
+                    path,
+                    is_image,
+                });
+            }
+        }
+        let mut seq = v.opt_int("attach_seq").unwrap_or(0).max(0) as usize;
+        if seq < attachments.len() {
+            seq = attachments.len();
+        }
         self.cursor = cursor.min(input.chars().count());
         self.input = input;
+        self.attachments = attachments;
+        self.attach_seq = seq;
+        self.clear_input_selection();
+        self.hist_idx = -1;
         self.slash_index = 0;
         self.mention_index = 0;
     }
@@ -1024,6 +1104,57 @@ impl Model {
         self.input.insert_str(byte_pos, text);
         self.cursor += text.chars().count();
         self.hist_idx = -1;
+        self.slash_index = 0;
+        self.mention_index = 0;
+        self.prune_removed_attachments();
+    }
+
+    pub fn prune_removed_attachments(&mut self) {
+        attach::prune_removed(&mut self.attachments, &self.input);
+        if self.attachments.is_empty() {
+            self.attach_seq = 0;
+        }
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.hist_idx = -1;
+        self.clear_input_selection();
+        self.slash_index = 0;
+        self.mention_index = 0;
+        self.prune_removed_attachments();
+    }
+
+    /// Queues a local path or pasted image on the composer draft as an atomic
+    /// `[Image N]` / `[File N]` badge.
+    pub fn attach_local_path(&mut self, path: &str, display_name: &str) {
+        let img = attach::is_image_path(path);
+        self.attach_seq += 1;
+        let kind = if img { "Image" } else { "File" };
+        let tag = format!("[{} {}]", kind, self.attach_seq);
+        let name = if display_name.is_empty() {
+            std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string())
+        } else {
+            display_name.to_string()
+        };
+        self.attachments.push(PendingAttachment {
+            tag: tag.clone(),
+            name,
+            path: path.to_string(),
+            is_image: img,
+        });
+        let mut ins = format!("{} ", tag);
+        if self.cursor > 0 {
+            let chars: Vec<char> = self.input.chars().collect();
+            if self.cursor <= chars.len() && !chars[self.cursor - 1].is_whitespace() {
+                ins = format!(" {}", ins);
+            }
+        }
+        self.insert(&ins);
     }
 
     pub fn delete_input_selection(&mut self) -> bool {
@@ -1148,11 +1279,27 @@ impl Model {
             .unwrap_or(self.input.len())
     }
 
+    fn remove_rune_range(&mut self, lo: usize, hi: usize) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let lo = lo.min(chars.len());
+        let hi = hi.min(chars.len());
+        let from = self.char_byte(&chars, lo);
+        let to = self.char_byte(&chars, hi);
+        self.input.replace_range(from..to, "");
+    }
+
     pub fn backspace(&mut self) {
         if self.delete_input_selection() {
+            self.prune_removed_attachments();
             return;
         }
         self.hist_idx = -1;
+        if let Some((lo, hi)) = attach::attach_span_touching_back(&self.input, self.cursor) {
+            self.remove_rune_range(lo, hi);
+            self.cursor = lo;
+            self.prune_removed_attachments();
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -1164,13 +1311,21 @@ impl Model {
             .unwrap_or(0);
         self.input.replace_range(prev..end, "");
         self.cursor -= 1;
+        self.prune_removed_attachments();
     }
 
     pub fn delete(&mut self) {
         if self.delete_input_selection() {
+            self.prune_removed_attachments();
             return;
         }
         self.hist_idx = -1;
+        if let Some((lo, hi)) = attach::attach_span_touching_forward(&self.input, self.cursor) {
+            self.remove_rune_range(lo, hi);
+            self.cursor = lo;
+            self.prune_removed_attachments();
+            return;
+        }
         let start = self.byte_pos();
         if start >= self.input.len() {
             return;
@@ -1178,9 +1333,14 @@ impl Model {
         let ch = self.input[start..].chars().next().unwrap();
         let end = start + ch.len_utf8();
         self.input.replace_range(start..end, "");
+        self.prune_removed_attachments();
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
+        if delta.abs() == 1 {
+            self.cursor = attach::step_over_attach(&self.input, self.cursor, delta);
+            return;
+        }
         let n = self.input.chars().count() as isize;
         let next = (self.cursor as isize + delta).clamp(0, n);
         self.cursor = next as usize;
@@ -1199,6 +1359,7 @@ impl Model {
         let to = self.char_byte(&chars, self.cursor);
         self.input.replace_range(from..to, "");
         self.cursor = i;
+        self.prune_removed_attachments();
     }
 
     fn char_byte(&self, chars: &[char], idx: usize) -> usize {

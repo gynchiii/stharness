@@ -1,6 +1,7 @@
 //! Terminal UI: raw-terminal client speaking /api/* and SSE with no UI
 //! framework dependency.
 
+pub mod attach;
 pub mod border;
 pub mod client;
 pub mod keys;
