@@ -1113,15 +1113,10 @@ fn composer_box(
         out.push(line(&content, (i + 1) as f64, i == 0));
     }
     let chips = pending_chips(m, th);
-    let chip_rows = if !chips.is_empty() {
+    if !chips.is_empty() {
         let content = format!("{}{}", chips.join("  "), RESET);
         out.push(line(&content, (rows.len() + 1) as f64, false));
-        1usize
-    } else {
-        0usize
-    };
-    // Breathing room between the editable input and the status chips below it.
-    out.push(line("", (rows.len() + chip_rows + 1) as f64, false));
+    }
 
     let (mode, mode_col) = if m.mode() == "PLAN" {
         ("plan", th.warn.as_str())
@@ -1178,7 +1173,7 @@ fn composer_box(
         }
     }
     let meta = format!("{}{}", meta, RESET);
-    out.push(line(&meta, (rows.len() + chip_rows + 2) as f64, false));
+    out.push(line(&meta, (rows.len() + 2) as f64, false));
     let bottom = format!(
         "{}{}{}╰{}╯{}{}{}",
         th.page,
@@ -4230,7 +4225,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_has_a_row_between_input_and_status_chips() {
+    fn composer_keeps_natural_leading_between_input_and_status_chips() {
         let m = Model::new(100, 30, "0.6.9", "");
         let (rows, _, _, _) = composer_box(&m, 100, 30, &m.theme, BOX_LEFT, false);
         let plains: Vec<String> = rows.iter().map(|l| strip_ansi(l)).collect();
@@ -4239,15 +4234,12 @@ mod tests {
             .position(|l| l.contains("Ask anything"))
             .unwrap();
         let meta = plains.iter().position(|l| l.contains("execute")).unwrap();
-        assert!(
-            meta >= input + 2,
-            "status chips need space below the input: {:?}",
+        assert_eq!(
+            meta,
+            input + 1,
+            "one extra blank row looked too tall: {:?}",
             plains
         );
-        let gap = plains[input + 1]
-            .trim_matches(|c| c == ' ' || c == '│')
-            .to_string();
-        assert!(gap.is_empty(), "spacer row should be empty: {:?}", gap);
     }
 
     #[test]
