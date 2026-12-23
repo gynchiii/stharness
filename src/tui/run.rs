@@ -176,6 +176,9 @@ pub fn run(opt: Options) -> Result<(), String> {
                 last_clock = Instant::now();
                 m.tick = m.tick.wrapping_add(1);
             }
+            if m.sync_notice_expiry() {
+                dirty = true;
+            }
             let (nw, nh) = crate::term::size(1, m.width, m.height);
             if apply_terminal_size(&mut m, nw, nh) {
                 // A pane resize while idle must repaint right away, otherwise
