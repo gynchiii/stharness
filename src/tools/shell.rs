@@ -23,7 +23,8 @@ impl Runner {
             return Err("bash needs a command".into());
         }
         let timeout = Duration::from_secs_f64(
-            args.opt_float("timeout")
+            args.opt_float("timeout_s")
+                .or_else(|| args.opt_float("timeout"))
                 .filter(|t| *t > 0.0)
                 .unwrap_or(self.command_timeout.as_secs_f64()),
         );
