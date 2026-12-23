@@ -19,11 +19,13 @@ name = "stharness-eval"
 path = "src/bin/stharness-eval.rs"
 
 [dependencies]
-libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 # Pinned so the transitive copy stays readable by Cargo 1.82.
 zeroize = "=1.8.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

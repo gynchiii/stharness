@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,13 +41,24 @@ fn write_atomic_inner(path: &Path, data: &[u8], perm: u32, sync: bool) -> Result
     };
     let result = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(unix)]
         f.set_permissions(fs::Permissions::from_mode(perm))?;
+        #[cfg(not(unix))]
+        let _ = perm;
         f.write_all(data)?;
         if sync {
             f.sync_all()?;
         }
         drop(f);
-        fs::rename(&tmp, path)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp, path).map_err(|_| e)?;
+            }
+            #[cfg(not(windows))]
+            return Err(e);
+        }
         Ok(())
     })();
     match result {
@@ -83,8 +95,11 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
             .collect();
         assert!(temps.is_empty());
-        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -44,10 +44,13 @@ impl Files {
 
 pub fn new_file_id() -> String {
     let mut buf = [0u8; 10];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| {
-        use std::io::Read;
-        f.read_exact(&mut buf)
-    });
+    if crate::fill_random(&mut buf).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        buf.copy_from_slice(&nanos.to_le_bytes()[..10]);
+    }
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::new();
     let mut bits = 0u32;

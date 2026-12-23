@@ -84,22 +84,39 @@ pub fn normalize_dropped_path(tok: &str) -> String {
         return String::new();
     }
     if let Some(rest) = tok.strip_prefix("file://") {
-        let path = if rest.starts_with('/') {
-            rest.split('?').next().unwrap_or(rest).to_string()
+        let stripped = rest.split('?').next().unwrap_or(rest);
+        let path = if stripped.starts_with('/') {
+            let decoded = percent_decode(stripped);
+            if cfg!(windows)
+                && decoded.len() >= 3
+                && decoded.as_bytes()[0] == b'/'
+                && decoded.as_bytes()[1].is_ascii_alphabetic()
+                && decoded.as_bytes()[2] == b':'
+            {
+                decoded[1..].to_string()
+            } else {
+                decoded
+            }
+        } else if cfg!(windows)
+            && stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':'
+        {
+            percent_decode(stripped)
         } else {
-            match rest.find('/') {
-                Some(i) => rest[i..]
-                    .split('?')
-                    .next()
-                    .unwrap_or(&rest[i..])
-                    .to_string(),
-                None => rest.to_string(),
+            match stripped.find('/') {
+                Some(i) => percent_decode(&stripped[i..]),
+                None => percent_decode(stripped),
             }
         };
-        tok = percent_decode(&path);
+        tok = path;
     }
     if let Some(rest) = tok.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty()))
+        {
             tok = Path::new(&home).join(rest).to_string_lossy().to_string();
         }
     }
@@ -120,6 +137,9 @@ pub fn split_shell_paths(s: &str) -> Vec<String> {
     let mut in_tok = false;
     for r in s.chars() {
         if escaped {
+            if cfg!(windows) && r != ' ' && r != '"' && r != '\'' {
+                cur.push('\\');
+            }
             cur.push(r);
             escaped = false;
             in_tok = true;
@@ -136,7 +156,7 @@ pub fn split_shell_paths(s: &str) -> Vec<String> {
         if quote == Some('"') {
             if r == '"' {
                 quote = None;
-            } else if r == '\\' {
+            } else if r == '\\' && !cfg!(windows) {
                 escaped = true;
             } else {
                 cur.push(r);

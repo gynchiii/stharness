@@ -93,10 +93,13 @@ pub struct Decision {
 
 pub fn new_request_id() -> String {
     let mut buf = [0u8; 8];
-    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| {
-        use std::io::Read;
-        f.read_exact(&mut buf)
-    });
+    if crate::fill_random(&mut buf).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        buf = nanos.to_le_bytes();
+    }
     let mut h: u64 = 0xcbf29ce484222325;
     for b in buf {
         h ^= b as u64;

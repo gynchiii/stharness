@@ -147,8 +147,13 @@ impl Client {
             return Err("The archive checksum does not match checksums.txt".into());
         }
         let raw = crate::gzip::gunzip(&archive)?;
-        let bin = crate::tar::extract_by_name(&raw, "stharness")
-            .ok_or_else(|| "The archive holds no stharness binary".to_string())?;
+        let want_bin = if cfg!(windows) {
+            "stharness.exe"
+        } else {
+            "stharness"
+        };
+        let bin = crate::tar::extract_by_name(&raw, want_bin)
+            .ok_or_else(|| format!("The archive holds no {} binary", want_bin))?;
         replace_binary_atomic(target_path, &bin)?;
         Ok(info)
     }
@@ -246,11 +251,14 @@ fn parse_checksum(sums: &str, asset: &str) -> Option<String> {
 }
 
 fn replace_binary_atomic(target: &str, data: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     let path = Path::new(target);
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     crate::config::write_atomic(&real, data, 0o755)?;
-    let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755));
+    }
     Ok(())
 }
 

@@ -484,7 +484,9 @@ mod tests {
             ..Default::default()
         };
         r.apply_hunk(&href, ops::HUNK_DISCARD).unwrap();
-        let data = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        let data = std::fs::read_to_string(dir.join("a.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(data, twenty(&[(2, "TWO")]));
         let _ = std::fs::remove_dir_all(&dir);
     }

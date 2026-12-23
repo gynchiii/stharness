@@ -19,9 +19,12 @@ impl Runner {
             if info.is_dir() {
                 return Err(format!("{} is a directory", path_arg));
             }
-            use std::os::unix::fs::PermissionsExt;
             verb = "replaced";
-            perm = info.permissions().mode() & 0o777;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perm = info.permissions().mode() & 0o777;
+            }
         }
         if let Some(cb) = &self.before_modify {
             let rel = self.rel(&path);

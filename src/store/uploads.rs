@@ -122,7 +122,7 @@ fn clean_base(name: &str) -> String {
     // filepath.Base(filepath.Clean("/" + name)): clean the joined path from
     // the filesystem root and keep its last element.
     let mut stack: Vec<&str> = Vec::new();
-    for seg in name.split('/') {
+    for seg in name.split(['/', '\\']) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -166,8 +166,20 @@ mod tests {
         let u = open_uploads(&root).unwrap();
         let a = u.save("note.txt", b"one").unwrap();
         let b = u.save("note.txt", b"two").unwrap();
-        assert!(a.ends_with("/note.txt"));
-        assert!(b.ends_with("/note.txt"));
+        assert_eq!(
+            std::path::Path::new(&a)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "note.txt"
+        );
+        assert_eq!(
+            std::path::Path::new(&b)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "note.txt"
+        );
         assert_ne!(a, b);
         let pa = std::path::Path::new(&a);
         let pb = std::path::Path::new(&b);
@@ -188,7 +200,13 @@ mod tests {
         assert_eq!(path.file_name().unwrap().to_string_lossy(), "escape.txt");
         assert_eq!(path.parent().unwrap().parent().unwrap(), root.as_path());
         let p2 = u.save("..", b"x").unwrap();
-        assert!(p2.ends_with("/Pasted file"));
+        assert_eq!(
+            std::path::Path::new(&p2)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "Pasted file"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -23,14 +23,35 @@ use stharness::{service, update, Result as CResult};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+#[cfg(windows)]
+extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+    STOP.store(true, Ordering::Relaxed);
+    1
+}
+
 fn install_signals() {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
     }
 }
 
@@ -256,12 +277,7 @@ fn load_token(path: &Path) -> CResult<String> {
         }
     }
     let mut buf = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut buf)
-        })
-        .map_err(|e| format!("Generate a session token: {}", e))?;
+    stharness::fill_random(&mut buf).map_err(|e| format!("Generate a session token: {}", e))?;
     let token = stharness::base64::encode_raw_url(&buf);
     config::write_atomic(path, format!("{}\n", token).as_bytes(), 0o600)?;
     Ok(token)
@@ -331,6 +347,13 @@ fn ensure_daemon(p: &paths::Paths) -> CResult<(String, String)> {
                 Ok(())
             });
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     let out = std::fs::OpenOptions::new()
         .create(true)

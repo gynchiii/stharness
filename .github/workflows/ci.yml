@@ -22,3 +22,17 @@ jobs:
         run: cargo test
       - name: Build binaries
         run: make build && make build-eval
+
+  check-windows:
+    name: Windows lint, test and build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release --locked --bin stharness

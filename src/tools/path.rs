@@ -171,7 +171,13 @@ mod tests {
         let real = std::fs::canonicalize(&dir).unwrap();
         let r = runner(real.to_str().unwrap());
         let got = r.resolve("a.txt").unwrap();
-        assert!(got.ends_with("/a.txt"));
+        assert_eq!(
+            std::path::Path::new(&got)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "a.txt"
+        );
         assert!(!r.outside("a.txt"));
         assert!(r.outside("/etc/passwd"));
         assert!(r.resolve("").is_err());
