@@ -90,13 +90,9 @@ impl Client {
 
     pub fn check(&self, current: &str) -> Result<Info, String> {
         let url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
-        let req = ClientRequest::new("GET", &url)
-            .header(
-                "User-Agent",
-                &format!("stharness/{}", normalize_version(current)),
-            )
-            .header("Accept", "application/vnd.github+json");
-        let (status, _, body) = http::fetch(&req).map_err(|e| e.message)?;
+        let ua = format!("stharness/{}", normalize_version(current));
+        let (status, body) = fetch_get_redirects(&url, &ua, Some("application/vnd.github+json"))
+            .map_err(|e| format!("The release check failed: {}", e))?;
         if status != 200 {
             return Err(format!("The release check answered {}", status));
         }
@@ -159,11 +155,8 @@ impl Client {
     }
 
     fn download(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let req = ClientRequest::new("GET", url).header(
-            "User-Agent",
-            &format!("stharness/{}", normalize_version(crate::VERSION)),
-        );
-        let (status, _, body) = http::fetch(&req).map_err(|e| e.message)?;
+        let ua = format!("stharness/{}", normalize_version(crate::VERSION));
+        let (status, body) = fetch_get_redirects(url, &ua, None)?;
         if status != 200 {
             return Err(format!("Download answered {}", status));
         }
@@ -216,6 +209,64 @@ impl Client {
             0o600,
         );
     }
+}
+
+const MAX_REDIRECTS: usize = 5;
+
+/// Issue a GET request and follow up to MAX_REDIRECTS HTTP redirects while
+/// refusing https-to-http downgrades.
+fn fetch_get_redirects(
+    start_url: &str,
+    user_agent: &str,
+    accept: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut url = start_url.to_string();
+    let started_https = url.starts_with("https://");
+    for _ in 0..=MAX_REDIRECTS {
+        let mut req = ClientRequest::new("GET", &url).header("User-Agent", user_agent);
+        if let Some(a) = accept {
+            req = req.header("Accept", a);
+        }
+        let (status, headers, body) = http::fetch(&req).map_err(|e| e.message)?;
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok((status, body));
+        }
+        let Some(loc) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+        else {
+            return Err(format!(
+                "Download answered {} without a Location header",
+                status
+            ));
+        };
+        let next = resolve_redirect(&url, loc)?;
+        if started_https && !next.starts_with("https://") {
+            return Err("Refused redirect from https to non-https URL".into());
+        }
+        url = next;
+    }
+    Err("Too many redirects while downloading update".into())
+}
+
+fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') {
+        let scheme_end = current
+            .find("://")
+            .ok_or_else(|| format!("Invalid redirect base URL {}", current))?;
+        let after = &current[scheme_end + 3..];
+        let origin_end = after
+            .find('/')
+            .map(|i| scheme_end + 3 + i)
+            .unwrap_or(current.len());
+        return Ok(format!("{}{}", &current[..origin_end], location));
+    }
+    Err(format!("Unsupported redirect Location {}", location))
 }
 
 pub fn normalize_version(v: &str) -> String {
@@ -286,5 +337,39 @@ mod tests {
             "aa11"
         );
         assert!(parse_checksum(sums, "missing.tar.gz").is_none());
+    }
+
+    #[test]
+    fn download_follows_http_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /start ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let client = Client::new("/tmp");
+        let got = client
+            .download(&format!("http://{}/start", addr), 1024)
+            .unwrap();
+        assert_eq!(got, b"payload");
+        handle.join().unwrap();
     }
 }
