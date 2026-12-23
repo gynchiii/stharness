@@ -240,7 +240,7 @@ fn spawn_key_reader(tx: std::sync::mpsc::Sender<Key>) {
                 }
                 continue;
             }
-            let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = crate::term::read_stdin(&mut buf);
             if n <= 0 {
                 continue;
             }

@@ -136,22 +136,33 @@ pub fn install(spec: &Spec) -> Result<String, String> {
     } else {
         std::env::consts::OS
     };
-    let text = unit_text(spec, os);
-    crate::config::write_atomic(&path, text.as_bytes(), 0o644)?;
-    if os == "darwin" {
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let _ = run("launchctl", &["bootout", &domain, &path]);
-        let _ = run("launchctl", &["enable", &format!("{}/{}", domain, LABEL)]);
-        run("launchctl", &["bootstrap", &domain, &path])?;
-        let _ = run(
-            "launchctl",
-            &["kickstart", "-k", &format!("{}/{}", domain, LABEL)],
+    #[cfg(not(unix))]
+    {
+        let _ = (path, os);
+        return Err(
+            "Service install is supported on macOS and Linux: run stharness directly to auto-start the daemon"
+                .into(),
         );
-    } else {
-        let _ = run("systemctl", &["--user", "daemon-reload"]);
-        run("systemctl", &["--user", "enable", "--now", UNIT_NAME])?;
     }
-    Ok(path)
+    #[cfg(unix)]
+    {
+        let text = unit_text(spec, os);
+        crate::config::write_atomic(&path, text.as_bytes(), 0o644)?;
+        if os == "darwin" {
+            let domain = format!("gui/{}", unsafe { libc::getuid() });
+            let _ = run("launchctl", &["bootout", &domain, &path]);
+            let _ = run("launchctl", &["enable", &format!("{}/{}", domain, LABEL)]);
+            run("launchctl", &["bootstrap", &domain, &path])?;
+            let _ = run(
+                "launchctl",
+                &["kickstart", "-k", &format!("{}/{}", domain, LABEL)],
+            );
+        } else {
+            let _ = run("systemctl", &["--user", "daemon-reload"]);
+            run("systemctl", &["--user", "enable", "--now", UNIT_NAME])?;
+        }
+        Ok(path)
+    }
 }
 
 /// Unload and remove the unit, leaving config, token and sessions.
@@ -162,12 +173,17 @@ pub fn uninstall(home: &str) -> Result<String, String> {
     } else {
         std::env::consts::OS
     };
-    if os == "darwin" {
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let _ = run("launchctl", &["bootout", &domain, &path]);
-    } else {
-        let _ = run("systemctl", &["--user", "disable", "--now", UNIT_NAME]);
+    #[cfg(unix)]
+    {
+        if os == "darwin" {
+            let domain = format!("gui/{}", unsafe { libc::getuid() });
+            let _ = run("launchctl", &["bootout", &domain, &path]);
+        } else {
+            let _ = run("systemctl", &["--user", "disable", "--now", UNIT_NAME]);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = os;
     let _ = std::fs::remove_file(home_url(home));
     match std::fs::remove_file(&path) {
         Ok(()) => {}

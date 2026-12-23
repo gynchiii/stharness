@@ -166,12 +166,15 @@ pub fn exit_reason(status: &std::process::ExitStatus) -> Option<String> {
     if status.success() {
         return None;
     }
-    use std::os::unix::process::ExitStatusExt;
     if let Some(c) = status.code() {
         return Some(format!("exit status {}", c));
     }
-    if let Some(sig) = status.signal() {
-        return Some(format!("signal: {}", sig));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return Some(format!("signal: {}", sig));
+        }
     }
     Some("exit status unknown".into())
 }

@@ -149,14 +149,23 @@ pub fn start_stdio(spec: &StdioSpec) -> Result<Arc<StdioTransport>, McpError> {
 }
 
 impl StdioTransport {
-    fn kill_group(pid: i32, sig: i32) {
+    fn kill_group(pid: i32, force: bool) {
         if pid <= 0 {
             return;
         }
-        let r = unsafe { libc::kill(-pid, sig) };
-        if r != 0 {
-            let e = std::io::Error::last_os_error();
-            let _ = e;
+        #[cfg(unix)]
+        {
+            let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+            let _ = unsafe { libc::kill(-pid, sig) };
+        }
+        #[cfg(windows)]
+        {
+            let _ = force;
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 }
@@ -210,9 +219,9 @@ impl Transport for StdioTransport {
             let _ = s.flush();
             drop(s);
         }
-        Self::kill_group(self.pid, libc::SIGTERM);
+        Self::kill_group(self.pid, false);
         if !self.shared.done.wait(Some(Duration::from_secs(2))) {
-            Self::kill_group(self.pid, libc::SIGKILL);
+            Self::kill_group(self.pid, true);
             self.shared.done.wait(None);
         }
         Ok(())

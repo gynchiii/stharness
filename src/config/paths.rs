@@ -31,6 +31,7 @@ pub fn discover_paths() -> Result<Paths, String> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty()))
         .ok_or_else(|| {
             "Find your home directory: set $STHARNESS_HOME to the state directory you want"
                 .to_string()
@@ -60,7 +61,6 @@ impl Paths {
     /// Create the state directories at 0700. An existing directory is left
     /// alone, mode included.
     pub fn ensure_dirs(&self) -> Result<(), String> {
-        use std::os::unix::fs::DirBuilderExt;
         for d in [
             &self.home,
             &self.sessions,
@@ -69,7 +69,11 @@ impl Paths {
             &self.log,
         ] {
             let mut b = std::fs::DirBuilder::new();
-            b.mode(0o700);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
             if let Err(e) = b.create(d) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err(format!(
@@ -90,8 +94,9 @@ mod tests {
     #[test]
     fn builds_every_path_under_home() {
         let p = discover_paths_in("/tmp/st-home");
-        assert_eq!(p.config, PathBuf::from("/tmp/st-home/config.json"));
-        assert_eq!(p.sessions, PathBuf::from("/tmp/st-home/sessions"));
-        assert_eq!(p.routines, PathBuf::from("/tmp/st-home/routines.json"));
+        let root = Path::new("/tmp/st-home");
+        assert_eq!(p.config, root.join("config.json"));
+        assert_eq!(p.sessions, root.join("sessions"));
+        assert_eq!(p.routines, root.join("routines.json"));
     }
 }

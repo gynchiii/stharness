@@ -133,10 +133,19 @@ impl Runner {
         }
 
         let written = if crlf { hay.replace('\n', "\r\n") } else { hay };
-        use std::os::unix::fs::PermissionsExt;
-        let perm = std::fs::metadata(&path)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0o644);
+        let perm = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(&path)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o644)
+            }
+            #[cfg(not(unix))]
+            {
+                0o644u32
+            }
+        };
         if let Some(cb) = &self.before_modify {
             let rel = self.rel(&path);
             cb(&rel, &path);

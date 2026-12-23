@@ -2438,18 +2438,49 @@ fn today() -> String {
 /// Calendar day in the host timezone for one stored RFC3339 timestamp.
 fn local_day(at: &str) -> Option<String> {
     let secs = parse_at_epoch(at)?;
-    let t = secs as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let p = unsafe { libc::localtime_r(&t, &mut tm) };
-    if p.is_null() {
-        return None;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let p = unsafe { libc::localtime_r(&t, &mut tm) };
+        if p.is_null() {
+            return None;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        ))
     }
-    Some(format!(
-        "{:04}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday
-    ))
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinTm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+        }
+        extern "C" {
+            fn _localtime64_s(tm: *mut WinTm, timer: *const i64) -> i32;
+        }
+        let mut tm: WinTm = unsafe { std::mem::zeroed() };
+        if unsafe { _localtime64_s(&mut tm, &secs) } != 0 {
+            return None;
+        }
+        Some(format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        ))
+    }
 }
 
 fn parse_at_epoch(s: &str) -> Option<i64> {

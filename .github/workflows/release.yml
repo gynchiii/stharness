@@ -51,6 +51,14 @@ jobs:
             target: aarch64-apple-darwin
             os: darwin
             arch: arm64
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os: windows
+            arch: amd64
+          - runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            os: windows
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +66,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build archive
+        shell: bash
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -72,8 +81,13 @@ jobs:
           STAGE="dist/stage_${ASSET_OS}_${ASSET_ARCH}"
           mkdir -p "$STAGE"
           cargo build --release --locked --target "$TARGET" --bin stharness
-          cp "target/$TARGET/release/stharness" "$STAGE/stharness"
-          tar -C "$STAGE" -czf "dist/stharness_${VERSION}_${ASSET_OS}_${ASSET_ARCH}.tar.gz" stharness
+          if [ "$ASSET_OS" = "windows" ]; then
+            cp "target/$TARGET/release/stharness.exe" "$STAGE/stharness.exe"
+            tar -C "$STAGE" -czf "dist/stharness_${VERSION}_${ASSET_OS}_${ASSET_ARCH}.tar.gz" stharness.exe
+          else
+            cp "target/$TARGET/release/stharness" "$STAGE/stharness"
+            tar -C "$STAGE" -czf "dist/stharness_${VERSION}_${ASSET_OS}_${ASSET_ARCH}.tar.gz" stharness
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os }}-${{ matrix.arch }}

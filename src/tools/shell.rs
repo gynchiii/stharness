@@ -28,10 +28,42 @@ impl Runner {
                 .filter(|t| *t > 0.0)
                 .unwrap_or(self.command_timeout.as_secs_f64()),
         );
-        let mut cmd = Command::new(&self.shell);
-        cmd.arg("-c")
-            .arg(&command)
-            .current_dir(&self.root)
+        let mut cmd = {
+            #[cfg(windows)]
+            {
+                let sh = self.shell.trim();
+                let lower = std::path::Path::new(sh)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if sh.is_empty() || lower == "sh" || lower == "cmd" || lower == "cmd.exe" {
+                    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+                    let mut c = Command::new(comspec);
+                    c.arg("/C").arg(&command);
+                    c
+                } else if lower == "powershell"
+                    || lower == "powershell.exe"
+                    || lower == "pwsh"
+                    || lower == "pwsh.exe"
+                {
+                    let mut c = Command::new(sh);
+                    c.args(["-NoProfile", "-Command", &command]);
+                    c
+                } else {
+                    let mut c = Command::new(sh);
+                    c.arg("-c").arg(&command);
+                    c
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new(&self.shell);
+                c.arg("-c").arg(&command);
+                c
+            }
+        };
+        cmd.current_dir(&self.root)
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
             .env("PAGER", "cat")
@@ -157,6 +189,14 @@ fn kill_group(child: &mut std::process::Child) {
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = child.kill();
     let _ = child.wait();

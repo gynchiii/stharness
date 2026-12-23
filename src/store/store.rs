@@ -615,13 +615,7 @@ pub struct Sessions {
 
 pub fn new_id() -> String {
     let mut buf = [0u8; 8];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut buf)
-        })
-        .is_ok();
-    if !ok {
+    if crate::fill_random(&mut buf).is_err() {
         buf = now_nanos().to_le_bytes()[..8].try_into().unwrap_or([0; 8]);
     }
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";

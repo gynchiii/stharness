@@ -521,18 +521,38 @@ impl Config {
 }
 
 fn default_shell() -> String {
-    if let Ok(sh) = std::env::var("SHELL") {
-        if sh.starts_with('/') && is_executable_file(&sh) {
-            return sh;
+    #[cfg(windows)]
+    {
+        if let Ok(sh) = std::env::var("ComSpec") {
+            if !sh.is_empty() {
+                return sh;
+            }
         }
+        "cmd.exe".to_string()
     }
-    "/bin/sh".to_string()
+    #[cfg(not(windows))]
+    {
+        if let Ok(sh) = std::env::var("SHELL") {
+            if sh.starts_with('/') && is_executable_file(&sh) {
+                return sh;
+            }
+        }
+        "/bin/sh".to_string()
+    }
 }
 
+#[cfg(unix)]
 fn is_executable_file(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &str) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file())
         .unwrap_or(false)
 }
 
@@ -650,14 +670,25 @@ impl File {
             }
         }
         if let Some(v) = &self.shell {
-            if v.starts_with('/') {
+            let valid = if cfg!(windows) {
+                std::path::Path::new(v).is_absolute()
+                    || matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+                    )
+            } else {
+                v.starts_with('/')
+            };
+            if valid {
                 c.shell = v.clone();
             } else {
+                let fallback = default_shell();
                 note(format!(
-                    "shell {} is not an absolute path, using /bin/sh",
-                    quote(v)
+                    "shell {} is not an absolute path, using {}",
+                    quote(v),
+                    fallback
                 ));
-                c.shell = "/bin/sh".into();
+                c.shell = fallback;
             }
         }
         if let Some(v) = self.command_timeout_s {
@@ -1215,19 +1246,13 @@ pub fn valid_address(raw: &str) -> Option<String> {
 /// Mint an id for an agent: agt_ plus 16 base32 characters.
 pub fn new_agent_id() -> String {
     let mut buf = [0u8; 10];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut buf)
-        })
-        .is_ok();
-    if !ok {
+    if crate::fill_random(&mut buf).is_err() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
+            .map(|d| d.as_nanos())
             .unwrap_or(0)
-            ^ (std::process::id() as u64);
-        buf = nanos.to_le_bytes()[..10].try_into().unwrap_or([0; 10]);
+            ^ (std::process::id() as u128);
+        buf.copy_from_slice(&nanos.to_le_bytes()[..10]);
     }
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::from("agt_");
