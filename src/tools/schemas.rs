@@ -55,11 +55,11 @@ fn one(name: &str) -> Option<ToolDef> {
             prompts::tool_grep(),
             params(
                 vec![
-                    ("pattern", str_prop("Text to look for, or * to list files")),
-                    ("name", str_prop("File name pattern, such as *.rs")),
+                    ("text", str_prop("Text or regex to search inside files")),
+                    ("name", str_prop("Filename glob, e.g. *.rs")),
                     (
                         "path",
-                        str_prop("Folder or file to search, default the project root"),
+                        str_prop("Folder or file to search, default project root"),
                     ),
                 ],
                 vec![],
@@ -69,8 +69,8 @@ fn one(name: &str) -> Option<ToolDef> {
             prompts::tool_write(),
             params(
                 vec![
-                    ("path", str_prop("File path, relative to the project root")),
-                    ("content", str_prop("The whole file content")),
+                    ("path", str_prop("Relative file path")),
+                    ("content", str_prop("Full file content")),
                 ],
                 vec!["path", "content"],
             ),
@@ -79,20 +79,36 @@ fn one(name: &str) -> Option<ToolDef> {
             prompts::tool_edit(),
             params(
                 vec![
-                    ("path", str_prop("File path, relative to the project root")),
-                    ("old_string", str_prop("Exact text to replace")),
-                    ("new_string", str_prop("Text that replaces it")),
-                    ("replace_all", bool_prop("Replace every occurrence")),
+                    ("path", str_prop("Relative file path")),
+                    (
+                        "edits",
+                        obj(vec![
+                            ("type", s("array")),
+                            ("description", s("Ordered replacements")),
+                            (
+                                "items",
+                                params(
+                                    vec![
+                                        ("old_string", str_prop("Exact text to replace")),
+                                        ("new_string", str_prop("Replacement text")),
+                                        ("replace_all", bool_prop("Replace every occurrence")),
+                                    ],
+                                    vec!["old_string", "new_string"],
+                                ),
+                            ),
+                        ]),
+                    ),
                 ],
-                vec!["path", "old_string", "new_string"],
+                vec!["path", "edits"],
             ),
         ),
         "bash" => (
             prompts::tool_bash(),
             params(
                 vec![
-                    ("command", str_prop("The shell command to run")),
-                    ("timeout", int_prop("Seconds before the command is killed")),
+                    ("command", str_prop("Shell command to run")),
+                    ("description", str_prop("Short command summary")),
+                    ("timeout_s", int_prop("Timeout in seconds")),
                 ],
                 vec!["command"],
             ),
