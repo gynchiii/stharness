@@ -4,6 +4,19 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.13 - 2026-12-23
+
+- Native Windows support (`windows/amd64` and `windows/arm64`) with zero new
+  dependencies: Win32 `kernel32` Virtual Terminal console backend, `LockFileEx`
+  state locking, `BCryptGenRandom` RNG, `SetConsoleCtrlHandler`,
+  `DETACHED_PROCESS` daemon launch, `taskkill` process cleanup,
+  `ComSpec`/PowerShell shell support and Windows path handling in attachments
+  and uploads.
+- Added `windows-latest` lint, test and release build job to CI and Windows
+  release archives (`windows/amd64`, `windows/arm64`) to the Release workflow.
+
+See [`docs/releases/v0.6.13.md`](docs/releases/v0.6.13.md) for the release notes.
+
 ## v0.6.12 - 2026-12-23
 
 - `grep` overhaul: supports single-file `path` targets, emits line numbers on
