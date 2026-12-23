@@ -118,6 +118,8 @@ pub struct Model {
     pub cursor: usize,
     pub notice: Option<String>,
     pub notice_err: bool,
+    pub notice_shown: Option<String>,
+    pub notice_expires_at: Option<std::time::Instant>,
     pub answer_now: bool,
     pub verbosity: String,
     pub compact_at: f64,
@@ -252,6 +254,8 @@ impl Model {
             cursor: 0,
             notice: None,
             notice_err: false,
+            notice_shown: None,
+            notice_expires_at: None,
             answer_now: false,
             verbosity,
             compact_at: 0.8,
@@ -298,6 +302,43 @@ impl Model {
             turn_live: false,
             phase_at: None,
         }
+    }
+
+    /// Stamps an expiry deadline whenever a new temporary notice appears and
+    /// clears expired notices (disarming quit/stop confirmations too). Returns
+    /// true when a notice expired so the caller can repaint immediately.
+    pub fn sync_notice_expiry(&mut self) -> bool {
+        let Some(current) = self.notice.as_deref() else {
+            self.notice_shown = None;
+            self.notice_expires_at = None;
+            return false;
+        };
+        if self.notice_shown.as_deref() != Some(current) {
+            self.notice_shown = Some(current.to_string());
+            if current == "Stopping turn..." && self.busy {
+                self.notice_expires_at = None;
+            } else {
+                let ttl = if self.notice_err {
+                    std::time::Duration::from_secs(6)
+                } else {
+                    std::time::Duration::from_millis(3500)
+                };
+                self.notice_expires_at = Some(std::time::Instant::now() + ttl);
+            }
+            return false;
+        }
+        if let Some(exp) = self.notice_expires_at {
+            if std::time::Instant::now() >= exp {
+                self.notice = None;
+                self.notice_err = false;
+                self.notice_shown = None;
+                self.notice_expires_at = None;
+                self.quit_armed = false;
+                self.stop_armed = false;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn draft_key(&self) -> String {
@@ -2069,6 +2110,28 @@ mod tests {
             .find(|it| it.id == "c1")
             .map(|it| it.expanded)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn temporary_notices_auto_expire_and_disarm() {
+        let mut m = Model::new(80, 24, "0.6.11", "");
+        m.notice = Some("Verbosity set to low".into());
+        m.quit_armed = true;
+        assert!(!m.sync_notice_expiry());
+        assert!(m.notice_expires_at.is_some());
+        assert!(m.notice.is_some());
+
+        // Simulate expiry passing.
+        m.notice_expires_at = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        assert!(m.sync_notice_expiry());
+        assert!(m.notice.is_none());
+        assert!(!m.quit_armed);
+
+        // "Stopping turn..." stays alive while busy.
+        m.busy = true;
+        m.notice = Some("Stopping turn...".into());
+        assert!(!m.sync_notice_expiry());
+        assert!(m.notice_expires_at.is_none());
     }
 
     #[test]

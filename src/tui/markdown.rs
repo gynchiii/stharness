@@ -86,7 +86,9 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
-    for (i, line) in raw.iter().enumerate() {
+    let mut i = 0usize;
+    while i < raw.len() {
+        let line = raw[i];
         let trim = line.trim();
         if trim.starts_with("```") {
             if !in_code {
@@ -119,6 +121,7 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                     RESET
                 ));
             }
+            i += 1;
             continue;
         }
         if in_code {
@@ -133,29 +136,32 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                     th.muted, RESET, th.text, expanded, RESET
                 ));
             }
+            i += 1;
             continue;
         }
         if trim.is_empty() {
             out.push(String::new());
+            i += 1;
             continue;
         }
-        if is_table_row(trim) && i + 1 < raw.len() && is_table_sep(raw[i + 1].trim()) {
-            // Keep table rows verbatim with muted separators.
-            if is_table_sep(trim) {
-                out.push(format!(
-                    "  {}{}{}",
-                    th.muted,
-                    clip(trim, w.saturating_sub(4)),
-                    RESET
-                ));
-            } else {
-                out.push(format!(
-                    "  {}{}{}",
-                    th.text,
-                    clip(trim, w.saturating_sub(4)),
-                    RESET
-                ));
+        if i + 1 < raw.len() && is_table_row(trim) && is_table_sep(raw[i + 1].trim()) {
+            let mut end = i + 2;
+            while end < raw.len() && is_table_row(raw[end].trim()) {
+                end += 1;
             }
+            out.extend(render_table(&raw[i..end], w.saturating_sub(4), th));
+            i = end;
+            continue;
+        }
+        if is_diagram_line(line) {
+            let expanded = expand_tabs(line);
+            let shown = if expanded.chars().count() > w.saturating_sub(4) {
+                clip(&expanded, w.saturating_sub(4))
+            } else {
+                expanded
+            };
+            out.push(format!("  {}{}{}", th.text, shown, RESET));
+            i += 1;
             continue;
         }
         if is_rule(trim) {
@@ -165,6 +171,7 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                 "─".repeat(w.saturating_sub(4).clamp(4, 48)),
                 RESET
             ));
+            i += 1;
             continue;
         }
         if let Some((lvl, title)) = parse_heading(trim) {
@@ -172,6 +179,7 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
             for wl in wrap(title, w.saturating_sub(4)) {
                 out.push(format!("  {}{}{}{}", BOLD, col, wl, RESET));
             }
+            i += 1;
             continue;
         }
         if trim.starts_with("> ") || trim == ">" {
@@ -186,6 +194,7 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                     RESET
                 ));
             }
+            i += 1;
             continue;
         }
         if let Some(body) = bullet_body(line) {
@@ -203,6 +212,7 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                     out.push(format!("    {}{}", inline(wl, th), RESET));
                 }
             }
+            i += 1;
             continue;
         }
         if let Some((num, body)) = numbered_body(line) {
@@ -227,11 +237,13 @@ pub fn render(text: &str, width: usize, th: &Theme) -> Vec<String> {
                     ));
                 }
             }
+            i += 1;
             continue;
         }
         for wl in wrap(trim, w.saturating_sub(4)) {
             out.push(format!("  {}{}", inline(&wl, th), RESET));
         }
+        i += 1;
     }
     if in_code {
         out.push(format!(
@@ -275,11 +287,198 @@ fn is_table_row(s: &str) -> bool {
     s.contains('|') && (s.starts_with('|') || s.matches('|').count() >= 2)
 }
 
+fn split_table_cells(line: &str) -> Vec<String> {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('|') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('|') {
+        s = rest;
+    }
+    s.split('|').map(|p| p.trim().to_string()).collect()
+}
+
 fn is_table_sep(s: &str) -> bool {
-    s.contains('-')
-        && s.contains('|')
-        && s.chars()
-            .all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+    if !s.contains('-') || !s.contains('|') {
+        return false;
+    }
+    let cells = split_table_cells(s);
+    if cells.is_empty() {
+        return false;
+    }
+    for c in cells {
+        let t = c.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let mut dashes = 0usize;
+        for ch in t.chars() {
+            match ch {
+                '-' => dashes += 1,
+                ':' => {}
+                _ => return false,
+            }
+        }
+        if dashes == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_diagram_line(s: &str) -> bool {
+    if s.chars().any(|r| ('\u{2500}'..='\u{257F}').contains(&r)) {
+        return true;
+    }
+    let t = s.trim();
+    t.starts_with("+---") || t.starts_with("+===")
+}
+
+/// Format a GFM markdown table into aligned Unicode box-drawing rows with
+/// per-cell wrapping and inline emphasis support.
+fn render_table(rows: &[&str], max_w: usize, th: &Theme) -> Vec<String> {
+    if rows.len() < 2 {
+        return Vec::new();
+    }
+    let max_w = max_w.max(16);
+    let header = split_table_cells(rows[0]);
+    let seps = split_table_cells(rows[1]);
+    let mut cols = header.len().max(seps.len());
+    let mut body: Vec<Vec<String>> = Vec::with_capacity(rows.len().saturating_sub(2));
+    for r in &rows[2..] {
+        let cells = split_table_cells(r);
+        cols = cols.max(cells.len());
+        body.push(cells);
+    }
+    if cols == 0 {
+        return Vec::new();
+    }
+
+    let mut aligns = vec!['l'; cols];
+    for (c, slot) in aligns.iter_mut().enumerate() {
+        if let Some(raw) = seps.get(c) {
+            let t = raw.trim();
+            let left = t.starts_with(':');
+            let right = t.ends_with(':');
+            *slot = if left && right {
+                'c'
+            } else if right {
+                'r'
+            } else {
+                'l'
+            };
+        }
+    }
+
+    let mut col_w = vec![3usize; cols];
+    let measure = |cells: &[String], widths: &mut [usize]| {
+        for (c, cell) in cells.iter().enumerate().take(cols) {
+            let vis = strip(&inline(cell, th)).chars().count();
+            if vis > widths[c] {
+                widths[c] = vis;
+            }
+        }
+    };
+    measure(&header, &mut col_w);
+    for r in &body {
+        measure(r, &mut col_w);
+    }
+
+    let chrome = cols * 3 + 1;
+    let avail = max_w.saturating_sub(chrome).max(cols * 3);
+    while col_w.iter().sum::<usize>() > avail {
+        let mut widest = 0usize;
+        for c in 1..cols {
+            if col_w[c] > col_w[widest] {
+                widest = c;
+            }
+        }
+        if col_w[widest] <= 4 {
+            break;
+        }
+        col_w[widest] -= 1;
+    }
+
+    let border_line = |l: &str, mid: &str, r: &str| -> String {
+        let mut b = format!("  {}{}", th.muted, l);
+        for (c, cw) in col_w.iter().enumerate() {
+            b.push_str(&"─".repeat(cw + 2));
+            if c + 1 < cols {
+                b.push_str(mid);
+            }
+        }
+        b.push_str(r);
+        b.push_str(RESET);
+        b
+    };
+
+    let format_cell = |plain: &str, cw: usize, align: char, is_head: bool| -> String {
+        let mut styled = if is_head {
+            format!("{}{}{}{}", BOLD, th.edge, strip(&inline(plain, th)), RESET)
+        } else {
+            inline(plain, th)
+        };
+        let mut vis = strip(&styled).chars().count();
+        if vis > cw {
+            let clipped = clip(&styled, cw);
+            styled = if is_head {
+                format!("{}{}{}{}", BOLD, th.edge, clipped, RESET)
+            } else {
+                format!("{}{}{}", th.text, clipped, RESET)
+            };
+            vis = cw;
+        }
+        let pad = cw.saturating_sub(vis);
+        match align {
+            'r' => format!("{}{}", " ".repeat(pad), styled),
+            'c' => {
+                let lp = pad / 2;
+                format!("{}{}{}", " ".repeat(lp), styled, " ".repeat(pad - lp))
+            }
+            _ => format!("{}{}", styled, " ".repeat(pad)),
+        }
+    };
+
+    let emit_row = |cells: &[String], is_head: bool| -> Vec<String> {
+        let mut wrapped: Vec<Vec<String>> = Vec::with_capacity(cols);
+        let mut max_lines = 1usize;
+        for c in 0..cols {
+            let txt = cells.get(c).map(|s| s.as_str()).unwrap_or("");
+            let plain_vis = strip(&inline(txt, th));
+            let cell_lines = if plain_vis.chars().count() <= col_w[c] {
+                vec![txt.to_string()]
+            } else {
+                wrap(&plain_vis, col_w[c])
+            };
+            max_lines = max_lines.max(cell_lines.len().max(1));
+            wrapped.push(cell_lines);
+        }
+        let mut res = Vec::with_capacity(max_lines);
+        for li in 0..max_lines {
+            let mut b = format!("  {}│{}", th.muted, RESET);
+            for c in 0..cols {
+                let seg = wrapped[c].get(li).map(|s| s.as_str()).unwrap_or("");
+                b.push_str(&format!(
+                    " {} {}│{}",
+                    format_cell(seg, col_w[c], aligns[c], is_head),
+                    th.muted,
+                    RESET
+                ));
+            }
+            res.push(b);
+        }
+        res
+    };
+
+    let mut out = Vec::new();
+    out.push(border_line("╭", "┬", "╮"));
+    out.extend(emit_row(&header, true));
+    out.push(border_line("├", "┼", "┤"));
+    for r in &body {
+        out.extend(emit_row(r, false));
+    }
+    out.push(border_line("╰", "┴", "╯"));
+    out
 }
 
 fn parse_heading(s: &str) -> Option<(usize, &str)> {
@@ -437,5 +636,29 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("fn x() {}")));
         assert!(rows.iter().any(|r| r.contains("•")));
         assert!(rows.iter().any(|r| r.contains("rust")));
+    }
+
+    #[test]
+    fn renders_gfm_tables_with_aligned_box_borders() {
+        let th = builtin_themes()[0].clone();
+        let md = "| Metric | Ronto | Stharness |\n|---|---:|---:|\n| Wall | 182.1 s | **167.0 s** |\n| RAM | 45.2 MB | 9.1 MB |";
+        let rows = render(md, 60, &th);
+        let plain: Vec<String> = rows.iter().map(|r| strip(r)).collect();
+        assert!(plain[0].contains('╭') && plain[0].contains('┬') && plain[0].contains('╮'));
+        assert!(plain
+            .iter()
+            .any(|r| r.contains("Metric") && r.contains("Ronto") && r.contains("Stharness")));
+        assert!(plain
+            .iter()
+            .any(|r| r.contains('├') && r.contains('┼') && r.contains('┤')));
+        assert!(plain
+            .iter()
+            .any(|r| r.contains("167.0 s") && !r.contains("**")));
+        assert!(plain.last().unwrap().contains('╰') && plain.last().unwrap().contains('╯'));
+        // All box rows share the exact same visible width.
+        let w0 = plain[0].chars().count();
+        for r in &plain {
+            assert_eq!(r.chars().count(), w0, "misaligned row: {:?}", r);
+        }
     }
 }
