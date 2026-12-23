@@ -66,6 +66,9 @@ pub fn message_event(entry: &crate::store::Entry) -> Value {
         _ => Vec::new(),
     };
     fields.insert(0, ("type".to_string(), s("message")));
+    // Preserve the stored entry sequence separately because the SSE hub
+    // overwrites top-level `seq` with the channel's monotonic event id.
+    fields.push(("entry_seq".to_string(), json::Value::Int(entry.seq)));
     Value::Obj(fields)
 }
 

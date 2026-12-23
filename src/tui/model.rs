@@ -752,7 +752,7 @@ impl Model {
             "user" | "queued" => {
                 let text = v.str_or("content", "");
                 let atts = parse_attachments(v);
-                let seq = v.opt_int("seq").unwrap_or(0);
+                let seq = entry_seq(v);
                 let steer = meta_bool(v, "steer");
                 if seq > 0 {
                     if let Some(it) = self
@@ -849,7 +849,13 @@ impl Model {
                     let expanded = self.items[i].expanded;
                     let old = self.items[i].clone();
                     let mut merged = new;
-                    if !old.running && !old.output.is_empty() {
+                    if merged.args.is_empty() && !old.args.is_empty() {
+                        merged.args = old.args;
+                    }
+                    if merged.tool_name.is_empty() && !old.tool_name.is_empty() {
+                        merged.tool_name = old.tool_name;
+                    }
+                    if merged.running && !old.running {
                         merged.running = false;
                         merged.output = old.output;
                         merged.content = old.content;
@@ -947,7 +953,14 @@ impl Model {
                 let found = self
                     .items
                     .iter()
-                    .rposition(|it| it.kind == "tool" && index.is_some() && it.tool_index == index)
+                    .rposition(|it| {
+                        it.kind == "tool"
+                            && it.seq == 0
+                            && it.running
+                            && index.is_some()
+                            && it.tool_index == index
+                            && (id.is_empty() || it.id.is_empty() || it.id == id)
+                    })
                     .or_else(|| {
                         if id.is_empty() {
                             None
@@ -1563,18 +1576,25 @@ impl Model {
     }
 }
 
+fn entry_seq(e: &Value) -> i64 {
+    e.opt_int("entry_seq")
+        .or_else(|| e.opt_int("seq"))
+        .unwrap_or(0)
+}
+
 fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallback_model: &str) {
     match e.str_or("kind", "").as_str() {
         "user" | "queued" => {
             let text = e.str_or("content", "");
             let atts = parse_attachments(e);
+            let seq = entry_seq(e);
             if !text.is_empty() || !atts.is_empty() {
                 out.push(Item {
                     kind: "user".into(),
                     role: "user".into(),
                     content: text,
-                    id: format!("u{}", e.opt_int("seq").unwrap_or(0)),
-                    seq: e.opt_int("seq").unwrap_or(0),
+                    id: format!("u{}", seq),
+                    seq,
                     agent: e.str_or("from", ""),
                     steer: meta_bool(e, "steer"),
                     attachments: atts,
@@ -1585,7 +1605,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
         "assistant" => {
             let reasoning = e.str_or("reasoning", "");
             let content = e.str_or("content", "");
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             if !reasoning.is_empty() {
                 out.push(Item {
                     kind: "reasoning".into(),
@@ -1628,7 +1648,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
             }
         }
         "tool" => {
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             if let Some(p) = e.get("permission").filter(|p| !matches!(p, Value::Null)) {
                 let decision = p.str_or("decision", "");
                 if !decision.is_empty() && decision != "auto" && decision != "full" {
@@ -1680,7 +1700,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
             }
         }
         "compaction" => {
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             let before = e.get("meta").and_then(|m| m.opt_int("before")).unwrap_or(0);
             let after = e.get("meta").and_then(|m| m.opt_int("after")).unwrap_or(0);
             let mut label = "Compacted conversation".to_string();
@@ -2062,9 +2082,82 @@ mod tests {
         assert_eq!(m.items.len(), 3);
         let tool = m.items.last().unwrap();
         assert!(!tool.running);
+        assert_eq!(tool.args, r#"{"path":"shot.png"}"#);
         assert_eq!(tool.output, "shot.png, PNG, 1 KB.");
         assert_eq!(tool.attachments.len(), 1);
         assert_eq!(tool.attachments[0].path, "shot.png");
+    }
+
+    #[test]
+    fn tool_result_preserves_bash_command_args_and_isolates_next_turn_index() {
+        let mut m = Model::new(80, 24, "0.6.14", "");
+        m.busy = true;
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","index":0,"id":"c1","name":"bash","arguments":"{\"command\":\"cargo test\"}"}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":4,"entry_seq":2,"kind":"assistant","role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cargo test\"}"}}]}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_output","id":"c1","output":"ok","exit_code":0,"truncated":false}"#,
+            )
+            .unwrap(),
+        );
+        // Stored tool result carries no arguments field; merging must keep the
+        // command args so the row does not collapse to a bare "$".
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":6,"entry_seq":3,"kind":"tool","role":"tool","tool_call_id":"c1","tool_name":"bash","content":"ok","exit_code":0}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.items[0].tool_name, "bash");
+        assert_eq!(m.items[0].args, r#"{"command":"cargo test"}"#);
+        assert!(!m.items[0].running);
+        assert_eq!(m.items[0].exit, Some(0));
+
+        // A second turn's tool call at index 0 must open a fresh row instead of
+        // appending into the completed tool call from the previous turn.
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","index":0,"id":"c2","name":"bash","arguments":"{\"command\":\"ls\"}"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 2);
+        assert_eq!(m.items[0].args, r#"{"command":"cargo test"}"#);
+        assert_eq!(m.items[1].args, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn user_message_deduplicates_across_different_hub_channel_seqs() {
+        let mut m = Model::new(80, 24, "0.6.14", "");
+        // Global "*" channel assigns its own monotonic hub seq (47) while
+        // preserving entry_seq (1); session channel replay sends hub seq 1.
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":47,"entry_seq":1,"kind":"user","role":"user","content":"first prompt"}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":1,"entry_seq":1,"kind":"user","role":"user","content":"first prompt"}"#,
+            )
+            .unwrap(),
+        );
+        let users: Vec<_> = m.items.iter().filter(|it| it.kind == "user").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].seq, 1);
+        assert_eq!(users[0].content, "first prompt");
     }
 
     #[test]

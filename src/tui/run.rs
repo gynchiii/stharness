@@ -102,14 +102,23 @@ pub fn run(opt: Options) -> Result<(), String> {
         }
     }
 
-    let (evt_tx, mut evt_rx) = channel::<Value>();
-    let mut evt_stop = client::start_events(
-        opt.base.clone(),
-        opt.token.clone(),
-        m.session_id.clone(),
-        m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
-        evt_tx.clone(),
-    );
+    let (mut evt_rx, mut evt_stop) = if !m.session_id.is_empty() {
+        let (tx, rx) = channel::<Value>();
+        let stop = client::start_events(
+            opt.base.clone(),
+            opt.token.clone(),
+            m.session_id.clone(),
+            m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
+            tx,
+        );
+        (rx, stop)
+    } else {
+        let (_tx, rx) = channel::<Value>();
+        (
+            rx,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    };
     m.streamed_marker = m.session_id.clone();
 
     let (key_tx, key_rx) = channel::<Key>();
@@ -139,6 +148,28 @@ pub fn run(opt: Options) -> Result<(), String> {
             }
             if process_keys(&c, &mut m, &batch, &mut quit) {
                 dirty = true;
+            }
+        }
+        // Switch the SSE stream before draining pending events so creating or
+        // switching sessions never applies stale events from the prior channel
+        // (or the global "*" channel) onto the new session's transcript.
+        if m.session_id != m.streamed_marker {
+            m.streamed_marker = m.session_id.clone();
+            evt_stop.store(true, Ordering::Relaxed);
+            if m.session_id.is_empty() {
+                let (_tx, rx2) = channel::<Value>();
+                evt_rx = rx2;
+                evt_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            } else {
+                let (tx, rx2) = channel::<Value>();
+                evt_rx = rx2;
+                evt_stop = client::start_events(
+                    opt.base.clone(),
+                    opt.token.clone(),
+                    m.session_id.clone(),
+                    m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
+                    tx,
+                );
             }
         }
         // Messages, tool calls and tool results update rows in place from
@@ -202,19 +233,6 @@ pub fn run(opt: Options) -> Result<(), String> {
                 }
             }
             dirty = false;
-        }
-        if m.session_id != m.streamed_marker {
-            m.streamed_marker = m.session_id.clone();
-            evt_stop.store(true, Ordering::Relaxed);
-            let (tx, rx2) = channel::<Value>();
-            evt_rx = rx2;
-            evt_stop = client::start_events(
-                opt.base.clone(),
-                opt.token.clone(),
-                m.session_id.clone(),
-                m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
-                tx,
-            );
         }
     }
     m.remember_draft();

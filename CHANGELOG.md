@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.14 - 2026-12-23
+
+- Fixed tool rows losing their command/arguments summary (e.g. collapsing to a
+  bare `✓ $`) when the persisted `tool` message event arrived over SSE and
+  merged onto the streamed tool row; also scoped streaming `tool_index` matching
+  to in-flight rows so later turns at index `0` never collide.
+- Fixed the first user prompt duplicating briefly before collapsing on session
+  refresh: `message_event` now preserves `entry_seq` separately from the hub's
+  per-channel `seq`, the TUI no longer subscribes to the global `"*"` SSE
+  channel before a session exists, and session SSE switches happen before
+  draining queued events.
+
+See [`docs/releases/v0.6.14.md`](docs/releases/v0.6.14.md) for the release notes.
+
 ## v0.6.13 - 2026-12-23
 
 - Native Windows support (`windows/amd64` and `windows/arm64`) with zero new
