@@ -4,6 +4,21 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.12 - 2026-12-23
+
+- `grep` overhaul: supports single-file `path` targets, emits line numbers on
+  every match, accepts both `text` and `pattern`, and upgrades matching with
+  case-insensitivity, `|` alternation and escaped literals.
+- `edit` supports ordered batch `edits` arrays alongside flat
+  `old_string`/`new_string`; `bash` accepts both `timeout_s` and `timeout`;
+  tool schemas aligned with prompt docs.
+- Aligned GFM markdown table rendering in Unicode rounded boxes with column
+  alignment, cell wrapping and inline emphasis, plus diagram preservation.
+- Temporary TUI notices auto-expire after 3.5 s (6 s for errors) and repaint
+  cleanly while idle, disarming quit/stop confirmations.
+
+See [`docs/releases/v0.6.12.md`](docs/releases/v0.6.12.md) for the release notes.
+
 ## v0.6.11 - 2026-12-22
 
 - Coldstart and prefill status visibility: `loading` maps to `LOADING`, waiting
