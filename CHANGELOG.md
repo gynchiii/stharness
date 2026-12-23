@@ -4,6 +4,15 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.15 - 2026-12-23
+
+- Fixed a daemon turn-thread panic in `src/tools/truncate.rs` when truncating
+  tool output whose head or tail byte cut landed inside a multi-byte UTF-8
+  character (`forward_to_newline` and `back_to_newline` now scan raw bytes for
+  ASCII `0x0a` before falling back to char-boundary alignment).
+
+See [`docs/releases/v0.6.15.md`](docs/releases/v0.6.15.md) for the release notes.
+
 ## v0.6.14 - 2026-12-23
 
 - Fixed tool rows losing their command/arguments summary (e.g. collapsing to a
