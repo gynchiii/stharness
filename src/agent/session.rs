@@ -53,10 +53,12 @@ pub struct Live {
 
 impl Live {
     pub fn new(sess: store::Session) -> Live {
+        let fill = crate::agent::engine::compute_fill(&sess);
         Live {
             session: Mutex::new(sess),
             state: Mutex::new(LiveState {
                 status: STATE_IDLE.into(),
+                fill,
                 ..Default::default()
             }),
             cancel: Arc::new(AtomicBool::new(false)),

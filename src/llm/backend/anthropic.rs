@@ -271,13 +271,9 @@ pub fn chat(
     if !(200..300).contains(&status) {
         let raw = stream::read_whole(&mut resp, cancel, c.idle, 8192)?;
         let text = String::from_utf8_lossy(&raw).to_string();
-        return Err(classify(
-            "chat",
-            &c.base_url,
-            &req.model,
-            status,
-            &text,
-            None,
+        return Err(mark_overflow(
+            classify("chat", &c.base_url, &req.model, status, &text, None),
+            shared::anthropic_overflow,
         ));
     }
     let mut acc = Acc::default();

@@ -2196,7 +2196,7 @@ fn format_tool_call(name: &str, raw_args: &str) -> (String, String, String) {
                 if let Some(list) = a.get("todos").and_then(|v| v.as_arr()) {
                     let done = list
                         .iter()
-                        .filter(|x| x.str_or("status", "") == "done")
+                        .filter(|x| matches!(x.str_or("status", "").as_str(), "done" | "completed"))
                         .count();
                     summary = format!("{}/{} completed", done, list.len());
                 }

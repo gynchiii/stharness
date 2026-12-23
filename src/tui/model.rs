@@ -1175,6 +1175,9 @@ impl Model {
             "compacted" => {
                 let before = v.opt_int("before").unwrap_or(0);
                 let after = v.opt_int("after").unwrap_or(0);
+                if after > 0 {
+                    self.fill = after;
+                }
                 let mut label = "Compacted conversation".to_string();
                 if before > 0 && after > 0 {
                     label = format!(
@@ -2000,6 +2003,22 @@ mod tests {
         );
         m.apply_event(&json::parse(r#"{"type":"todos","todos":[]}"#).unwrap());
         assert!(m.todos().is_empty());
+    }
+
+    #[test]
+    fn compacted_event_updates_fill_and_adds_divider() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.fill = 480_000;
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"compacted","before":480000,"after":12000,"summary":"Request: ship it"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.fill, 12_000);
+        let last = m.items.last().unwrap();
+        assert_eq!(last.kind, "compaction");
+        assert!(last.content.contains("480.0K -> 12.0K"));
     }
 
     #[test]

@@ -814,9 +814,21 @@ fn summarise(sess: &Session, size: i64, path: &std::path::Path) -> Summary {
         if e.in_context {
             messages += 1;
         }
+    }
+    for e in sess.entries.iter().rev() {
+        if e.kind == "compaction" && e.in_context {
+            fill = e
+                .meta
+                .iter()
+                .find(|(k, _)| k == "after")
+                .and_then(|(_, v)| v.as_int())
+                .unwrap_or(0);
+            break;
+        }
         if let Some(u) = &e.usage {
             if u.reported && !u.compaction {
                 fill = u.prompt + u.completion;
+                break;
             }
         }
     }

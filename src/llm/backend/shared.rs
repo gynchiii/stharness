@@ -48,6 +48,37 @@ pub fn get_json(
     })
 }
 
+/// Reads a string field from the JSON `error` object of a non-2xx response body.
+pub fn error_field(body: &str, field: &str) -> String {
+    json::parse(body)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .and_then(|e| e.opt_str(field).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+pub fn openai_overflow(body: &str) -> bool {
+    if error_field(body, "code") == "context_length_exceeded" {
+        return true;
+    }
+    let msg = error_field(body, "message").to_ascii_lowercase();
+    msg.contains("maximum context length") || msg.contains("context length exceeded")
+}
+
+pub fn llama_overflow(body: &str) -> bool {
+    if error_field(body, "type") == "exceed_context_size_error" {
+        return true;
+    }
+    let msg = error_field(body, "message").to_ascii_lowercase();
+    msg.contains("exceeds the available context size")
+}
+
+pub fn anthropic_overflow(body: &str) -> bool {
+    error_field(body, "message")
+        .to_ascii_lowercase()
+        .contains("prompt is too long")
+}
+
 pub fn post_json(
     c: &Client,
     op: &str,
