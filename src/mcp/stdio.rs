@@ -57,6 +57,7 @@ pub fn start_stdio(spec: &StdioSpec) -> Result<Arc<StdioTransport>, McpError> {
     if !spec.dir.is_empty() {
         cmd.current_dir(&spec.dir);
     }
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
