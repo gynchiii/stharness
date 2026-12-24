@@ -1015,7 +1015,7 @@ impl Server {
         let fill = live
             .as_ref()
             .map(|l| l.state.lock().unwrap().fill)
-            .unwrap_or(0);
+            .unwrap_or_else(|| crate::agent::engine::compute_fill(&sess));
         let state = live
             .as_ref()
             .map(|l| l.status())

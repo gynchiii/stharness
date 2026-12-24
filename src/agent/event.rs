@@ -43,17 +43,35 @@ pub fn tool_call_event(index: usize, id: &str, name: &str, arguments: &str) -> V
 }
 
 pub fn usage_event(u: &crate::store::CallUsage) -> Value {
-    obj(vec![
-        ("type", s("usage")),
-        ("prompt", json::Value::Int(u.prompt)),
-        ("completion", json::Value::Int(u.completion)),
-        (
+    usage_fill_event(Some(u), u.prompt + u.completion, 0)
+}
+
+pub fn usage_fill_event(u: Option<&crate::store::CallUsage>, fill: i64, n_ctx: i64) -> Value {
+    let mut fields = vec![("type", s("usage")), ("fill", json::Value::Int(fill))];
+    if let Some(u) = u {
+        fields.push(("prompt", json::Value::Int(u.prompt)));
+        fields.push(("completion", json::Value::Int(u.completion)));
+        fields.push((
             "cached",
             match u.cached {
                 Some(c) => json::Value::Int(c),
                 None => json::Value::Null,
             },
-        ),
+        ));
+    }
+    if n_ctx > 0 {
+        fields.push(("n_ctx", json::Value::Int(n_ctx)));
+    }
+    obj(fields)
+}
+
+pub fn compacted_event(before: i64, after: i64, summary: &str, entry_seq: i64) -> Value {
+    obj(vec![
+        ("type", s("compacted")),
+        ("before", json::Value::Int(before)),
+        ("after", json::Value::Int(after)),
+        ("summary", s(summary)),
+        ("entry", json::Value::Int(entry_seq)),
     ])
 }
 
@@ -66,6 +84,9 @@ pub fn message_event(entry: &crate::store::Entry) -> Value {
         _ => Vec::new(),
     };
     fields.insert(0, ("type".to_string(), s("message")));
+    // Preserve the stored entry sequence separately because the SSE hub
+    // overwrites top-level `seq` with the channel's monotonic event id.
+    fields.push(("entry_seq".to_string(), json::Value::Int(entry.seq)));
     Value::Obj(fields)
 }
 

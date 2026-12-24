@@ -4,6 +4,61 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.17 - 2026-12-24
+
+- Added a per-item `TranscriptCache` in the TUI (`src/tui/view.rs`,
+  `src/tui/model.rs`): unchanged historical items keep their rendered ANSI rows
+  across frames, `render_frame_meta` reads only the visible viewport slice, and
+  ANSI stripping for mouse selection runs lazily per touched item instead of
+  scanning the whole transcript on every frame.
+- Throttled SSE streaming redraws in `src/tui/run.rs` to ~20 FPS (50 ms frame
+  interval) so rapid token bursts coalesce into one paint, while keyboard,
+  mouse, resize, `done`, `permission`, `question`, `error` and `stopped` events
+  still paint immediately.
+- Rewrote `wrap_text` (`src/tui/view.rs`) and `markdown::wrap`
+  (`src/tui/markdown.rs`) as single-pass O(N) `&str` slicing with
+  `char_indices()`, added zero-allocation `wrap_text_count` and bounded
+  `preview_one_line`, and skipped full wrapping for collapsed reasoning cards.
+
+See [`docs/releases/v0.6.17.md`](docs/releases/v0.6.17.md) for the release notes.
+
+## v0.6.16 - 2026-12-23
+
+- Made `/compact` asynchronous in the TUI (`request_compact`), matching `/stop`:
+  the UI stays responsive while showing `Compacting context...` instead of
+  freezing on the synchronous HTTP POST until summarization completes.
+- Stopped turns now record `not run` tool results for any remaining pending
+  tool calls in the batch and emit `question_done` when an `ask_user_question`
+  is cancelled, preventing orphaned `[running]` cards and stalled spinners.
+- Idle session snapshots and `done`/`idle` transitions automatically settle any
+  orphaned `running` tool rows (including historical sessions saved before this
+  fix) so spinners never stall on click.
+
+See [`docs/releases/v0.6.16.md`](docs/releases/v0.6.16.md) for the release notes.
+
+## v0.6.15 - 2026-12-23
+
+- Fixed a daemon turn-thread panic in `src/tools/truncate.rs` when truncating
+  tool output whose head or tail byte cut landed inside a multi-byte UTF-8
+  character (`forward_to_newline` and `back_to_newline` now scan raw bytes for
+  ASCII `0x0a` before falling back to char-boundary alignment).
+
+See [`docs/releases/v0.6.15.md`](docs/releases/v0.6.15.md) for the release notes.
+
+## v0.6.14 - 2026-12-23
+
+- Fixed tool rows losing their command/arguments summary (e.g. collapsing to a
+  bare `✓ $`) when the persisted `tool` message event arrived over SSE and
+  merged onto the streamed tool row; also scoped streaming `tool_index` matching
+  to in-flight rows so later turns at index `0` never collide.
+- Fixed the first user prompt duplicating briefly before collapsing on session
+  refresh: `message_event` now preserves `entry_seq` separately from the hub's
+  per-channel `seq`, the TUI no longer subscribes to the global `"*"` SSE
+  channel before a session exists, and session SSE switches happen before
+  draining queued events.
+
+See [`docs/releases/v0.6.14.md`](docs/releases/v0.6.14.md) for the release notes.
+
 ## v0.6.13 - 2026-12-23
 
 - Native Windows support (`windows/amd64` and `windows/arm64`) with zero new

@@ -140,6 +140,7 @@ pub struct Model {
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
     pub streamed_marker: String,
+    pub bg_tx: Option<std::sync::mpsc::Sender<Value>>,
     pub row_item: Vec<i64>,
     pub slash_index: usize,
     pub mention_index: usize,
@@ -154,7 +155,7 @@ pub struct Model {
     pub chat_head: Option<(usize, usize)>,
     pub chat_selecting: bool,
     pub input_selecting: bool,
-    pub trans_plain: Vec<String>,
+    pub transcript_cache: std::cell::RefCell<crate::tui::view::TranscriptCache>,
     pub header_rows: usize,
     pub view_rows: usize,
     pub total_rows: usize,
@@ -276,6 +277,7 @@ impl Model {
             stop_armed: false,
             pending_theme_original: None,
             streamed_marker: String::new(),
+            bg_tx: None,
             row_item: Vec::new(),
             slash_index: 0,
             mention_index: 0,
@@ -290,7 +292,7 @@ impl Model {
             chat_head: None,
             chat_selecting: false,
             input_selecting: false,
-            trans_plain: Vec::new(),
+            transcript_cache: std::cell::RefCell::new(crate::tui::view::TranscriptCache::default()),
             header_rows: 0,
             view_rows: 0,
             total_rows: 0,
@@ -611,8 +613,36 @@ impl Model {
         self.chat_selecting = false;
     }
 
+    pub fn transcript_plain_len(&self, row: usize) -> Option<usize> {
+        self.transcript_cache.borrow_mut().row_plain_char_len(row)
+    }
+
+    pub fn transcript_plain_lines(&self) -> Vec<String> {
+        self.transcript_cache.borrow_mut().all_plain_lines()
+    }
+
     pub fn chat_selection_text(&self) -> String {
-        crate::tui::selection::extract_chat_selection(&self.trans_plain, self.chat_sel())
+        let Some(sel) = self.chat_sel() else {
+            return String::new();
+        };
+        let mut cache = self.transcript_cache.borrow_mut();
+        let total = cache.total_rows();
+        if total == 0 {
+            return String::new();
+        }
+        let start = sel.start_row.min(total - 1);
+        let end = sel.end_row.min(total - 1);
+        if start > end {
+            return String::new();
+        }
+        let slice = cache.plain_range(start, end);
+        let shifted = crate::tui::selection::ChatSel {
+            start_row: sel.start_row.saturating_sub(start),
+            start_col: sel.start_col,
+            end_row: sel.end_row.saturating_sub(start),
+            end_col: sel.end_col,
+        };
+        crate::tui::selection::extract_chat_selection(&slice, Some(shifted))
     }
 
     pub fn apply_session(&mut self, v: Value) {
@@ -733,8 +763,22 @@ impl Model {
         if !self.busy {
             self.streaming.clear();
             self.reasoning.clear();
+            self.settle_running_tools();
         }
         self.session = Some(v);
+    }
+
+    fn settle_running_tools(&mut self) {
+        for it in &mut self.items {
+            if it.kind == "tool" && it.running {
+                it.running = false;
+                if it.output.is_empty() && it.content.is_empty() {
+                    let msg = "not run: interrupted".to_string();
+                    it.output = msg.clone();
+                    it.content = msg;
+                }
+            }
+        }
     }
 
     /// Fold one stored message entry that arrived over the event stream. The
@@ -752,7 +796,7 @@ impl Model {
             "user" | "queued" => {
                 let text = v.str_or("content", "");
                 let atts = parse_attachments(v);
-                let seq = v.opt_int("seq").unwrap_or(0);
+                let seq = entry_seq(v);
                 let steer = meta_bool(v, "steer");
                 if seq > 0 {
                     if let Some(it) = self
@@ -849,7 +893,13 @@ impl Model {
                     let expanded = self.items[i].expanded;
                     let old = self.items[i].clone();
                     let mut merged = new;
-                    if !old.running && !old.output.is_empty() {
+                    if merged.args.is_empty() && !old.args.is_empty() {
+                        merged.args = old.args;
+                    }
+                    if merged.tool_name.is_empty() && !old.tool_name.is_empty() {
+                        merged.tool_name = old.tool_name;
+                    }
+                    if merged.running && !old.running {
                         merged.running = false;
                         merged.output = old.output;
                         merged.content = old.content;
@@ -947,7 +997,14 @@ impl Model {
                 let found = self
                     .items
                     .iter()
-                    .rposition(|it| it.kind == "tool" && index.is_some() && it.tool_index == index)
+                    .rposition(|it| {
+                        it.kind == "tool"
+                            && it.seq == 0
+                            && it.running
+                            && index.is_some()
+                            && it.tool_index == index
+                            && (id.is_empty() || it.id.is_empty() || it.id == id)
+                    })
                     .or_else(|| {
                         if id.is_empty() {
                             None
@@ -1042,9 +1099,10 @@ impl Model {
                 if let Some(f) = v.opt_int("fill") {
                     self.fill = f;
                 }
-                if self.status == "idle" && !self.busy {
+                if !self.busy {
                     self.streaming.clear();
                     self.reasoning.clear();
+                    self.settle_running_tools();
                 }
             }
             "permission" => {
@@ -1126,7 +1184,15 @@ impl Model {
                 self.stop_armed = false;
                 self.turn_live = false;
                 self.phase_at = None;
-                if self.notice_err || self.notice.as_deref() == Some("Stopping turn...") {
+                self.question = None;
+                self.permission = None;
+                self.settle_running_tools();
+                if self.notice_err
+                    || matches!(
+                        self.notice.as_deref(),
+                        Some("Stopping turn...") | Some("Compacting context...")
+                    )
+                {
                     self.notice = None;
                     self.notice_err = false;
                 }
@@ -1160,8 +1226,15 @@ impl Model {
                 self.reasoning.clear();
             }
             "compacted" => {
+                if self.notice.as_deref() == Some("Compacting context...") {
+                    self.notice = None;
+                    self.notice_err = false;
+                }
                 let before = v.opt_int("before").unwrap_or(0);
                 let after = v.opt_int("after").unwrap_or(0);
+                if after > 0 {
+                    self.fill = after;
+                }
                 let mut label = "Compacted conversation".to_string();
                 if before > 0 && after > 0 {
                     label = format!(
@@ -1563,18 +1636,25 @@ impl Model {
     }
 }
 
+fn entry_seq(e: &Value) -> i64 {
+    e.opt_int("entry_seq")
+        .or_else(|| e.opt_int("seq"))
+        .unwrap_or(0)
+}
+
 fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallback_model: &str) {
     match e.str_or("kind", "").as_str() {
         "user" | "queued" => {
             let text = e.str_or("content", "");
             let atts = parse_attachments(e);
+            let seq = entry_seq(e);
             if !text.is_empty() || !atts.is_empty() {
                 out.push(Item {
                     kind: "user".into(),
                     role: "user".into(),
                     content: text,
-                    id: format!("u{}", e.opt_int("seq").unwrap_or(0)),
-                    seq: e.opt_int("seq").unwrap_or(0),
+                    id: format!("u{}", seq),
+                    seq,
                     agent: e.str_or("from", ""),
                     steer: meta_bool(e, "steer"),
                     attachments: atts,
@@ -1585,7 +1665,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
         "assistant" => {
             let reasoning = e.str_or("reasoning", "");
             let content = e.str_or("content", "");
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             if !reasoning.is_empty() {
                 out.push(Item {
                     kind: "reasoning".into(),
@@ -1628,7 +1708,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
             }
         }
         "tool" => {
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             if let Some(p) = e.get("permission").filter(|p| !matches!(p, Value::Null)) {
                 let decision = p.str_or("decision", "");
                 if !decision.is_empty() && decision != "auto" && decision != "full" {
@@ -1680,7 +1760,7 @@ fn push_entry_items(out: &mut Vec<Item>, e: &Value, fallback_mode: &str, fallbac
             }
         }
         "compaction" => {
-            let seq = e.opt_int("seq").unwrap_or(0);
+            let seq = entry_seq(e);
             let before = e.get("meta").and_then(|m| m.opt_int("before")).unwrap_or(0);
             let after = e.get("meta").and_then(|m| m.opt_int("after")).unwrap_or(0);
             let mut label = "Compacted conversation".to_string();
@@ -1983,6 +2063,22 @@ mod tests {
     }
 
     #[test]
+    fn compacted_event_updates_fill_and_adds_divider() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.fill = 480_000;
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"compacted","before":480000,"after":12000,"summary":"Request: ship it"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.fill, 12_000);
+        let last = m.items.last().unwrap();
+        assert_eq!(last.kind, "compaction");
+        assert!(last.content.contains("480.0K -> 12.0K"));
+    }
+
+    #[test]
     fn done_event_attaches_duration_and_rate() {
         let mut m = Model::new(80, 24, "0.6.0", "");
         m.apply_event(&json::parse(r#"{"type":"delta","text":"hi"}"#).unwrap());
@@ -2062,9 +2158,117 @@ mod tests {
         assert_eq!(m.items.len(), 3);
         let tool = m.items.last().unwrap();
         assert!(!tool.running);
+        assert_eq!(tool.args, r#"{"path":"shot.png"}"#);
         assert_eq!(tool.output, "shot.png, PNG, 1 KB.");
         assert_eq!(tool.attachments.len(), 1);
         assert_eq!(tool.attachments[0].path, "shot.png");
+    }
+
+    #[test]
+    fn tool_result_preserves_bash_command_args_and_isolates_next_turn_index() {
+        let mut m = Model::new(80, 24, "0.6.14", "");
+        m.busy = true;
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","index":0,"id":"c1","name":"bash","arguments":"{\"command\":\"cargo test\"}"}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":4,"entry_seq":2,"kind":"assistant","role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cargo test\"}"}}]}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_output","id":"c1","output":"ok","exit_code":0,"truncated":false}"#,
+            )
+            .unwrap(),
+        );
+        // Stored tool result carries no arguments field; merging must keep the
+        // command args so the row does not collapse to a bare "$".
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":6,"entry_seq":3,"kind":"tool","role":"tool","tool_call_id":"c1","tool_name":"bash","content":"ok","exit_code":0}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 1);
+        assert_eq!(m.items[0].tool_name, "bash");
+        assert_eq!(m.items[0].args, r#"{"command":"cargo test"}"#);
+        assert!(!m.items[0].running);
+        assert_eq!(m.items[0].exit, Some(0));
+
+        // A second turn's tool call at index 0 must open a fresh row instead of
+        // appending into the completed tool call from the previous turn.
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"tool_call","index":0,"id":"c2","name":"bash","arguments":"{\"command\":\"ls\"}"}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(m.items.len(), 2);
+        assert_eq!(m.items[0].args, r#"{"command":"cargo test"}"#);
+        assert_eq!(m.items[1].args, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn idle_snapshot_and_done_settle_orphaned_running_tools() {
+        let mut m = Model::new(80, 24, "0.6.16", "");
+        let snap = json::parse(
+            r#"{"id":"s1","project":"/tmp/p","state":"idle","entries":[
+              {"seq":1,"kind":"user","content":"go"},
+              {"seq":2,"kind":"assistant","tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"ask_user_question","arguments":"{\"question\":\"a\"}"}},
+                {"id":"c2","type":"function","function":{"name":"ask_user_question","arguments":"{\"question\":\"b\"}"}}
+              ]},
+              {"seq":3,"kind":"tool","tool_call_id":"c1","tool_name":"ask_user_question","content":"Error: the question was cancelled"}
+            ]}"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        assert_eq!(m.items.len(), 3);
+        assert!(!m.items[1].running);
+        assert!(
+            !m.items[2].running,
+            "orphaned tool call must not stay running when idle"
+        );
+        assert!(m.items[2].output.starts_with("not run:"));
+
+        // Streaming tool call left running when `done` arrives also settles.
+        m.busy = true;
+        m.apply_event(
+            &json::parse(r#"{"type":"tool_call","index":0,"id":"c3","name":"bash","arguments":"{\"command\":\"sleep 9\"}"}"#)
+                .unwrap(),
+        );
+        assert!(m.items.last().unwrap().running);
+        m.apply_event(&json::parse(r#"{"type":"done","status":"idle","fill":100}"#).unwrap());
+        assert!(!m.items.last().unwrap().running);
+        assert!(m.items.last().unwrap().output.starts_with("not run:"));
+    }
+
+    #[test]
+    fn user_message_deduplicates_across_different_hub_channel_seqs() {
+        let mut m = Model::new(80, 24, "0.6.14", "");
+        // Global "*" channel assigns its own monotonic hub seq (47) while
+        // preserving entry_seq (1); session channel replay sends hub seq 1.
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":47,"entry_seq":1,"kind":"user","role":"user","content":"first prompt"}"#,
+            )
+            .unwrap(),
+        );
+        m.apply_event(
+            &json::parse(
+                r#"{"type":"message","seq":1,"entry_seq":1,"kind":"user","role":"user","content":"first prompt"}"#,
+            )
+            .unwrap(),
+        );
+        let users: Vec<_> = m.items.iter().filter(|it| it.kind == "user").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].seq, 1);
+        assert_eq!(users[0].content, "first prompt");
     }
 
     #[test]

@@ -44,35 +44,42 @@ fn hard_wrap(s: &str, w: usize) -> Vec<String> {
 fn wrap(s: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let mut out = Vec::new();
-    for para in s.replace('\r', "").split('\n') {
-        let mut rest = para.to_string();
+    for para in s.split('\n') {
+        let cleaned;
+        let mut rest = if para.contains('\r') {
+            cleaned = para.replace('\r', "");
+            cleaned.as_str()
+        } else {
+            para
+        };
         if rest.is_empty() {
             out.push(String::new());
             continue;
         }
         loop {
-            if rest.chars().count() <= w {
-                out.push(rest);
-                break;
+            let mut split_byte: Option<usize> = None;
+            let mut count = 0usize;
+            for (idx, _) in rest.char_indices() {
+                if count == w {
+                    split_byte = Some(idx);
+                    break;
+                }
+                count += 1;
             }
-            let chars: Vec<char> = rest.chars().collect();
-            let cut = w.min(chars.len());
-            let head: String = chars[..cut].iter().collect();
+            let Some(cut_byte) = split_byte else {
+                out.push(rest.to_string());
+                break;
+            };
+            let head = &rest[..cut_byte];
             if let Some(pos) = head.rfind(' ') {
                 if pos > 0 {
-                    // pos is a byte offset in the prefix of rest; slicing the
-                    // char vector by it used to panic on accented text.
                     out.push(head[..pos].trim_end().to_string());
-                    rest = rest[pos..].trim_start().to_string();
+                    rest = rest[pos..].trim_start();
                     continue;
                 }
             }
-            out.push(head);
-            rest = chars[cut..]
-                .iter()
-                .collect::<String>()
-                .trim_start()
-                .to_string();
+            out.push(head.to_string());
+            rest = rest[cut_byte..].trim_start();
         }
     }
     out

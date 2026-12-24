@@ -25,11 +25,15 @@ pub fn truncate(s: &str, limit: usize) -> (String, bool) {
 }
 
 fn forward_to_newline(s: &str, at: usize) -> usize {
-    let end = (at + 512).min(s.len());
     if at >= s.len() {
         return s.len();
     }
-    if let Some(i) = s[at..end].find('\n') {
+    let bytes = s.as_bytes();
+    let end = (at + 512).min(bytes.len());
+    // Search raw bytes for ASCII '\n' (0x0a), which never appears inside a
+    // multi-byte UTF-8 sequence, so `at` and `end` do not need to be char
+    // boundaries and `at + i + 1` is always a valid char boundary.
+    if let Some(i) = bytes[at..end].iter().position(|&b| b == b'\n') {
         return at + i + 1;
     }
     let mut at = at;
@@ -40,8 +44,10 @@ fn forward_to_newline(s: &str, at: usize) -> usize {
 }
 
 fn back_to_newline(s: &str, at: usize) -> usize {
+    let at = at.min(s.len());
+    let bytes = s.as_bytes();
     let start = at.saturating_sub(512);
-    if let Some(i) = s[start..at].rfind('\n') {
+    if let Some(i) = bytes[start..at].iter().rposition(|&b| b == b'\n') {
         return start + i + 1;
     }
     let mut at = at;
@@ -88,6 +94,22 @@ mod tests {
     #[test]
     fn leaves_short_text_alone() {
         assert_eq!(truncate("short", 100), ("short".to_string(), false));
+    }
+
+    #[test]
+    fn truncates_multibyte_utf8_at_arbitrary_byte_limits_without_panicking() {
+        // Place multi-byte UTF-8 characters across every possible byte offset
+        // around both head and tail cut points, with and without newlines.
+        let with_nl = "a".repeat(20) + &"Ùção🚀\n".repeat(40);
+        for limit in 1..200 {
+            let (out, cut) = truncate(&with_nl, limit);
+            assert!(cut || out == with_nl);
+        }
+        let no_nl = "Ù".repeat(400);
+        for limit in 1..200 {
+            let (out, _) = truncate(&no_nl, limit);
+            assert!(out.is_char_boundary(out.len()));
+        }
     }
 
     #[test]

@@ -211,6 +211,7 @@ pub fn chat(
     on: &mut dyn FnMut(Event),
 ) -> Result<ResultData, ApiError> {
     completions::do_chat(c, req, &[], true, cancel, on)
+        .map_err(|e| mark_overflow(e, shared::llama_overflow))
 }
 
 pub fn json_of(v: &Value) -> String {

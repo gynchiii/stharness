@@ -102,32 +102,57 @@ pub fn run(opt: Options) -> Result<(), String> {
         }
     }
 
-    let (evt_tx, mut evt_rx) = channel::<Value>();
-    let mut evt_stop = client::start_events(
-        opt.base.clone(),
-        opt.token.clone(),
-        m.session_id.clone(),
-        m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
-        evt_tx.clone(),
-    );
+    let (mut evt_rx, mut evt_stop) = if !m.session_id.is_empty() {
+        let (tx, rx) = channel::<Value>();
+        let stop = client::start_events(
+            opt.base.clone(),
+            opt.token.clone(),
+            m.session_id.clone(),
+            m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
+            tx,
+        );
+        (rx, stop)
+    } else {
+        let (_tx, rx) = channel::<Value>();
+        (
+            rx,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    };
     m.streamed_marker = m.session_id.clone();
+
+    let (bg_tx, bg_rx) = channel::<Value>();
+    m.bg_tx = Some(bg_tx);
 
     let (key_tx, key_rx) = channel::<Key>();
     spawn_key_reader(key_tx);
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(50);
     let mut dirty = true;
+    let mut immediate_dirty = true;
     let mut last_draw = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_clock = Instant::now();
     let mut quit = false;
 
     while !quit {
-        // When a redraw is already pending (including the initial frame), read
-        // only queued keys without blocking 25 ms before painting.
-        let first_key = if dirty {
-            key_rx.try_recv().ok()
+        // User input and terminal transitions paint immediately; streaming SSE
+        // bursts coalesce into at most one paint per FRAME_INTERVAL (~20 FPS).
+        let wait = if immediate_dirty {
+            None
+        } else if dirty {
+            let elapsed = last_draw.elapsed();
+            if elapsed >= FRAME_INTERVAL {
+                None
+            } else {
+                Some((FRAME_INTERVAL - elapsed).min(Duration::from_millis(25)))
+            }
         } else {
-            key_rx.recv_timeout(Duration::from_millis(25)).ok()
+            Some(Duration::from_millis(25))
+        };
+        let first_key = match wait {
+            None => key_rx.try_recv().ok(),
+            Some(d) => key_rx.recv_timeout(d).ok(),
         };
         if let Some(first) = first_key {
             let mut batch = vec![first];
@@ -139,17 +164,50 @@ pub fn run(opt: Options) -> Result<(), String> {
             }
             if process_keys(&c, &mut m, &batch, &mut quit) {
                 dirty = true;
+                immediate_dirty = true;
+            }
+        }
+        // Switch the SSE stream before draining pending events so creating or
+        // switching sessions never applies stale events from the prior channel
+        // (or the global "*" channel) onto the new session's transcript.
+        if m.session_id != m.streamed_marker {
+            m.streamed_marker = m.session_id.clone();
+            evt_stop.store(true, Ordering::Relaxed);
+            if m.session_id.is_empty() {
+                let (_tx, rx2) = channel::<Value>();
+                evt_rx = rx2;
+                evt_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            } else {
+                let (tx, rx2) = channel::<Value>();
+                evt_rx = rx2;
+                evt_stop = client::start_events(
+                    opt.base.clone(),
+                    opt.token.clone(),
+                    m.session_id.clone(),
+                    m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
+                    tx,
+                );
             }
         }
         // Messages, tool calls and tool results update rows in place from
         // their SSE frames. Only these rare events need a canonical snapshot;
         // refetching on every frame used to wipe streaming thoughts mid-turn.
         let mut refresh_session = false;
+        while let Ok(ev) = bg_rx.try_recv() {
+            m.apply_event(&ev);
+            dirty = true;
+        }
         while let Ok(ev) = evt_rx.try_recv() {
             m.apply_event(&ev);
             match ev.str_or("type", "").as_str() {
                 "done" | "compacted" | "mode" | "plan_draft" | "plan" | "todos" | "title"
-                | "resync" => refresh_session = true,
+                | "resync" => {
+                    refresh_session = true;
+                    immediate_dirty = true;
+                }
+                "permission" | "question" | "error" | "stopped" => {
+                    immediate_dirty = true;
+                }
                 _ => {}
             }
             dirty = true;
@@ -161,6 +219,7 @@ pub fn run(opt: Options) -> Result<(), String> {
                 }
             }
             dirty = true;
+            immediate_dirty = true;
         }
         if last_telemetry.elapsed() > Duration::from_secs(3) {
             last_telemetry = Instant::now();
@@ -168,53 +227,43 @@ pub fn run(opt: Options) -> Result<(), String> {
             if matches!(m.overlay, Overlay::Mcp { .. }) {
                 refresh_mcp(&c, &mut m);
                 dirty = true;
+                immediate_dirty = true;
             }
         }
-        let tick_due = last_clock.elapsed() >= Duration::from_millis(50);
-        if tick_due || dirty {
-            if tick_due {
-                last_clock = Instant::now();
-                m.tick = m.tick.wrapping_add(1);
-            }
+        let tick_due = last_clock.elapsed() >= FRAME_INTERVAL;
+        if tick_due {
+            last_clock = Instant::now();
+            m.tick = m.tick.wrapping_add(1);
+        }
+        if tick_due || dirty || immediate_dirty {
             if m.sync_notice_expiry() {
                 dirty = true;
+                immediate_dirty = true;
             }
             let (nw, nh) = crate::term::size(1, m.width, m.height);
             if apply_terminal_size(&mut m, nw, nh) {
                 // A pane resize while idle must repaint right away, otherwise
                 // the old-width frame lingers until some unrelated event.
                 dirty = true;
+                immediate_dirty = true;
             }
-            if dirty || m.busy || m.overlay_changes_theme() {
-                if dirty || last_draw.elapsed() > Duration::from_millis(45) {
-                    let (frame, rows, meta) = view::render_frame_meta(&m);
-                    m.row_item = rows;
-                    m.header_rows = meta.header_rows;
-                    m.view_rows = meta.view_rows;
-                    m.total_rows = meta.total_rows;
-                    m.trans_plain = meta.trans_plain;
-                    m.box_top = meta.box_top;
-                    m.box_rows = meta.box_rows;
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(frame.as_bytes());
-                    let _ = out.flush();
-                    last_draw = Instant::now();
-                }
+            let animate = m.busy || m.overlay_changes_theme();
+            let frame_due = last_draw.elapsed() >= FRAME_INTERVAL;
+            if immediate_dirty || ((dirty || animate) && frame_due) {
+                let (frame, rows, meta) = view::render_frame_meta(&m);
+                m.row_item = rows;
+                m.header_rows = meta.header_rows;
+                m.view_rows = meta.view_rows;
+                m.total_rows = meta.total_rows;
+                m.box_top = meta.box_top;
+                m.box_rows = meta.box_rows;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(frame.as_bytes());
+                let _ = out.flush();
+                last_draw = Instant::now();
+                dirty = false;
+                immediate_dirty = false;
             }
-            dirty = false;
-        }
-        if m.session_id != m.streamed_marker {
-            m.streamed_marker = m.session_id.clone();
-            evt_stop.store(true, Ordering::Relaxed);
-            let (tx, rx2) = channel::<Value>();
-            evt_rx = rx2;
-            evt_stop = client::start_events(
-                opt.base.clone(),
-                opt.token.clone(),
-                m.session_id.clone(),
-                m.session.as_ref().and_then(|s| s.opt_int("last_seq")),
-                tx,
-            );
         }
     }
     m.remember_draft();
@@ -863,6 +912,42 @@ fn request_stop(c: &Client, m: &mut Model) {
     m.notice = Some("Stopping turn...".into());
 }
 
+/// Requests that the daemon compact the session without blocking the TUI main
+/// loop; SSE events carry the live status/compacted result, and early HTTP
+/// failures are fed back over `m.bg_tx`.
+fn request_compact(c: &Client, m: &mut Model) {
+    if m.session_id.is_empty() {
+        return;
+    }
+    if m.busy {
+        m.notice = Some("Stop the turn before compacting".into());
+        return;
+    }
+    m.busy = true;
+    m.status = "compacting".into();
+    m.turn_live = false;
+    m.phase_at = Some(Instant::now());
+    m.notice = Some("Compacting context...".into());
+    m.notice_err = false;
+    let client = c.clone();
+    let id = m.session_id.clone();
+    let bg = m.bg_tx.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = client.compact(&id) {
+            if let Some(tx) = bg {
+                let _ = tx.send(crate::json::obj(vec![
+                    ("type", crate::json::s("status")),
+                    ("status", crate::json::s("idle")),
+                ]));
+                let _ = tx.send(crate::json::obj(vec![
+                    ("type", crate::json::s("error")),
+                    ("message", crate::json::s(&e)),
+                ]));
+            }
+        }
+    });
+}
+
 fn paste_from_clipboard(c: &Client, m: &mut Model) {
     if let Some((name, data)) = attach::read_clipboard_image() {
         match c.paste_upload(&name, &data) {
@@ -1024,13 +1109,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             }
         }
         "/stop" => request_stop(c, m),
-        "/compact" => {
-            if !m.session_id.is_empty() {
-                if let Err(e) = c.compact(&m.session_id) {
-                    m.notice = Some(e);
-                }
-            }
-        }
+        "/compact" => request_compact(c, m),
         "/undo" => {
             if !m.session_id.is_empty() {
                 match c.undo(&m.session_id) {
@@ -2231,7 +2310,7 @@ fn chat_start_row(m: &Model) -> usize {
 }
 
 fn chat_coords(m: &Model, x: usize, y: usize) -> Option<(usize, usize)> {
-    if m.trans_plain.is_empty() || m.view_rows == 0 || y == 0 {
+    if m.total_rows == 0 || m.view_rows == 0 || y == 0 {
         return None;
     }
     let rel = (y as isize - 1) - m.header_rows as isize;
@@ -2239,10 +2318,7 @@ fn chat_coords(m: &Model, x: usize, y: usize) -> Option<(usize, usize)> {
         return None;
     }
     let row = chat_start_row(m) + rel as usize;
-    if row >= m.trans_plain.len() {
-        return None;
-    }
-    let line_w = m.trans_plain[row].chars().count();
+    let line_w = m.transcript_plain_len(row)?;
     let col = x.saturating_sub(1).min(line_w);
     Some((row, col))
 }
@@ -2361,7 +2437,6 @@ mod tests {
         m.header_rows = meta.header_rows;
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
-        m.trans_plain = meta.trans_plain;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }
@@ -2577,7 +2652,7 @@ mod tests {
         });
         sync_view(&mut m);
         let (row, col) = m
-            .trans_plain
+            .transcript_plain_lines()
             .iter()
             .enumerate()
             .find_map(|(i, l)| {

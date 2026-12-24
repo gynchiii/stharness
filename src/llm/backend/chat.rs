@@ -2,7 +2,7 @@
 
 use crate::llm::types::*;
 
-use super::completions;
+use super::{completions, shared};
 
 pub fn models(c: &Client, cancel: &Cancel) -> Result<Vec<Model>, ApiError> {
     completions::list_openai_models(c, cancel)
@@ -62,5 +62,9 @@ pub fn chat(
     cancel: &Cancel,
     on: &mut dyn FnMut(Event),
 ) -> Result<ResultData, ApiError> {
-    completions::do_chat(c, req, &[], false, cancel, on)
+    completions::do_chat(c, req, &[], false, cancel, on).map_err(|e| {
+        mark_overflow(e, |b| {
+            shared::openai_overflow(b) || shared::llama_overflow(b)
+        })
+    })
 }

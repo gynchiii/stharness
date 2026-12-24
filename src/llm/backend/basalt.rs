@@ -53,7 +53,11 @@ pub fn chat(
     if !req.request_id.is_empty() {
         extra.push((HEADER_REQUEST_ID, &req.request_id));
     }
-    super::completions::do_chat(c, req, &extra, true, cancel, on)
+    super::completions::do_chat(c, req, &extra, true, cancel, on).map_err(|e| {
+        mark_overflow(e, |b| {
+            shared::llama_overflow(b) || shared::openai_overflow(b)
+        })
+    })
 }
 
 pub fn answer_now(
