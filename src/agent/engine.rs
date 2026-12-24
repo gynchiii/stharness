@@ -1045,6 +1045,22 @@ impl Engine {
             let mut refused_after_limit = false;
             for (index, call) in res.tool_calls.iter().enumerate() {
                 if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let out = prompts::not_run();
+                    for rem in &res.tool_calls[index..] {
+                        self.append_tool_result(
+                            live,
+                            id,
+                            &assistant_seq,
+                            rem,
+                            &out,
+                            "",
+                            None,
+                            false,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
                     return Err("stopped".into());
                 }
                 if max_calls > 0 && calls_made >= max_calls {
@@ -1790,6 +1806,7 @@ impl Engine {
                     self.publish(id, event::question_done_event(&qid, &a));
                     Ok(a)
                 } else {
+                    self.publish(id, event::question_done_event(&qid, ""));
                     Err("the question was cancelled".into())
                 }
             }

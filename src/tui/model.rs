@@ -140,6 +140,7 @@ pub struct Model {
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
     pub streamed_marker: String,
+    pub bg_tx: Option<std::sync::mpsc::Sender<Value>>,
     pub row_item: Vec<i64>,
     pub slash_index: usize,
     pub mention_index: usize,
@@ -276,6 +277,7 @@ impl Model {
             stop_armed: false,
             pending_theme_original: None,
             streamed_marker: String::new(),
+            bg_tx: None,
             row_item: Vec::new(),
             slash_index: 0,
             mention_index: 0,
@@ -733,8 +735,22 @@ impl Model {
         if !self.busy {
             self.streaming.clear();
             self.reasoning.clear();
+            self.settle_running_tools();
         }
         self.session = Some(v);
+    }
+
+    fn settle_running_tools(&mut self) {
+        for it in &mut self.items {
+            if it.kind == "tool" && it.running {
+                it.running = false;
+                if it.output.is_empty() && it.content.is_empty() {
+                    let msg = "not run: interrupted".to_string();
+                    it.output = msg.clone();
+                    it.content = msg;
+                }
+            }
+        }
     }
 
     /// Fold one stored message entry that arrived over the event stream. The
@@ -1055,9 +1071,10 @@ impl Model {
                 if let Some(f) = v.opt_int("fill") {
                     self.fill = f;
                 }
-                if self.status == "idle" && !self.busy {
+                if !self.busy {
                     self.streaming.clear();
                     self.reasoning.clear();
+                    self.settle_running_tools();
                 }
             }
             "permission" => {
@@ -1139,7 +1156,15 @@ impl Model {
                 self.stop_armed = false;
                 self.turn_live = false;
                 self.phase_at = None;
-                if self.notice_err || self.notice.as_deref() == Some("Stopping turn...") {
+                self.question = None;
+                self.permission = None;
+                self.settle_running_tools();
+                if self.notice_err
+                    || matches!(
+                        self.notice.as_deref(),
+                        Some("Stopping turn...") | Some("Compacting context...")
+                    )
+                {
                     self.notice = None;
                     self.notice_err = false;
                 }
@@ -1173,6 +1198,10 @@ impl Model {
                 self.reasoning.clear();
             }
             "compacted" => {
+                if self.notice.as_deref() == Some("Compacting context...") {
+                    self.notice = None;
+                    self.notice_err = false;
+                }
                 let before = v.opt_int("before").unwrap_or(0);
                 let after = v.opt_int("after").unwrap_or(0);
                 if after > 0 {
@@ -2154,6 +2183,41 @@ mod tests {
         assert_eq!(m.items.len(), 2);
         assert_eq!(m.items[0].args, r#"{"command":"cargo test"}"#);
         assert_eq!(m.items[1].args, r#"{"command":"ls"}"#);
+    }
+
+    #[test]
+    fn idle_snapshot_and_done_settle_orphaned_running_tools() {
+        let mut m = Model::new(80, 24, "0.6.16", "");
+        let snap = json::parse(
+            r#"{"id":"s1","project":"/tmp/p","state":"idle","entries":[
+              {"seq":1,"kind":"user","content":"go"},
+              {"seq":2,"kind":"assistant","tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"ask_user_question","arguments":"{\"question\":\"a\"}"}},
+                {"id":"c2","type":"function","function":{"name":"ask_user_question","arguments":"{\"question\":\"b\"}"}}
+              ]},
+              {"seq":3,"kind":"tool","tool_call_id":"c1","tool_name":"ask_user_question","content":"Error: the question was cancelled"}
+            ]}"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        assert_eq!(m.items.len(), 3);
+        assert!(!m.items[1].running);
+        assert!(
+            !m.items[2].running,
+            "orphaned tool call must not stay running when idle"
+        );
+        assert!(m.items[2].output.starts_with("not run:"));
+
+        // Streaming tool call left running when `done` arrives also settles.
+        m.busy = true;
+        m.apply_event(
+            &json::parse(r#"{"type":"tool_call","index":0,"id":"c3","name":"bash","arguments":"{\"command\":\"sleep 9\"}"}"#)
+                .unwrap(),
+        );
+        assert!(m.items.last().unwrap().running);
+        m.apply_event(&json::parse(r#"{"type":"done","status":"idle","fill":100}"#).unwrap());
+        assert!(!m.items.last().unwrap().running);
+        assert!(m.items.last().unwrap().output.starts_with("not run:"));
     }
 
     #[test]

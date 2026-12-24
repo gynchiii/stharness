@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.16 - 2026-12-23
+
+- Made `/compact` asynchronous in the TUI (`request_compact`), matching `/stop`:
+  the UI stays responsive while showing `Compacting context...` instead of
+  freezing on the synchronous HTTP POST until summarization completes.
+- Stopped turns now record `not run` tool results for any remaining pending
+  tool calls in the batch and emit `question_done` when an `ask_user_question`
+  is cancelled, preventing orphaned `[running]` cards and stalled spinners.
+- Idle session snapshots and `done`/`idle` transitions automatically settle any
+  orphaned `running` tool rows (including historical sessions saved before this
+  fix) so spinners never stall on click.
+
+See [`docs/releases/v0.6.16.md`](docs/releases/v0.6.16.md) for the release notes.
+
 ## v0.6.15 - 2026-12-23
 
 - Fixed a daemon turn-thread panic in `src/tools/truncate.rs` when truncating
