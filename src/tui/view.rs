@@ -156,46 +156,132 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Single-line preview capped at max_chars without joining the whole string.
+fn preview_one_line(s: &str, max_chars: usize) -> String {
+    if max_chars < 1 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut overflow = false;
+    let mut first = true;
+    for word in s.split_whitespace() {
+        if !first {
+            if count >= max_chars {
+                overflow = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        first = false;
+        for c in word.chars() {
+            if count >= max_chars {
+                overflow = true;
+                break;
+            }
+            out.push(c);
+            count += 1;
+        }
+        if overflow {
+            break;
+        }
+    }
+    if !overflow {
+        return out;
+    }
+    if max_chars == 1 {
+        return String::new();
+    }
+    out.pop();
+    out.push('…');
+    out
+}
+
 /// Greedy word wrap like the Go view: break on spaces, hard break long words.
 fn wrap_text(s: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
-    let s = s.replace("\r\n", "\n").replace('\r', "");
     let mut out: Vec<String> = Vec::new();
     for para in s.split('\n') {
-        let mut rest = sanitize_text(para);
-        if rest.is_empty() {
+        let cleaned = sanitize_text(para);
+        if cleaned.is_empty() {
             out.push(String::new());
             continue;
         }
+        let mut rest = cleaned.as_str();
         loop {
-            if rest.chars().count() <= w {
-                out.push(rest);
-                break;
+            let mut split_byte: Option<usize> = None;
+            let mut count = 0usize;
+            for (idx, _) in rest.char_indices() {
+                if count == w {
+                    split_byte = Some(idx);
+                    break;
+                }
+                count += 1;
             }
-            let chars: Vec<char> = rest.chars().collect();
-            let mut cut = w.min(chars.len());
-            let head: String = chars[..cut].iter().collect();
+            let Some(cut_byte) = split_byte else {
+                out.push(rest.to_string());
+                break;
+            };
+            let head = &rest[..cut_byte];
             if let Some(pos) = head.rfind(' ') {
                 if pos > 0 {
-                    // pos is a byte offset in head, which is a prefix of rest.
-                    // Slicing the char vector by it used to panic on accented text.
                     out.push(head[..pos].trim_end().to_string());
-                    rest = rest[pos..].trim_start().to_string();
+                    rest = rest[pos..].trim_start();
                     continue;
                 }
             }
-            out.push(head);
-            let tail: String = chars[cut..].iter().collect();
-            rest = tail.trim_start().to_string();
+            out.push(head.to_string());
+            rest = rest[cut_byte..].trim_start();
         }
     }
     out
 }
 
+/// Counts wrapped rows using the same break rules as wrap_text without storing lines.
+fn wrap_text_count(s: &str, w: usize) -> usize {
+    let w = w.max(1);
+    let mut total = 0usize;
+    for para in s.split('\n') {
+        let cleaned = sanitize_text(para);
+        if cleaned.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut rest = cleaned.as_str();
+        loop {
+            let mut split_byte: Option<usize> = None;
+            let mut count = 0usize;
+            for (idx, _) in rest.char_indices() {
+                if count == w {
+                    split_byte = Some(idx);
+                    break;
+                }
+                count += 1;
+            }
+            let Some(cut_byte) = split_byte else {
+                total += 1;
+                break;
+            };
+            let head = &rest[..cut_byte];
+            if let Some(pos) = head.rfind(' ') {
+                if pos > 0 {
+                    total += 1;
+                    rest = rest[pos..].trim_start();
+                    continue;
+                }
+            }
+            total += 1;
+            rest = rest[cut_byte..].trim_start();
+        }
+    }
+    total
+}
+
 /// How many wrapped rows a text occupies at the given width; used by the
 /// click-to-expand threshold for reasoning cards.
 pub fn wrapped_line_count(s: &str, w: usize) -> usize {
-    wrap_text(s, w).len()
+    wrap_text_count(s, w)
 }
 
 fn lines_of(s: &str) -> Vec<String> {
@@ -217,7 +303,6 @@ pub struct FrameMeta {
     pub header_rows: usize,
     pub view_rows: usize,
     pub total_rows: usize,
-    pub trans_plain: Vec<String>,
     pub box_top: usize,
     pub box_rows: usize,
 }
@@ -255,11 +340,6 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         header_bar(m, w, th)
     };
     let header_len = header.len();
-    let (content, owners) = if blank {
-        (Vec::new(), Vec::new())
-    } else {
-        transcript(m, w, th)
-    };
     let trans_rows = h
         .saturating_sub(header.len() + dock.len() + box_rows.len() + 2)
         .max(1);
@@ -270,6 +350,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
     let mut view_total = 0usize;
     let mut view_max_start = 0usize;
     if blank {
+        m.transcript_cache.borrow_mut().clear();
         let hero = hero_block(m, w, th);
         let content_h = hero.len() + dock.len() + box_rows.len();
         let above = (h.saturating_sub(2 + content_h)) / 2;
@@ -279,7 +360,9 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         frame.extend(hero);
     } else {
         frame.extend(header);
-        let total = content.len();
+        let mut cache = m.transcript_cache.borrow_mut();
+        sync_transcript_cache(&mut cache, m, w, th);
+        let total = cache.total_rows();
         let max_start = total.saturating_sub(trans_rows);
         let start = max_start.saturating_sub(m.scroll).min(max_start);
         view_start = start;
@@ -288,20 +371,18 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         meta.header_rows = header_len;
         meta.view_rows = trans_rows;
         meta.total_rows = total;
-        meta.trans_plain = content.iter().map(|s| strip_ansi(s)).collect();
         let chat_sel = m.chat_sel();
         for i in 0..trans_rows {
             if start + i < total {
                 let idx = start + i;
-                let mut line = content[idx].clone();
+                let (mut line, owner) = cache.row_styled_and_owner(idx);
                 if let Some(sel) = chat_sel {
-                    let line_w = meta.trans_plain[idx].chars().count();
+                    let line_w = cache.row_plain_char_len(idx).unwrap_or(0);
                     if let Some((lo, hi)) = sel.row_cols(idx, line_w) {
                         line = crate::tui::selection::highlight_ansi_range(&line, lo, hi, th);
                     }
                 }
                 frame.push(line);
-                let owner = owners.get(idx).copied().unwrap_or(-1);
                 row_items.push(owner);
             } else {
                 frame.push(String::new());
@@ -1418,15 +1499,377 @@ fn style_input_with_tags(s: &str, th: &Theme) -> String {
     out
 }
 
-fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
+struct FastHasher(u64);
+
+impl FastHasher {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u64(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.write_u64(w);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            self.write_u64(tail);
+        }
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
+        x ^ (x >> 33)
+    }
+}
+
+struct CachedEntry {
+    fingerprint: u64,
+    styled: Vec<String>,
+    owners: Vec<i64>,
+    plain: Option<Vec<String>>,
+}
+
+/// Per-item rendered transcript cache. Unchanged items keep their ANSI rows
+/// across frames and strip ANSI lazily only when mouse selection touches them.
+#[derive(Default)]
+pub struct TranscriptCache {
+    width: usize,
+    verbosity: String,
+    theme_sig: u64,
+    entries: Vec<CachedEntry>,
+    /// Strictly increasing (start_row, entry_idx) index for non-empty entries.
+    row_index: Vec<(usize, usize)>,
+    total_rows: usize,
+    #[cfg(test)]
+    pub last_hits: usize,
+    #[cfg(test)]
+    pub last_misses: usize,
+}
+
+impl TranscriptCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.row_index.clear();
+        self.total_rows = 0;
+        #[cfg(test)]
+        {
+            self.last_hits = 0;
+            self.last_misses = 0;
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    fn locate(&self, row: usize) -> Option<(usize, usize)> {
+        if row >= self.total_rows || self.row_index.is_empty() {
+            return None;
+        }
+        let pos = self.row_index.partition_point(|&(start, _)| start <= row);
+        let (start, entry_idx) = self.row_index[pos.checked_sub(1)?];
+        let local = row - start;
+        if local < self.entries[entry_idx].styled.len() {
+            Some((entry_idx, local))
+        } else {
+            None
+        }
+    }
+
+    fn ensure_plain(entry: &mut CachedEntry) -> &[String] {
+        entry
+            .plain
+            .get_or_insert_with(|| entry.styled.iter().map(|s| strip_ansi(s)).collect())
+    }
+
+    pub fn row_styled_and_owner(&self, row: usize) -> (String, i64) {
+        let Some((entry_idx, local)) = self.locate(row) else {
+            return (String::new(), -1);
+        };
+        let entry = &self.entries[entry_idx];
+        (
+            entry.styled[local].clone(),
+            entry.owners.get(local).copied().unwrap_or(-1),
+        )
+    }
+
+    pub fn row_plain_char_len(&mut self, row: usize) -> Option<usize> {
+        let (entry_idx, local) = self.locate(row)?;
+        let plain = Self::ensure_plain(&mut self.entries[entry_idx]);
+        plain.get(local).map(|s| s.chars().count())
+    }
+
+    pub fn plain_range(&mut self, start_row: usize, end_row: usize) -> Vec<String> {
+        if self.total_rows == 0 || start_row > end_row {
+            return Vec::new();
+        }
+        let last = end_row.min(self.total_rows - 1);
+        if start_row > last {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(last - start_row + 1);
+        let mut row = start_row;
+        while row <= last {
+            let Some((entry_idx, local)) = self.locate(row) else {
+                break;
+            };
+            let plain = Self::ensure_plain(&mut self.entries[entry_idx]);
+            let take = (plain.len() - local).min(last - row + 1);
+            out.extend_from_slice(&plain[local..local + take]);
+            row += take;
+        }
+        out
+    }
+
+    pub fn all_plain_lines(&mut self) -> Vec<String> {
+        if self.total_rows == 0 {
+            return Vec::new();
+        }
+        self.plain_range(0, self.total_rows - 1)
+    }
+
+    fn rebuild_index(&mut self) {
+        self.row_index.clear();
+        let mut row = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.styled.is_empty() {
+                self.row_index.push((row, idx));
+                row += entry.styled.len();
+            }
+        }
+        self.total_rows = row;
+    }
+}
+
+fn theme_signature(th: &Theme) -> u64 {
+    let mut h = FastHasher::new();
+    for s in [
+        th.name.as_str(),
+        th.edge.as_str(),
+        th.teal.as_str(),
+        th.vivid.as_str(),
+        th.mid.as_str(),
+        th.muted.as_str(),
+        th.warn.as_str(),
+        th.red.as_str(),
+        th.ok.as_str(),
+        th.accent.as_str(),
+        th.text.as_str(),
+        th.subtle.as_str(),
+        th.page.as_str(),
+        th.bg_code.as_str(),
+        th.bg_think.as_str(),
+        th.bg_user.as_str(),
+        th.bg_card.as_str(),
+        th.bg_modal.as_str(),
+        th.bg_select.as_str(),
+    ] {
+        h.write_str(s);
+    }
+    h.finish()
+}
+
+fn explore_fingerprint(owner: usize, c: &ExploreCounts) -> u64 {
+    let mut h = FastHasher::new();
+    h.write_u64(0xE001);
+    h.write_u64(owner as u64);
+    h.write_u64(c.reads as u64);
+    h.write_u64(c.searches as u64);
+    h.write_u64(c.fetches as u64);
+    h.finish()
+}
+
+fn item_fingerprint(
+    it: &Item,
+    owner: usize,
+    verb: &str,
+    tick: u64,
+    now: i64,
+    prev_non_empty: bool,
+) -> u64 {
+    let mut h = FastHasher::new();
+    h.write_u64(0x17E1);
+    h.write_u64(owner as u64);
+    let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
+    h.write_u64(u64::from(verb == "low" && is_card && prev_non_empty));
+    h.write_str(&it.kind);
+    h.write_str(&it.content);
+    h.write_str(&it.tool_name);
+    h.write_str(&it.args);
+    h.write_str(&it.output);
+    match it.exit {
+        Some(code) => {
+            h.write_u64(1);
+            h.write_u64(code as u64);
+        }
+        None => h.write_u64(0),
+    }
+    h.write_u64(
+        u64::from(it.truncated)
+            | (u64::from(it.running) << 1)
+            | (u64::from(it.steer) << 2)
+            | (u64::from(it.expanded) << 3),
+    );
+    if it.running && matches!(it.kind.as_str(), "tool" | "proc") {
+        h.write_u64((tick as usize % SPINNER.len()) as u64);
+    }
+    h.write_str(&it.outcome);
+    h.write_str(&it.agent);
+    h.write_u64(it.repeat as u64);
+    h.write_u64(it.attachments.len() as u64);
+    for att in &it.attachments {
+        h.write_str(&att.path);
+        h.write_str(&att.kind);
+        h.write_str(&att.refused);
+    }
+    if let Some(f) = &it.footer {
+        h.write_u64(1);
+        h.write_str(&f.mode);
+        h.write_str(&f.model);
+        h.write_u64(f.ms as u64);
+        h.write_u64(f.tok_per_s.to_bits());
+        if !f.at.is_empty() {
+            let age = fmt_relative_age(&f.at, now);
+            h.write_str(&age);
+        } else {
+            h.write_u64(0);
+        }
+    } else {
+        h.write_u64(0);
+    }
+    h.finish()
+}
+
+fn render_item_entry(
+    it: &Item,
+    owner: usize,
+    w: usize,
+    inner: usize,
+    verb: &str,
+    spin: usize,
+    now: i64,
+    prev_non_empty: bool,
+    th: &Theme,
+) -> (Vec<String>, Vec<i64>) {
+    let rendered = match it.kind.as_str() {
+        "user" => render_user(it, w, inner, th),
+        "assistant" => render_assistant_at(it, w, inner, now, th),
+        "reasoning" => render_reasoning(it, w, inner, verb, th),
+        "tool" | "proc" => render_tool(it, w, inner, verb, spin, th),
+        "permission" => render_permission(it, w, th),
+        "compaction" => vec![format!(
+            "{}─── {}{}{}{} ───{}",
+            th.muted,
+            th.subtle,
+            clip_plain(&sanitize_text(&it.content), w.saturating_sub(8).max(8)),
+            th.muted,
+            "",
+            RESET
+        )],
+        "status" => render_status(it, w, th),
+        _ => Vec::new(),
+    };
+    if rendered.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut owners: Vec<i64> = Vec::new();
+    let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
+    if verb == "low" && is_card && prev_non_empty {
+        lines.push(String::new());
+        owners.push(-1);
+    }
+    let mut item_lines: Vec<String> = Vec::new();
+    if it.kind == "reasoning" {
+        if verb == "low" && !it.expanded {
+            // One compact amber line replaces the tinted card so thoughts
+            // stay identifiable without competing with tool output.
+            for l in rendered {
+                item_lines.push(format!("{}  {}", th.page, l));
+            }
+        } else {
+            let rail = format!("{}┊{}", th.warn, RESET);
+            item_lines.extend(rail_card(&rendered, w, &th.bg_think, &rail, th));
+        }
+    } else if it.kind == "tool" || it.kind == "proc" {
+        if verb == "low" {
+            // Low verbosity keeps tools as one flat line; read-only runs
+            // were collapsed above into an Explored summary.
+            for l in rendered {
+                item_lines.push(format!("{}  {}", th.page, l));
+            }
+        } else {
+            let rail = format!("{}▌{}", tool_color(&it.tool_name, th), RESET);
+            item_lines.extend(rail_card(&rendered, w, &th.bg_code, &rail, th));
+        }
+    } else if it.kind == "assistant" {
+        item_lines.extend(frame_assistant_card(&rendered, w, BOX_LEFT, th));
+    } else if it.kind == "user" && it.agent.is_empty() {
+        item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
+    } else {
+        for l in rendered {
+            item_lines.push(format!("{}  {}", th.page, l));
+        }
+    }
+    for l in item_lines {
+        lines.push(l);
+        owners.push(owner as i64);
+    }
+    let low_flat = verb == "low"
+        && !is_card
+        && matches!(
+            it.kind.as_str(),
+            "reasoning" | "tool" | "proc" | "permission" | "status"
+        );
+    if !low_flat {
+        // The gap after a card is not clickable, like the Go owner list.
+        lines.push(String::new());
+        owners.push(-1);
+    }
+    (lines, owners)
+}
+
+fn sync_transcript_cache(cache: &mut TranscriptCache, m: &Model, w: usize, th: &Theme) {
     let inner = w.saturating_sub(7).max(1);
     let verb = if m.verbosity.is_empty() {
         "medium"
     } else {
         m.verbosity.as_str()
     };
-    let mut lines: Vec<String> = Vec::new();
-    let mut owners: Vec<i64> = Vec::new();
+    let theme_sig = theme_signature(th);
+    if cache.width != w || cache.verbosity != verb || cache.theme_sig != theme_sig {
+        cache.entries.clear();
+        cache.width = w;
+        cache.verbosity = verb.to_string();
+        cache.theme_sig = theme_sig;
+    }
+    #[cfg(test)]
+    {
+        cache.last_hits = 0;
+        cache.last_misses = 0;
+    }
+    let now = now_epoch();
+    let mut slot = 0usize;
+    let mut prev_non_empty = false;
     let mut explore = ExploreCounts::default();
     let mut explore_owner = 0usize;
     let mut explore_active = false;
@@ -1461,96 +1904,140 @@ fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
             continue;
         }
         if explore_active {
-            let row = format!("{}  {}", th.page, explore_summary(&explore, th));
-            lines.push(row);
-            owners.push(explore_owner as i64);
+            let fp = explore_fingerprint(explore_owner, &explore);
+            let hit = cache
+                .entries
+                .get(slot)
+                .map(|e| e.fingerprint == fp)
+                .unwrap_or(false);
+            if hit {
+                #[cfg(test)]
+                {
+                    cache.last_hits += 1;
+                }
+            } else {
+                #[cfg(test)]
+                {
+                    cache.last_misses += 1;
+                }
+                let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+                let entry = CachedEntry {
+                    fingerprint: fp,
+                    styled: vec![row],
+                    owners: vec![explore_owner as i64],
+                    plain: None,
+                };
+                if slot < cache.entries.len() {
+                    cache.entries[slot] = entry;
+                } else {
+                    cache.entries.push(entry);
+                }
+            }
+            if let Some(last) = cache.entries[slot].styled.last() {
+                prev_non_empty = !last.is_empty();
+            }
+            slot += 1;
             explore_active = false;
         }
-        let spin = m.tick as usize;
-        let rendered = match it.kind.as_str() {
-            "user" => render_user(it, w, inner, th),
-            "assistant" => render_assistant(it, w, inner, th),
-            "reasoning" => render_reasoning(it, w, inner, verb, th),
-            "tool" | "proc" => render_tool(it, w, inner, verb, spin, th),
-            "permission" => render_permission(it, w, th),
-            "compaction" => vec![format!(
-                "{}─── {}{}{}{} ───{}",
-                th.muted,
-                th.subtle,
-                clip_plain(&sanitize_text(&it.content), w.saturating_sub(8).max(8)),
-                th.muted,
-                "",
-                RESET
-            )],
-            "status" => render_status(it, w, th),
-            _ => Vec::new(),
-        };
-        if rendered.is_empty() {
-            i += 1;
-            continue;
-        }
-        let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
-        if verb == "low" && is_card && lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
-            lines.push(String::new());
-            owners.push(-1);
-        }
-        let mut item_lines: Vec<String> = Vec::new();
-        if it.kind == "reasoning" {
-            if verb == "low" && !it.expanded {
-                // One compact amber line replaces the tinted card so thoughts
-                // stay identifiable without competing with tool output.
-                for l in rendered {
-                    item_lines.push(format!("{}  {}", th.page, l));
-                }
-            } else {
-                let rail = format!("{}┊{}", th.warn, RESET);
-                item_lines.extend(rail_card(&rendered, w, &th.bg_think, &rail, th));
+        let fp = item_fingerprint(it, i, verb, m.tick, now, prev_non_empty);
+        let hit = cache
+            .entries
+            .get(slot)
+            .map(|e| e.fingerprint == fp)
+            .unwrap_or(false);
+        if hit {
+            #[cfg(test)]
+            {
+                cache.last_hits += 1;
             }
-        } else if it.kind == "tool" || it.kind == "proc" {
-            if verb == "low" {
-                // Low verbosity keeps tools as one flat line; read-only runs
-                // were collapsed above into an Explored summary.
-                for l in rendered {
-                    item_lines.push(format!("{}  {}", th.page, l));
-                }
-            } else {
-                let rail = format!("{}▌{}", tool_color(&it.tool_name, th), RESET);
-                item_lines.extend(rail_card(&rendered, w, &th.bg_code, &rail, th));
-            }
-        } else if it.kind == "assistant" {
-            item_lines.extend(frame_assistant_card(&rendered, w, BOX_LEFT, th));
-        } else if it.kind == "user" && it.agent.is_empty() {
-            item_lines.extend(frame_user_card(&rendered, w, BOX_LEFT, th));
         } else {
-            for l in rendered {
-                item_lines.push(format!("{}  {}", th.page, l));
+            #[cfg(test)]
+            {
+                cache.last_misses += 1;
+            }
+            let (styled, owners) = render_item_entry(
+                it,
+                i,
+                w,
+                inner,
+                verb,
+                m.tick as usize,
+                now,
+                prev_non_empty,
+                th,
+            );
+            let entry = CachedEntry {
+                fingerprint: fp,
+                styled,
+                owners,
+                plain: None,
+            };
+            if slot < cache.entries.len() {
+                cache.entries[slot] = entry;
+            } else {
+                cache.entries.push(entry);
             }
         }
-        for l in item_lines {
-            lines.push(l);
-            owners.push(i as i64);
+        if let Some(last) = cache.entries[slot].styled.last() {
+            prev_non_empty = !last.is_empty();
         }
-        let low_flat = verb == "low"
-            && !is_card
-            && matches!(
-                it.kind.as_str(),
-                "reasoning" | "tool" | "proc" | "permission" | "status"
-            );
-        if !low_flat {
-            // The gap after a card is not clickable, like the Go owner list.
-            lines.push(String::new());
-            owners.push(-1);
-        }
+        slot += 1;
         i += 1;
     }
     if explore_active {
-        let row = format!("{}  {}", th.page, explore_summary(&explore, th));
-        lines.push(row);
-        owners.push(explore_owner as i64);
+        let fp = explore_fingerprint(explore_owner, &explore);
+        let hit = cache
+            .entries
+            .get(slot)
+            .map(|e| e.fingerprint == fp)
+            .unwrap_or(false);
+        if hit {
+            #[cfg(test)]
+            {
+                cache.last_hits += 1;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                cache.last_misses += 1;
+            }
+            let row = format!("{}  {}", th.page, explore_summary(&explore, th));
+            let entry = CachedEntry {
+                fingerprint: fp,
+                styled: vec![row],
+                owners: vec![explore_owner as i64],
+                plain: None,
+            };
+            if slot < cache.entries.len() {
+                cache.entries[slot] = entry;
+            } else {
+                cache.entries.push(entry);
+            }
+        }
+        slot += 1;
     }
-    if lines.is_empty() {
-        lines.push(String::new());
-        owners.push(-1);
+    cache.entries.truncate(slot);
+    cache.rebuild_index();
+    if cache.total_rows == 0 {
+        cache.entries.push(CachedEntry {
+            fingerprint: 0,
+            styled: vec![String::new()],
+            owners: vec![-1],
+            plain: None,
+        });
+        cache.rebuild_index();
+    }
+}
+
+#[cfg(test)]
+fn transcript(m: &Model, w: usize, th: &Theme) -> (Vec<String>, Vec<i64>) {
+    let mut cache = m.transcript_cache.borrow_mut();
+    sync_transcript_cache(&mut cache, m, w, th);
+    let mut lines = Vec::with_capacity(cache.total_rows);
+    let mut owners = Vec::with_capacity(cache.total_rows);
+    for entry in &cache.entries {
+        lines.extend(entry.styled.iter().cloned());
+        owners.extend(entry.owners.iter().copied());
     }
     (lines, owners)
 }
@@ -1799,10 +2286,10 @@ fn render_user(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
     out
 }
 
-fn render_assistant(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String> {
+fn render_assistant_at(it: &Item, w: usize, inner: usize, now: i64, th: &Theme) -> Vec<String> {
     let mut out = markdown::render(&it.content, inner.saturating_sub(3).max(8), th);
     if let Some(f) = &it.footer {
-        if let Some(line) = render_turn_footer(f, th) {
+        if let Some(line) = render_turn_footer_at(f, now, th) {
             out.push(String::new());
             out.push(format!("  {}", line));
         }
@@ -1811,7 +2298,7 @@ fn render_assistant(it: &Item, w: usize, inner: usize, th: &Theme) -> Vec<String
     out
 }
 
-fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
+fn render_turn_footer_at(f: &TurnFooter, now: i64, th: &Theme) -> Option<String> {
     let (mode, mode_col) = if f.mode == "plan" {
         ("Plan", th.warn.as_str())
     } else {
@@ -1828,7 +2315,7 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
         parts.push(format!("{}{:.1} tok/s{}", th.subtle, f.tok_per_s, RESET));
     }
     if !f.at.is_empty() {
-        let age = fmt_relative_age(&f.at, now_epoch());
+        let age = fmt_relative_age(&f.at, now);
         if !age.is_empty() {
             parts.push(format!("{}{}{}", th.subtle, age, RESET));
         }
@@ -1841,20 +2328,21 @@ fn render_turn_footer(f: &TurnFooter, th: &Theme) -> Option<String> {
 }
 
 fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) -> Vec<String> {
-    let content_w = if verb == "low" {
-        w.saturating_sub(7).max(8)
-    } else {
-        w.saturating_sub(10).max(8)
-    };
-    let full = wrap_text(&it.content, content_w.saturating_sub(4).max(8));
     if verb == "low" && !it.expanded {
-        let preview = clip_plain(&one_line(&it.content), w.saturating_sub(19).max(12));
+        let preview = preview_one_line(&it.content, w.saturating_sub(19).max(12));
         return vec![format!(
             "{}✦{} {}{}Thought{} · {}{}{}",
             th.warn, RESET, BOLD, th.warn, RESET, th.subtle, preview, RESET
         )];
     }
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let wrap_w = content_w.saturating_sub(4).max(8);
     if it.expanded || verb == "high" {
+        let full = wrap_text(&it.content, wrap_w);
         let mut out = vec![format!(
             "{}▾{} {}{}Thought{} · {}{}{} lines{}",
             th.warn,
@@ -1872,16 +2360,14 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
         }
         return out;
     }
-    let meta = if full.len() > 1 {
-        format!("{} ({} lines){}", th.muted, full.len(), RESET)
+    let line_count = wrap_text_count(&it.content, wrap_w);
+    let meta = if line_count > 1 {
+        format!("{} ({} lines){}", th.muted, line_count, RESET)
     } else {
         String::new()
     };
-    let fixed = if full.len() > 1 { 23 } else { 12 };
-    let preview = clip_plain(
-        &one_line(&it.content),
-        content_w.saturating_sub(fixed).max(10),
-    );
+    let fixed = if line_count > 1 { 23 } else { 12 };
+    let preview = preview_one_line(&it.content, content_w.saturating_sub(fixed).max(10));
     vec![format!(
         "{}▸{} {}{}Thought{}{}{} · {}{}{}",
         th.warn, RESET, BOLD, th.warn, RESET, meta, RESET, th.subtle, preview, RESET
@@ -4352,5 +4838,135 @@ mod tests {
         let off = frame_text(&m);
         assert!(!off.contains("2026"), "no nested sync mode under tmux");
         assert!(off.contains("\x1b[?25h"));
+    }
+
+    #[test]
+    fn wrap_text_count_and_preview_match_full_helpers() {
+        let samples = [
+            "",
+            "short",
+            "alpha beta gamma delta epsilon zeta eta theta",
+            "éééé x y z\r\nsecond\tline with\ttabs",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbb",
+            "   leading   and   multiple\n\nnewlines\t\there   ",
+        ];
+        for s in samples {
+            for w in [1usize, 5, 12, 40] {
+                assert_eq!(
+                    wrap_text_count(s, w),
+                    wrap_text(s, w).len(),
+                    "mismatch for {:?} at width {}",
+                    s,
+                    w
+                );
+            }
+            for cap in [0usize, 1, 2, 5, 12, 50] {
+                assert_eq!(
+                    preview_one_line(s, cap),
+                    clip_plain(&one_line(s), cap),
+                    "preview mismatch for {:?} at cap {}",
+                    s,
+                    cap
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_cache_reuses_unchanged_items_and_matches_cold_render() {
+        let mut m = Model::new(100, 32, "0.6.16", "");
+        m.session_id = "s1".into();
+        for i in 0..25 {
+            m.items.push(Item {
+                kind: "user".into(),
+                role: "user".into(),
+                content: format!("prompt {}", i),
+                ..Default::default()
+            });
+            m.items.push(Item {
+                kind: "reasoning".into(),
+                role: "assistant".into(),
+                content: format!("thinking step {} line1\nline2\nline3", i),
+                ..Default::default()
+            });
+            m.items.push(Item {
+                kind: "tool".into(),
+                role: "tool".into(),
+                tool_name: "read".into(),
+                args: format!(r#"{{"path":"file_{}.rs"}}"#, i),
+                output: "fn main() {}".into(),
+                exit: Some(0),
+                ..Default::default()
+            });
+            m.items.push(Item {
+                kind: "assistant".into(),
+                role: "assistant".into(),
+                content: format!("Reply **{}**\n\n```rs\nlet x = {};\n```", i, i),
+                ..Default::default()
+            });
+        }
+        assert_eq!(m.items.len(), 100);
+
+        let _ = render_frame_meta(&m);
+        {
+            let c = m.transcript_cache.borrow();
+            assert_eq!(c.last_misses, 100);
+            assert_eq!(c.last_hits, 0);
+        }
+
+        // Advancing tick while no tool is running must hit all 100 cached items.
+        m.tick = m.tick.wrapping_add(1);
+        let _ = render_frame_meta(&m);
+        {
+            let c = m.transcript_cache.borrow();
+            assert_eq!(c.last_hits, 100);
+            assert_eq!(c.last_misses, 0);
+        }
+
+        // Appending a streaming delta to the last item only re-renders that item.
+        m.items.last_mut().unwrap().content.push_str(" more tokens");
+        let warm = render_frame_meta(&m);
+        {
+            let c = m.transcript_cache.borrow();
+            assert_eq!(c.last_hits, 99);
+            assert_eq!(c.last_misses, 1);
+        }
+        let mut cold_model = Model::new(100, 32, "0.6.16", "");
+        cold_model.session_id = m.session_id.clone();
+        cold_model.tick = m.tick;
+        cold_model.items = m.items.clone();
+        let cold = render_frame_meta(&cold_model);
+        assert_eq!(warm.0, cold.0);
+        assert_eq!(warm.1, cold.1);
+        assert_eq!(warm.2.total_rows, cold.2.total_rows);
+
+        // Running tool spinner invalidates only the running item on tick advance.
+        m.items.push(Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"cargo test"}"#.into(),
+            running: true,
+            ..Default::default()
+        });
+        let _ = render_frame_meta(&m);
+        m.tick = m.tick.wrapping_add(1);
+        let _ = render_frame_meta(&m);
+        {
+            let c = m.transcript_cache.borrow();
+            assert_eq!(c.last_hits, 100);
+            assert_eq!(c.last_misses, 1);
+        }
+
+        // Switching to low verbosity (Explore grouping) invalidates and matches cold render.
+        m.verbosity = "low".into();
+        let warm_low = render_frame_meta(&m);
+        cold_model.verbosity = "low".into();
+        cold_model.tick = m.tick;
+        cold_model.items = m.items.clone();
+        let cold_low = render_frame_meta(&cold_model);
+        assert_eq!(warm_low.0, cold_low.0);
+        assert_eq!(warm_low.1, cold_low.1);
+        assert_eq!(warm_low.2.total_rows, cold_low.2.total_rows);
     }
 }

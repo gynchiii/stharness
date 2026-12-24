@@ -155,7 +155,7 @@ pub struct Model {
     pub chat_head: Option<(usize, usize)>,
     pub chat_selecting: bool,
     pub input_selecting: bool,
-    pub trans_plain: Vec<String>,
+    pub transcript_cache: std::cell::RefCell<crate::tui::view::TranscriptCache>,
     pub header_rows: usize,
     pub view_rows: usize,
     pub total_rows: usize,
@@ -292,7 +292,7 @@ impl Model {
             chat_head: None,
             chat_selecting: false,
             input_selecting: false,
-            trans_plain: Vec::new(),
+            transcript_cache: std::cell::RefCell::new(crate::tui::view::TranscriptCache::default()),
             header_rows: 0,
             view_rows: 0,
             total_rows: 0,
@@ -613,8 +613,36 @@ impl Model {
         self.chat_selecting = false;
     }
 
+    pub fn transcript_plain_len(&self, row: usize) -> Option<usize> {
+        self.transcript_cache.borrow_mut().row_plain_char_len(row)
+    }
+
+    pub fn transcript_plain_lines(&self) -> Vec<String> {
+        self.transcript_cache.borrow_mut().all_plain_lines()
+    }
+
     pub fn chat_selection_text(&self) -> String {
-        crate::tui::selection::extract_chat_selection(&self.trans_plain, self.chat_sel())
+        let Some(sel) = self.chat_sel() else {
+            return String::new();
+        };
+        let mut cache = self.transcript_cache.borrow_mut();
+        let total = cache.total_rows();
+        if total == 0 {
+            return String::new();
+        }
+        let start = sel.start_row.min(total - 1);
+        let end = sel.end_row.min(total - 1);
+        if start > end {
+            return String::new();
+        }
+        let slice = cache.plain_range(start, end);
+        let shifted = crate::tui::selection::ChatSel {
+            start_row: sel.start_row.saturating_sub(start),
+            start_col: sel.start_col,
+            end_row: sel.end_row.saturating_sub(start),
+            end_col: sel.end_col,
+        };
+        crate::tui::selection::extract_chat_selection(&slice, Some(shifted))
     }
 
     pub fn apply_session(&mut self, v: Value) {

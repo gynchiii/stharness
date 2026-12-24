@@ -127,19 +127,32 @@ pub fn run(opt: Options) -> Result<(), String> {
     let (key_tx, key_rx) = channel::<Key>();
     spawn_key_reader(key_tx);
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(50);
     let mut dirty = true;
+    let mut immediate_dirty = true;
     let mut last_draw = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_clock = Instant::now();
     let mut quit = false;
 
     while !quit {
-        // When a redraw is already pending (including the initial frame), read
-        // only queued keys without blocking 25 ms before painting.
-        let first_key = if dirty {
-            key_rx.try_recv().ok()
+        // User input and terminal transitions paint immediately; streaming SSE
+        // bursts coalesce into at most one paint per FRAME_INTERVAL (~20 FPS).
+        let wait = if immediate_dirty {
+            None
+        } else if dirty {
+            let elapsed = last_draw.elapsed();
+            if elapsed >= FRAME_INTERVAL {
+                None
+            } else {
+                Some((FRAME_INTERVAL - elapsed).min(Duration::from_millis(25)))
+            }
         } else {
-            key_rx.recv_timeout(Duration::from_millis(25)).ok()
+            Some(Duration::from_millis(25))
+        };
+        let first_key = match wait {
+            None => key_rx.try_recv().ok(),
+            Some(d) => key_rx.recv_timeout(d).ok(),
         };
         if let Some(first) = first_key {
             let mut batch = vec![first];
@@ -151,6 +164,7 @@ pub fn run(opt: Options) -> Result<(), String> {
             }
             if process_keys(&c, &mut m, &batch, &mut quit) {
                 dirty = true;
+                immediate_dirty = true;
             }
         }
         // Switch the SSE stream before draining pending events so creating or
@@ -187,7 +201,13 @@ pub fn run(opt: Options) -> Result<(), String> {
             m.apply_event(&ev);
             match ev.str_or("type", "").as_str() {
                 "done" | "compacted" | "mode" | "plan_draft" | "plan" | "todos" | "title"
-                | "resync" => refresh_session = true,
+                | "resync" => {
+                    refresh_session = true;
+                    immediate_dirty = true;
+                }
+                "permission" | "question" | "error" | "stopped" => {
+                    immediate_dirty = true;
+                }
                 _ => {}
             }
             dirty = true;
@@ -199,6 +219,7 @@ pub fn run(opt: Options) -> Result<(), String> {
                 }
             }
             dirty = true;
+            immediate_dirty = true;
         }
         if last_telemetry.elapsed() > Duration::from_secs(3) {
             last_telemetry = Instant::now();
@@ -206,40 +227,43 @@ pub fn run(opt: Options) -> Result<(), String> {
             if matches!(m.overlay, Overlay::Mcp { .. }) {
                 refresh_mcp(&c, &mut m);
                 dirty = true;
+                immediate_dirty = true;
             }
         }
-        let tick_due = last_clock.elapsed() >= Duration::from_millis(50);
-        if tick_due || dirty {
-            if tick_due {
-                last_clock = Instant::now();
-                m.tick = m.tick.wrapping_add(1);
-            }
+        let tick_due = last_clock.elapsed() >= FRAME_INTERVAL;
+        if tick_due {
+            last_clock = Instant::now();
+            m.tick = m.tick.wrapping_add(1);
+        }
+        if tick_due || dirty || immediate_dirty {
             if m.sync_notice_expiry() {
                 dirty = true;
+                immediate_dirty = true;
             }
             let (nw, nh) = crate::term::size(1, m.width, m.height);
             if apply_terminal_size(&mut m, nw, nh) {
                 // A pane resize while idle must repaint right away, otherwise
                 // the old-width frame lingers until some unrelated event.
                 dirty = true;
+                immediate_dirty = true;
             }
-            if dirty || m.busy || m.overlay_changes_theme() {
-                if dirty || last_draw.elapsed() > Duration::from_millis(45) {
-                    let (frame, rows, meta) = view::render_frame_meta(&m);
-                    m.row_item = rows;
-                    m.header_rows = meta.header_rows;
-                    m.view_rows = meta.view_rows;
-                    m.total_rows = meta.total_rows;
-                    m.trans_plain = meta.trans_plain;
-                    m.box_top = meta.box_top;
-                    m.box_rows = meta.box_rows;
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(frame.as_bytes());
-                    let _ = out.flush();
-                    last_draw = Instant::now();
-                }
+            let animate = m.busy || m.overlay_changes_theme();
+            let frame_due = last_draw.elapsed() >= FRAME_INTERVAL;
+            if immediate_dirty || ((dirty || animate) && frame_due) {
+                let (frame, rows, meta) = view::render_frame_meta(&m);
+                m.row_item = rows;
+                m.header_rows = meta.header_rows;
+                m.view_rows = meta.view_rows;
+                m.total_rows = meta.total_rows;
+                m.box_top = meta.box_top;
+                m.box_rows = meta.box_rows;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(frame.as_bytes());
+                let _ = out.flush();
+                last_draw = Instant::now();
+                dirty = false;
+                immediate_dirty = false;
             }
-            dirty = false;
         }
     }
     m.remember_draft();
@@ -2286,7 +2310,7 @@ fn chat_start_row(m: &Model) -> usize {
 }
 
 fn chat_coords(m: &Model, x: usize, y: usize) -> Option<(usize, usize)> {
-    if m.trans_plain.is_empty() || m.view_rows == 0 || y == 0 {
+    if m.total_rows == 0 || m.view_rows == 0 || y == 0 {
         return None;
     }
     let rel = (y as isize - 1) - m.header_rows as isize;
@@ -2294,10 +2318,7 @@ fn chat_coords(m: &Model, x: usize, y: usize) -> Option<(usize, usize)> {
         return None;
     }
     let row = chat_start_row(m) + rel as usize;
-    if row >= m.trans_plain.len() {
-        return None;
-    }
-    let line_w = m.trans_plain[row].chars().count();
+    let line_w = m.transcript_plain_len(row)?;
     let col = x.saturating_sub(1).min(line_w);
     Some((row, col))
 }
@@ -2416,7 +2437,6 @@ mod tests {
         m.header_rows = meta.header_rows;
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
-        m.trans_plain = meta.trans_plain;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }
@@ -2632,7 +2652,7 @@ mod tests {
         });
         sync_view(&mut m);
         let (row, col) = m
-            .trans_plain
+            .transcript_plain_lines()
             .iter()
             .enumerate()
             .find_map(|(i, l)| {

@@ -4,6 +4,24 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.17 - 2026-12-24
+
+- Added a per-item `TranscriptCache` in the TUI (`src/tui/view.rs`,
+  `src/tui/model.rs`): unchanged historical items keep their rendered ANSI rows
+  across frames, `render_frame_meta` reads only the visible viewport slice, and
+  ANSI stripping for mouse selection runs lazily per touched item instead of
+  scanning the whole transcript on every frame.
+- Throttled SSE streaming redraws in `src/tui/run.rs` to ~20 FPS (50 ms frame
+  interval) so rapid token bursts coalesce into one paint, while keyboard,
+  mouse, resize, `done`, `permission`, `question`, `error` and `stopped` events
+  still paint immediately.
+- Rewrote `wrap_text` (`src/tui/view.rs`) and `markdown::wrap`
+  (`src/tui/markdown.rs`) as single-pass O(N) `&str` slicing with
+  `char_indices()`, added zero-allocation `wrap_text_count` and bounded
+  `preview_one_line`, and skipped full wrapping for collapsed reasoning cards.
+
+See [`docs/releases/v0.6.17.md`](docs/releases/v0.6.17.md) for the release notes.
+
 ## v0.6.16 - 2026-12-23
 
 - Made `/compact` asynchronous in the TUI (`request_compact`), matching `/stop`:
