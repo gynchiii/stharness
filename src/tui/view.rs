@@ -4096,6 +4096,33 @@ mod tests {
     use crate::tui::model::{AttachmentView, Model};
 
     #[test]
+    fn selection_copy_strips_rendered_card_rails() {
+        let mut m = Model::new(100, 30, "0.6.17", "");
+        m.session_id = "s1".into();
+        m.apply_session(
+            json::parse(
+                r#"{"id":"s1","state":"idle","mode":"execute","entries":[
+                  {"seq":1,"kind":"user","content":"hello user"},
+                  {"seq":2,"kind":"assistant","reasoning":"think","content":"hello assistant","tool_calls":[{"id":"c1","function":{"name":"bash","arguments":"{\"command\":\"echo hi\"}"}}]},
+                  {"seq":3,"kind":"tool","tool_call_id":"c1","tool_name":"bash","content":"line one\nline two","exit_code":0}
+                ]}"#,
+            )
+            .unwrap(),
+        );
+        let _ = render_frame_meta(&m);
+        let plain = m.transcript_plain_lines();
+        let last = plain.len().saturating_sub(1) as i64;
+        let sel = crate::tui::selection::normalize_chat_sel(0, 0, last, 200);
+        let txt = crate::tui::selection::extract_chat_selection(&plain, sel);
+        for rail in ["▏", "▌", "◆", "❯", "┊"] {
+            assert!(!txt.contains(rail), "rail {rail} leaked: {txt:?}");
+        }
+        assert!(txt.contains("hello user"));
+        assert!(txt.contains("hello assistant"));
+        assert!(txt.contains("line one"));
+    }
+
+    #[test]
     fn home_frame_has_emblem_wordmark_and_palette() {
         let mut m = Model::new(100, 30, "0.6.0", "");
         let mut frame = String::new();
