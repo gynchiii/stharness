@@ -20,6 +20,11 @@ struct Inner {
     notes: Vec<String>,
     mcp: Vec<MCPServer>,
     mcp_notes: Vec<String>,
+    // Last raw file text seen, so external edits to the JSON files reload into
+    // memory on the next poll instead of being ignored until a restart.
+    seen_config: String,
+    seen_allow: String,
+    seen_mcp: String,
 }
 
 pub struct Store {
@@ -81,23 +86,33 @@ pub fn open(p: Paths) -> CrateResult<Store> {
             notes,
             mcp: mcp_servers,
             mcp_notes,
+            seen_config: String::new(),
+            seen_allow: String::new(),
+            seen_mcp: String::new(),
         }),
     };
     {
-        let held = store.inner.lock().unwrap();
-        write_config(&p, &held.cfg)?;
-        persist_allow(&p, &held.allow)?;
+        let mut held = store.inner.lock().unwrap();
+        let cfg_text = write_config(&p, &held.cfg)?;
+        let allow_text = allow_text(&held.allow);
+        crate::config::write_atomic(&p.allowlist, allow_text.as_bytes(), 0o600)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        held.seen_config = cfg_text;
+        held.seen_allow = allow_text;
+        held.seen_mcp = mcp_text(&held.mcp);
     }
     Ok(store)
 }
 
-fn write_config(p: &Paths, c: &Config) -> CrateResult<()> {
+fn write_config(p: &Paths, c: &Config) -> CrateResult<String> {
     let f = File::from_config(c);
     let text = config::encode_file(&f) + "\n";
-    crate::config::write_atomic(&p.config, text.as_bytes(), 0o600).map_err(|e| e.into())
+    crate::config::write_atomic(&p.config, text.as_bytes(), 0o600)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    Ok(text)
 }
 
-fn persist_allow(p: &Paths, allow: &BTreeMap<String, Vec<String>>) -> CrateResult<()> {
+fn allow_text(allow: &BTreeMap<String, Vec<String>>) -> String {
     let mut kept = Vec::new();
     for (k, v) in allow {
         if !v.is_empty() {
@@ -107,7 +122,16 @@ fn persist_allow(p: &Paths, allow: &BTreeMap<String, Vec<String>>) -> CrateResul
             ));
         }
     }
-    let text = json::write_indent(&json::obj(kept)) + "\n";
+    json::write_indent(&json::obj(kept)) + "\n"
+}
+
+fn mcp_text(servers: &[MCPServer]) -> String {
+    let file = mcp::file_mcp_from(servers);
+    json::write_indent(&mcp::file_mcp_to_json(&file)) + "\n"
+}
+
+fn persist_allow(p: &Paths, allow: &BTreeMap<String, Vec<String>>) -> CrateResult<()> {
+    let text = allow_text(allow);
     crate::config::write_atomic(&p.allowlist, text.as_bytes(), 0o600).map_err(|e| e.into())
 }
 
@@ -134,12 +158,64 @@ impl Store {
         f(&mut next);
         let file = File::from_config(&next);
         let (resolved, notes) = file.resolve(config::defaults());
-        if let Err(e) = write_config(&self.paths, &resolved) {
-            return Err(e);
-        }
+        let text = match write_config(&self.paths, &resolved) {
+            Ok(t) => t,
+            Err(e) => return Err(e),
+        };
         held.cfg = resolved.clone();
         held.notes = notes;
+        held.seen_config = text;
         Ok(resolved)
+    }
+
+    /// Re-read config.json, allowlist.json and mcp.json when their bytes on
+    /// disk changed outside the API. Returns true when any state was reloaded.
+    pub fn reload_if_changed(&self) -> bool {
+        let mut held = self.inner.lock().unwrap();
+        let mut changed = false;
+        if let Ok(raw) = std::fs::read_to_string(&self.paths.config) {
+            if raw != held.seen_config {
+                held.seen_config = raw.clone();
+                if let Ok(v) = json::parse(&raw) {
+                    let file = File::from_json(&v);
+                    let (cfg, notes) = file.resolve(config::defaults());
+                    held.cfg = cfg;
+                    held.notes = notes;
+                    changed = true;
+                }
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(&self.paths.allowlist) {
+            if raw != held.seen_allow {
+                held.seen_allow = raw.clone();
+                if let Ok(v) = json::parse(&raw) {
+                    let mut allow: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    for (project, prefixes) in v.obj_or_empty() {
+                        let list: Vec<String> = prefixes
+                            .as_arr()
+                            .unwrap_or(&[])
+                            .iter()
+                            .filter_map(|x| x.str().map(|s| s.to_string()))
+                            .collect();
+                        allow.insert(project.clone(), normalise_prefixes(&list));
+                    }
+                    held.allow = allow;
+                    changed = true;
+                }
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(&self.paths.mcp) {
+            if raw != held.seen_mcp {
+                held.seen_mcp = raw.clone();
+                if let Ok(file) = mcp::read_mcp(&self.paths.mcp) {
+                    let (servers, notes) = mcp::resolve_mcp(file);
+                    held.mcp = servers;
+                    held.mcp_notes = notes;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn allowlist(&self, project: &str) -> Vec<String> {
@@ -184,7 +260,9 @@ impl Store {
         }
         list.push(p);
         *list = normalise_prefixes(&list.clone());
-        persist_allow(&self.paths, &held.allow)
+        persist_allow(&self.paths, &held.allow)?;
+        held.seen_allow = allow_text(&held.allow);
+        Ok(())
     }
 
     pub fn remove_allow(&self, project: &str, prefix: &str) -> CrateResult<()> {
@@ -193,7 +271,9 @@ impl Store {
         let list = held.allow.entry(project.to_string()).or_default();
         list.retain(|x| x != &p);
         let snapshot = held.allow.clone();
-        persist_allow(&self.paths, &snapshot)
+        persist_allow(&self.paths, &snapshot)?;
+        held.seen_allow = allow_text(&held.allow);
+        Ok(())
     }
 
     /// Turn a path into the canonical form used as the path guard root and
@@ -359,10 +439,12 @@ impl Store {
         held.mcp = resolved.clone();
         held.mcp_notes = notes;
         let snapshot = held.mcp.clone();
+        let text = mcp_text(&snapshot);
         drop(held);
         if let Err(e) = persist_mcp(&self.paths, &snapshot) {
             return Err(e);
         }
+        self.inner.lock().unwrap().seen_mcp = text;
         Ok(snapshot)
     }
 
@@ -402,13 +484,14 @@ impl Store {
         list.push(tool.to_string());
         held.mcp[idx].allow = mcp::normalise_tools(&list);
         let snapshot = held.mcp.clone();
-        persist_mcp(&self.paths, &snapshot)
+        persist_mcp(&self.paths, &snapshot)?;
+        held.seen_mcp = mcp_text(&held.mcp);
+        Ok(())
     }
 }
 
 fn persist_mcp(p: &Paths, servers: &[MCPServer]) -> CrateResult<()> {
-    let file = mcp::file_mcp_from(servers);
-    let text = json::write_indent(&mcp::file_mcp_to_json(&file)) + "\n";
+    let text = mcp_text(servers);
     crate::config::write_atomic(&p.mcp, text.as_bytes(), 0o600).map_err(|e| e.into())
 }
 

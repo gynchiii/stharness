@@ -1,5 +1,6 @@
 //! The daemon's HTTP handler: auth, origin check, panic recovery, JSON and SSE.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,8 @@ pub struct Server {
     pub token: String,
     pub listen: String,
     pub version: String,
-    pub probe: Mutex<Option<Probe>>,
+    pub probe: Arc<Mutex<Option<Probe>>>,
+    probing: Arc<AtomicBool>,
     pub started: Instant,
 }
 
@@ -67,7 +69,8 @@ impl Server {
             token: token.to_string(),
             listen: listen.to_string(),
             version: version.to_string(),
-            probe: Mutex::new(None),
+            probe: Arc::new(Mutex::new(None)),
+            probing: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
         })
     }
@@ -217,7 +220,6 @@ impl Server {
     /// holds, cached 15 s and keyed on address and key.
     pub fn probe_active(&self, cfg: &Config) -> (Info, Vec<Model>, String, String, String) {
         let Some(agent) = cfg.agent() else {
-            let (msg, kind) = (String::new(), String::new());
             return (
                 Info {
                     mode: MODE_UNKNOWN.into(),
@@ -230,46 +232,56 @@ impl Server {
             );
         };
         let key = llm::key(&agent.url, &agent.key, &agent.protocol);
-        {
+        let cached = {
             let held = self.probe.lock().unwrap();
-            if let Some(p) = held.as_ref() {
-                if p.key == key && p.at.elapsed() < Duration::from_secs(15) {
-                    return (
+            held.as_ref().and_then(|p| {
+                if p.key == key {
+                    Some((
+                        p.at.elapsed(),
                         p.info.clone(),
                         p.models.clone(),
                         p.info_err.clone(),
                         p.models_err.clone(),
-                        String::new(),
-                    );
+                    ))
+                } else {
+                    None
                 }
+            })
+        };
+        if let Some((age, info, models, info_err, models_err)) = cached {
+            if age >= Duration::from_secs(15) && !self.probing.swap(true, Ordering::Relaxed) {
+                // Refresh in the background from a stale cache: pane state polls
+                // never wait on a busy model server just to refresh metadata.
+                let pool = self.pool.clone();
+                let probe = self.probe.clone();
+                let probing = self.probing.clone();
+                let agent2 = agent.clone();
+                let key2 = key.clone();
+                std::thread::spawn(move || {
+                    let _ = run_probe(pool, probe, probing, agent2, key2);
+                });
             }
+            return (info, models, info_err, models_err, String::new());
         }
-        let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
-        let back = backend::make(client);
-        let cancel = new_cancel();
-        let (info, info_err) = match back.detect(&cancel) {
-            Ok(i) => (i, String::new()),
-            Err(e) => (
+        if self.probing.swap(true, Ordering::Relaxed) {
+            return (
                 Info {
                     mode: MODE_UNKNOWN.into(),
                     ..Default::default()
                 },
-                e.message,
-            ),
-        };
-        let (models, models_err) = match back.models(&cancel) {
-            Ok(m) => (m, String::new()),
-            Err(e) => (Vec::new(), e.message),
-        };
-        let mut held = self.probe.lock().unwrap();
-        *held = Some(Probe {
+                Vec::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+        }
+        let (info, models, info_err, models_err) = run_probe(
+            self.pool.clone(),
+            self.probe.clone(),
+            self.probing.clone(),
+            agent.clone(),
             key,
-            at: Instant::now(),
-            info: info.clone(),
-            models: models.clone(),
-            info_err: info_err.clone(),
-            models_err: models_err.clone(),
-        });
+        );
         (info, models, info_err, models_err, String::new())
     }
 
@@ -391,6 +403,45 @@ impl Server {
         }
         obj(f)
     }
+}
+
+fn run_probe(
+    pool: Arc<llm::Pool>,
+    probe: Arc<Mutex<Option<Probe>>>,
+    probing: Arc<AtomicBool>,
+    agent: config::Agent,
+    key: String,
+) -> (Info, Vec<Model>, String, String) {
+    let client = pool.get(&agent.url, &agent.key, &agent.protocol);
+    let back = backend::make(client);
+    let cancel = new_cancel();
+    let (info, info_err) = match back.detect(&cancel) {
+        Ok(i) => (i, String::new()),
+        Err(e) => (
+            Info {
+                mode: MODE_UNKNOWN.into(),
+                ..Default::default()
+            },
+            e.message,
+        ),
+    };
+    let (models, models_err) = match back.models(&cancel) {
+        Ok(m) => (m, String::new()),
+        Err(e) => (Vec::new(), e.message),
+    };
+    {
+        let mut held = probe.lock().unwrap();
+        *held = Some(Probe {
+            key,
+            at: Instant::now(),
+            info: info.clone(),
+            models: models.clone(),
+            info_err: info_err.clone(),
+            models_err: models_err.clone(),
+        });
+    }
+    probing.store(false, Ordering::Relaxed);
+    (info, models, info_err, models_err)
 }
 
 fn opt_i(v: Option<i64>) -> Value {

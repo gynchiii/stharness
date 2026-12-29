@@ -50,7 +50,7 @@ pub enum Overlay {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AttachmentView {
     pub path: String,
     pub kind: String,
@@ -65,7 +65,7 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnFooter {
     pub mode: String,
     pub model: String,
@@ -74,7 +74,7 @@ pub struct TurnFooter {
     pub at: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Item {
     pub kind: String,
     pub role: String,
@@ -99,6 +99,9 @@ pub struct Item {
     pub repeat: i64,
     pub attachments: Vec<AttachmentView>,
     pub footer: Option<TurnFooter>,
+    /// Bumped whenever the item changes, so the render cache can skip
+    /// hashing unchanged (possibly very large) transcript text each frame.
+    pub rev: u64,
 }
 
 pub struct Model {
@@ -116,6 +119,11 @@ pub struct Model {
     pub question: Option<Value>,
     pub input: String,
     pub cursor: usize,
+    /// Independent scroll offset of the composer viewport, in wrapped rows.
+    /// Follow keeps the cursor row visible until a wheel scroll detaches it.
+    pub input_scroll: std::cell::Cell<usize>,
+    pub input_follow: std::cell::Cell<bool>,
+    pub rev_seq: u64,
     pub notice: Option<String>,
     pub notice_err: bool,
     pub notice_shown: Option<String>,
@@ -253,6 +261,9 @@ impl Model {
             question: None,
             input: String::new(),
             cursor: 0,
+            input_scroll: std::cell::Cell::new(0),
+            input_follow: std::cell::Cell::new(true),
+            rev_seq: 0,
             notice: None,
             notice_err: false,
             notice_shown: None,
@@ -303,6 +314,26 @@ impl Model {
             attach_seq: 0,
             turn_live: false,
             phase_at: None,
+        }
+    }
+
+    pub fn next_rev(&mut self) -> u64 {
+        self.rev_seq += 1;
+        self.rev_seq
+    }
+
+    pub fn touch_item(&mut self, idx: usize) {
+        let rev = self.next_rev();
+        if let Some(it) = self.items.get_mut(idx) {
+            it.rev = rev;
+        }
+    }
+
+    pub fn push_item(&mut self, item: Item) {
+        self.items.push(item);
+        let rev = self.next_rev();
+        if let Some(it) = self.items.last_mut() {
+            it.rev = rev;
         }
     }
 
@@ -387,6 +418,8 @@ impl Model {
 
     pub fn load_draft(&mut self) {
         let key = self.draft_key();
+        self.input_scroll.set(0);
+        self.input_follow.set(true);
         let Some(v) = self.drafts.get(&key) else {
             self.input.clear();
             self.cursor = 0;
@@ -759,6 +792,17 @@ impl Model {
                 }
             }
         }
+        for i in 0..items.len() {
+            match old_items.get(i) {
+                Some(old) => {
+                    items[i].rev = old.rev;
+                    if items[i] != *old {
+                        items[i].rev = self.next_rev();
+                    }
+                }
+                None => items[i].rev = self.next_rev(),
+            }
+        }
         self.items = items;
         if !self.busy {
             self.streaming.clear();
@@ -768,8 +812,135 @@ impl Model {
         self.session = Some(v);
     }
 
+    pub fn last_entry_seq(&self) -> i64 {
+        self.session
+            .as_ref()
+            .and_then(|s| s.get("entries"))
+            .and_then(|e| e.as_arr())
+            .map(|a| a.iter().map(entry_seq).max().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Folds a tail response (root fields plus entries newer than the loaded
+    /// snapshot) into the current session without reparsing the whole history.
+    pub fn apply_session_tail(&mut self, v: Value) {
+        let Some(old_doc) = self.session.clone() else {
+            self.apply_session(v);
+            return;
+        };
+        let old_id = old_doc.str_or("id", "");
+        let new_id = v.str_or("id", "");
+        if old_id.is_empty() || old_id != new_id {
+            self.apply_session(v);
+            return;
+        }
+        let new_entries: Vec<Value> = v
+            .get("entries")
+            .and_then(|e| e.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let mut merged_fields: Vec<(String, Value)> = Vec::new();
+        if let Value::Obj(fields) = &old_doc {
+            for (k, val) in fields {
+                if k != "entries" && k != "partial" {
+                    merged_fields.push((k.clone(), val.clone()));
+                }
+            }
+        }
+        if let Value::Obj(fields) = &v {
+            for (k, val) in fields {
+                if k == "entries" || k == "partial" {
+                    continue;
+                }
+                if let Some(slot) = merged_fields.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = val.clone();
+                } else {
+                    merged_fields.push((k.clone(), val.clone()));
+                }
+            }
+        }
+        let mut all_entries: Vec<Value> = old_doc
+            .get("entries")
+            .and_then(|e| e.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        all_entries.extend(new_entries.iter().cloned());
+        merged_fields.retain(|(k, _)| k != "entries");
+        merged_fields.push(("entries".to_string(), Value::Arr(all_entries)));
+        let merged = Value::Obj(merged_fields);
+        self.session_id = new_id;
+        let raw_state = v.str_or("state", "idle");
+        self.status = turn_status(&raw_state);
+        let was_busy = self.busy;
+        self.busy = !matches!(self.status.as_str(), "idle" | "stopped" | "failed");
+        self.turn_live = !self.streaming.is_empty() || !self.reasoning.is_empty();
+        if matches!(self.status.as_str(), "loading" | "preflight" | "compacting")
+            || (self.status == "streaming" && !self.turn_live)
+        {
+            if self.phase_at.is_none() {
+                self.phase_at = Some(std::time::Instant::now());
+            }
+        } else {
+            self.phase_at = None;
+        }
+        self.fill = v.opt_int("fill").unwrap_or(0);
+        self.n_ctx = v.opt_int("n_ctx").unwrap_or(0);
+        self.permission = v
+            .get("pending")
+            .and_then(|p| p.as_arr())
+            .and_then(|a| a.last())
+            .cloned();
+        self.question = v
+            .get("question")
+            .cloned()
+            .filter(|q| !matches!(q, Value::Null));
+        let fallback_mode = v.str_or("mode", "execute");
+        let fallback_model = self.model_name_for(&v);
+        for e in &new_entries {
+            let kind = e.str_or("kind", "");
+            if kind == "status" || kind == "error" {
+                let text = e.str_or("content", "");
+                let outcome = if kind == "error" { "error" } else { "" };
+                let already = self.items.iter().rev().take(32).any(|it| {
+                    it.kind == "status" && it.content == text.trim() && it.outcome == outcome
+                });
+                if !already {
+                    append_status(&mut self.items, &text, outcome);
+                    let rev = self.next_rev();
+                    if let Some(last) = self.items.last_mut() {
+                        last.rev = rev;
+                    }
+                }
+                continue;
+            }
+            if kind == "compaction" {
+                while self
+                    .items
+                    .last()
+                    .map(|it| it.kind == "compaction" && it.seq == 0)
+                    .unwrap_or(false)
+                {
+                    self.items.pop();
+                }
+            }
+            let mut generated = Vec::new();
+            push_entry_items(&mut generated, e, &fallback_mode, &fallback_model);
+            for new in generated {
+                self.merge_item(new, None);
+            }
+        }
+        self.session = Some(merged);
+        let _ = was_busy;
+        if !self.busy {
+            self.streaming.clear();
+            self.reasoning.clear();
+            self.settle_running_tools();
+        }
+    }
+
     fn settle_running_tools(&mut self) {
-        for it in &mut self.items {
+        let mut touched = Vec::new();
+        for (idx, it) in self.items.iter_mut().enumerate() {
             if it.kind == "tool" && it.running {
                 it.running = false;
                 if it.output.is_empty() && it.content.is_empty() {
@@ -777,7 +948,11 @@ impl Model {
                     it.output = msg.clone();
                     it.content = msg;
                 }
+                touched.push(idx);
             }
+        }
+        for idx in touched {
+            self.touch_item(idx);
         }
     }
 
@@ -799,30 +974,32 @@ impl Model {
                 let seq = entry_seq(v);
                 let steer = meta_bool(v, "steer");
                 if seq > 0 {
-                    if let Some(it) = self
+                    if let Some(idx) = self
                         .items
-                        .iter_mut()
-                        .rev()
-                        .find(|it| it.kind == "user" && it.seq == seq)
+                        .iter()
+                        .rposition(|it| it.kind == "user" && it.seq == seq)
                     {
+                        let it = &mut self.items[idx];
                         it.content = text;
                         it.steer = steer;
                         it.attachments = atts;
                         it.agent = v.str_or("from", "");
+                        self.touch_item(idx);
                         return;
                     }
                 }
-                if let Some(it) = self
+                if let Some(idx) = self
                     .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| it.kind == "user" && it.seq == 0 && it.content == text)
+                    .iter()
+                    .rposition(|it| it.kind == "user" && it.seq == 0 && it.content == text)
                 {
+                    let it = &mut self.items[idx];
                     it.seq = seq;
                     it.id = format!("u{}", seq);
                     it.steer = steer;
                     it.attachments = atts;
                     it.agent = v.str_or("from", "");
+                    self.touch_item(idx);
                 } else if !text.is_empty() || !atts.is_empty() {
                     self.items.push(Item {
                         kind: "user".into(),
@@ -833,8 +1010,13 @@ impl Model {
                         agent: v.str_or("from", ""),
                         steer,
                         attachments: atts,
+                        rev: 0,
                         ..Default::default()
                     });
+                    let rev = self.next_rev();
+                    if let Some(it) = self.items.last_mut() {
+                        it.rev = rev;
+                    }
                 }
             }
             "assistant" => {
@@ -877,11 +1059,19 @@ impl Model {
                             .rposition(|it| it.kind == new.kind && it.seq == 0)
                     });
                 if let Some(i) = idx {
-                    let expanded = self.items[i].expanded;
-                    self.items[i] = new;
-                    self.items[i].expanded = expanded;
+                    let mut merged = new;
+                    merged.expanded = self.items[i].expanded;
+                    merged.rev = self.items[i].rev;
+                    let old = std::mem::replace(&mut self.items[i], merged);
+                    if self.items[i] != old {
+                        self.touch_item(i);
+                    }
                 } else {
                     self.items.push(new);
+                    let rev = self.next_rev();
+                    if let Some(it) = self.items.last_mut() {
+                        it.rev = rev;
+                    }
                 }
             }
             "tool" => {
@@ -890,27 +1080,35 @@ impl Model {
                     .iter()
                     .rposition(|it| it.kind == "tool" && it.id == new.id && !new.id.is_empty())
                 {
-                    let expanded = self.items[i].expanded;
                     let old = self.items[i].clone();
                     let mut merged = new;
                     if merged.args.is_empty() && !old.args.is_empty() {
-                        merged.args = old.args;
+                        merged.args = old.args.clone();
                     }
                     if merged.tool_name.is_empty() && !old.tool_name.is_empty() {
-                        merged.tool_name = old.tool_name;
+                        merged.tool_name = old.tool_name.clone();
                     }
                     if merged.running && !old.running {
                         merged.running = false;
-                        merged.output = old.output;
-                        merged.content = old.content;
+                        merged.output = old.output.clone();
+                        merged.content = old.content.clone();
                         merged.exit = old.exit;
                         merged.truncated = old.truncated;
-                        merged.attachments = old.attachments;
+                        merged.attachments = old.attachments.clone();
                     }
+                    merged.expanded = old.expanded;
+                    merged.rev = old.rev;
+                    let changed = merged != old;
                     self.items[i] = merged;
-                    self.items[i].expanded = expanded;
+                    if changed {
+                        self.touch_item(i);
+                    }
                 } else {
                     self.items.push(new);
+                    let rev = self.next_rev();
+                    if let Some(it) = self.items.last_mut() {
+                        it.rev = rev;
+                    }
                 }
             }
             "permission" => {
@@ -927,13 +1125,17 @@ impl Model {
                         .iter()
                         .position(|it| it.kind == "tool" && it.id == cid)
                     {
-                        let expanded = self.items[pos].expanded;
-                        let _ = expanded;
                         self.items.insert(pos, new);
+                        let rev = self.next_rev();
+                        self.items[pos].rev = rev;
                         return;
                     }
                 }
                 self.items.push(new);
+                let rev = self.next_rev();
+                if let Some(it) = self.items.last_mut() {
+                    it.rev = rev;
+                }
             }
             _ => {
                 if !new.id.is_empty()
@@ -945,6 +1147,10 @@ impl Model {
                     return;
                 }
                 self.items.push(new);
+                let rev = self.next_rev();
+                if let Some(it) = self.items.last_mut() {
+                    it.rev = rev;
+                }
             }
         }
     }
@@ -959,10 +1165,20 @@ impl Model {
                     self.turn_live = true;
                 }
                 self.streaming.push_str(&text);
-                if let Some(last) = self.items.last_mut().filter(|it| it.kind == "assistant") {
-                    last.content.push_str(&text);
+                if let Some(idx) = self.items.iter().rposition(|it| it.kind == "assistant") {
+                    if idx + 1 == self.items.len() {
+                        self.items[idx].content.push_str(&text);
+                        self.touch_item(idx);
+                    } else {
+                        self.push_item(Item {
+                            kind: "assistant".into(),
+                            role: "assistant".into(),
+                            content: text,
+                            ..Default::default()
+                        });
+                    }
                 } else {
-                    self.items.push(Item {
+                    self.push_item(Item {
                         kind: "assistant".into(),
                         role: "assistant".into(),
                         content: text,
@@ -979,8 +1195,10 @@ impl Model {
                 self.reasoning.push_str(&text);
                 if let Some(last) = self.items.last_mut().filter(|it| it.kind == "reasoning") {
                     last.content.push_str(&text);
+                    let idx = self.items.len() - 1;
+                    self.touch_item(idx);
                 } else {
-                    self.items.push(Item {
+                    self.push_item(Item {
                         kind: "reasoning".into(),
                         role: "assistant".into(),
                         content: text,
@@ -1023,8 +1241,9 @@ impl Model {
                     if !name.is_empty() {
                         it.tool_name = name;
                     }
+                    self.touch_item(pos);
                 } else {
-                    self.items.push(Item {
+                    self.push_item(Item {
                         kind: "tool".into(),
                         role: "tool".into(),
                         id,
@@ -1039,32 +1258,34 @@ impl Model {
             "tool_start" => {
                 let id = v.str_or("id", "");
                 let name = v.str_or("name", "");
-                if let Some(it) = self
+                if let Some(pos) = self
                     .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
+                    .iter()
+                    .rposition(|it| it.kind == "tool" && it.id == id && !id.is_empty())
                 {
+                    let it = &mut self.items[pos];
                     it.running = true;
                     if !name.is_empty() {
                         it.tool_name = name;
                     }
+                    self.touch_item(pos);
                 }
             }
             "tool_output" => {
                 let id = v.str_or("id", "");
                 let output = v.str_or("output", "");
-                if let Some(it) = self
+                if let Some(pos) = self
                     .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| it.kind == "tool" && it.id == id && !id.is_empty())
+                    .iter()
+                    .rposition(|it| it.kind == "tool" && it.id == id && !id.is_empty())
                 {
+                    let it = &mut self.items[pos];
                     it.output = output.clone();
                     it.content = output;
                     it.exit = v.opt_int("exit_code");
                     it.truncated = v.opt_bool("truncated").unwrap_or(false);
                     it.running = false;
+                    self.touch_item(pos);
                 }
             }
             "message" => {
@@ -1119,13 +1340,9 @@ impl Model {
                     self.permission = None;
                 }
                 let outcome = v.str_or("outcome", &v.str_or("decision", ""));
-                if let Some(it) = self
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| it.kind == "permission")
-                {
-                    it.outcome = outcome;
+                if let Some(pos) = self.items.iter().rposition(|it| it.kind == "permission") {
+                    self.items[pos].outcome = outcome;
+                    self.touch_item(pos);
                 }
             }
             "question" => {
@@ -1207,20 +1424,23 @@ impl Model {
                 };
                 let ms = v.opt_int("ms").unwrap_or(0);
                 let rate = v.opt_float("tok_per_s").unwrap_or(0.0);
-                if let Some(it) = self
+                if let Some(pos) = self
                     .items
-                    .iter_mut()
+                    .iter()
                     .rev()
-                    .take_while(|it| it.kind != "user")
-                    .find(|it| it.kind == "assistant")
+                    .enumerate()
+                    .take_while(|(_, it)| it.kind != "user")
+                    .find(|(_, it)| it.kind == "assistant")
+                    .map(|(back, _)| self.items.len() - 1 - back)
                 {
-                    it.footer = Some(TurnFooter {
+                    self.items[pos].footer = Some(TurnFooter {
                         mode: mode_lc.clone(),
                         model,
                         ms,
                         tok_per_s: rate,
                         at: "now".into(),
                     });
+                    self.touch_item(pos);
                 }
                 self.streaming.clear();
                 self.reasoning.clear();
@@ -1247,7 +1467,7 @@ impl Model {
                 if !summary.is_empty() {
                     label = format!("{} · {}", label, summary);
                 }
-                self.items.push(Item {
+                self.push_item(Item {
                     kind: "compaction".into(),
                     role: "system".into(),
                     content: label,
@@ -1261,6 +1481,10 @@ impl Model {
                     v.str_or("text", "")
                 };
                 append_status(&mut self.items, &text, "");
+                let rev = self.next_rev();
+                if let Some(last) = self.items.last_mut() {
+                    last.rev = rev;
+                }
             }
             "error" => {
                 self.notice = Some(v.str_or("message", ""));
@@ -1271,6 +1495,7 @@ impl Model {
     }
 
     pub fn insert(&mut self, text: &str) {
+        self.input_follow.set(true);
         self.delete_input_selection();
         let byte_pos = self.byte_pos();
         self.input.insert_str(byte_pos, text);
@@ -1291,6 +1516,8 @@ impl Model {
     pub fn clear_input(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        self.input_scroll.set(0);
+        self.input_follow.set(true);
         self.hist_idx = -1;
         self.clear_input_selection();
         self.slash_index = 0;
@@ -1338,6 +1565,7 @@ impl Model {
         let end: usize = chars[..hi].iter().map(|c| c.len_utf8()).sum();
         self.input.replace_range(start..end, "");
         self.cursor = lo;
+        self.input_follow.set(true);
         self.clear_input_selection();
         self.hist_idx = -1;
         true
@@ -1371,6 +1599,8 @@ impl Model {
             self.input = self.history[self.hist_idx as usize].clone();
             self.cursor = self.input.chars().count();
         }
+        self.input_scroll.set(0);
+        self.input_follow.set(true);
         self.clear_input_selection();
         self.slash_index = 0;
         self.mention_index = 0;
@@ -1461,6 +1691,7 @@ impl Model {
     }
 
     pub fn backspace(&mut self) {
+        self.input_follow.set(true);
         if self.delete_input_selection() {
             self.prune_removed_attachments();
             return;
@@ -1487,6 +1718,7 @@ impl Model {
     }
 
     pub fn delete(&mut self) {
+        self.input_follow.set(true);
         if self.delete_input_selection() {
             self.prune_removed_attachments();
             return;
@@ -1509,6 +1741,7 @@ impl Model {
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
+        self.input_follow.set(true);
         if delta.abs() == 1 {
             self.cursor = attach::step_over_attach(&self.input, self.cursor, delta);
             return;
@@ -1519,6 +1752,7 @@ impl Model {
     }
 
     pub fn delete_word_back(&mut self) {
+        self.input_follow.set(true);
         let chars: Vec<char> = self.input.chars().collect();
         let mut i = self.cursor;
         while i > 0 && chars[i - 1].is_whitespace() {

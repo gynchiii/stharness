@@ -4,6 +4,27 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.18 - 2026-12-29
+
+- Composer mouse wheel now scrolls the input when the pointer is over it and
+  its text overflows the viewport, leaving the transcript scroll alone; typing
+  or moving the cursor resumes following it.
+- Empty sessions stay in memory until the first message lands; sessions now
+  persist small metadata JSON beside an append-only entry JSONL journal with
+  one-time migration, incremental tail fetches and compaction control records.
+- Prompt changes now show as `Instructions updated: core/...` status rows in
+  live sessions: `AGENTS.md` (global and project), `config.json`, `memory.md`,
+  `mcp.json` and the date are watched, and external edits to the JSON config
+  files reload into memory.
+- Selection copy strips the rendered card rails and inner gutters so pasted
+  text contains only the message content.
+- Performance: revision-stamped transcript cache entries, background
+  `/api/state` polling in the TUI, non-blocking single-flight model probes,
+  incremental `since_seq` session refresh and fewer whole-session clones.
+- Raised the default `command_timeout_s` from 120 to 600.
+
+See [`docs/releases/v0.6.18.md`](docs/releases/v0.6.18.md) for the release notes.
+
 ## v0.6.17 - 2026-12-24
 
 - Added a per-item `TranscriptCache` in the TUI (`src/tui/view.rs`,

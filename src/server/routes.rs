@@ -215,7 +215,13 @@ impl Server {
                 Ok(())
             }
             ("GET", ["api", "sessions", id]) => {
-                out.json(200, &json::write_compact(&self.session_view(id)));
+                let since = req
+                    .query_param("since_seq")
+                    .and_then(|v| v.parse::<i64>().ok());
+                out.json(
+                    200,
+                    &json::write_compact(&self.session_view_since(id, since)),
+                );
                 Ok(())
             }
             ("PUT", ["api", "sessions", id]) => {
@@ -1003,8 +1009,24 @@ impl Server {
     }
 
     pub fn session_view(&self, id: &str) -> Value {
-        let sess = self.engine.get(id).unwrap_or_default();
-        let live = self.engine.live_for(id).ok();
+        self.session_view_since(id, None)
+    }
+
+    pub fn session_view_since(&self, id: &str, since: Option<i64>) -> Value {
+        if let Ok(live) = self.engine.live_for(id) {
+            let sess = live.session.lock().unwrap();
+            return self.session_view_for(&sess, Some(&live), since);
+        }
+        let sess = store::Session::default();
+        self.session_view_for(&sess, None, since)
+    }
+
+    fn session_view_for(
+        &self,
+        sess: &store::Session,
+        live: Option<&std::sync::Arc<crate::agent::Live>>,
+        since: Option<i64>,
+    ) -> Value {
         let agent = self
             .cfg
             .config()
@@ -1013,15 +1035,10 @@ impl Server {
             .unwrap_or_default();
         let (nctx, source) = agent.window(sess.n_ctx, &sess.n_ctx_source);
         let fill = live
-            .as_ref()
             .map(|l| l.state.lock().unwrap().fill)
-            .unwrap_or_else(|| crate::agent::engine::compute_fill(&sess));
-        let state = live
-            .as_ref()
-            .map(|l| l.status())
-            .unwrap_or_else(|| "idle".into());
+            .unwrap_or_else(|| crate::agent::engine::compute_fill(sess));
+        let state = live.map(|l| l.status()).unwrap_or_else(|| "idle".into());
         let steers: Vec<Value> = live
-            .as_ref()
             .map(|l| {
                 l.state
                     .lock()
@@ -1100,7 +1117,7 @@ impl Server {
             ("compactions", Value::Int(sess.compactions)),
             (
                 "compactable",
-                Value::Bool(!live.as_ref().map(|l| l.busy()).unwrap_or(false)),
+                Value::Bool(!live.map(|l| l.busy()).unwrap_or(false)),
             ),
             ("pending", Value::Arr(pending)),
             (
@@ -1108,6 +1125,7 @@ impl Server {
                 Value::Arr(
                     sess.entries
                         .iter()
+                        .filter(|e| since.map(|n| e.seq > n).unwrap_or(true))
                         .map(|e| {
                             let mut v = e.to_json();
                             if let Value::Obj(ref mut f) = v {
@@ -1141,6 +1159,9 @@ impl Server {
                     ),
                 ]),
             ));
+        }
+        if since.is_some() {
+            fields.push(("partial", Value::Bool(true)));
         }
         obj(fields)
     }

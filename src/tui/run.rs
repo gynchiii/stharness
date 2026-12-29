@@ -128,6 +128,7 @@ pub fn run(opt: Options) -> Result<(), String> {
     spawn_key_reader(key_tx);
 
     const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+    let state_inflight = Arc::new(AtomicBool::new(false));
     let mut dirty = true;
     let mut immediate_dirty = true;
     let mut last_draw = Instant::now();
@@ -193,16 +194,27 @@ pub fn run(opt: Options) -> Result<(), String> {
         // their SSE frames. Only these rare events need a canonical snapshot;
         // refetching on every frame used to wipe streaming thoughts mid-turn.
         let mut refresh_session = false;
+        let mut full_refresh = false;
         while let Ok(ev) = bg_rx.try_recv() {
-            m.apply_event(&ev);
+            if ev.str_or("type", "") == "_state" {
+                if let Some(v) = ev.get("value") {
+                    m.apply_state(v.clone());
+                }
+            } else {
+                m.apply_event(&ev);
+            }
             dirty = true;
         }
         while let Ok(ev) = evt_rx.try_recv() {
             m.apply_event(&ev);
             match ev.str_or("type", "").as_str() {
-                "done" | "compacted" | "mode" | "plan_draft" | "plan" | "todos" | "title"
-                | "resync" => {
+                "done" | "compacted" | "mode" | "plan_draft" | "plan" | "todos" | "title" => {
                     refresh_session = true;
+                    immediate_dirty = true;
+                }
+                "resync" => {
+                    refresh_session = true;
+                    full_refresh = true;
                     immediate_dirty = true;
                 }
                 "permission" | "question" | "error" | "stopped" => {
@@ -214,8 +226,23 @@ pub fn run(opt: Options) -> Result<(), String> {
         }
         if refresh_session {
             if !m.session_id.is_empty() {
-                if let Ok(doc) = c.session(&m.session_id) {
-                    m.apply_session(doc);
+                if full_refresh || m.session.is_none() {
+                    if let Ok(doc) = c.session(&m.session_id) {
+                        m.apply_session(doc);
+                    }
+                } else {
+                    let since = m.last_entry_seq();
+                    match c.session_since(&m.session_id, since) {
+                        Ok(doc) if doc.get("partial").and_then(|x| x.bool()).unwrap_or(false) => {
+                            m.apply_session_tail(doc);
+                        }
+                        Ok(doc) => m.apply_session(doc),
+                        Err(_) => {
+                            if let Ok(doc) = c.session(&m.session_id) {
+                                m.apply_session(doc);
+                            }
+                        }
+                    }
                 }
             }
             dirty = true;
@@ -223,7 +250,19 @@ pub fn run(opt: Options) -> Result<(), String> {
         }
         if last_telemetry.elapsed() > Duration::from_secs(3) {
             last_telemetry = Instant::now();
-            refresh_state(&c, &mut m);
+            if !state_inflight.swap(true, Ordering::Relaxed) {
+                let client = c.clone();
+                let flag = state_inflight.clone();
+                let tx = m.bg_tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(v) = client.state() {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(obj(vec![("type", s("_state")), ("value", v)]));
+                        }
+                    }
+                    flag.store(false, Ordering::Relaxed);
+                });
+            }
             if matches!(m.overlay, Overlay::Mcp { .. }) {
                 refresh_mcp(&c, &mut m);
                 dirty = true;
@@ -428,6 +467,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                     let cmd = cmds[idx].0;
                     m.input = cmd.to_string();
                     m.cursor = cmd.chars().count();
+                    m.input_follow.set(true);
                     if send_input(c, m) {
                         *quit = true;
                     }
@@ -443,6 +483,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                 let idx = m.slash_index.min(cmds.len().saturating_sub(1));
                 m.input = cmds[idx].0.to_string();
                 m.cursor = m.input.chars().count();
+                m.input_follow.set(true);
                 m.slash_index = 0;
             } else if let Some(hits) = view::mention_active(m) {
                 let idx = m.mention_index.min(hits.len().saturating_sub(1));
@@ -451,6 +492,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
                     let (out, cur) = mentions::apply_mention(&m.input, start, end, &path, true);
                     m.input = out;
                     m.cursor = cur;
+                    m.input_follow.set(true);
                     m.mention_index = 0;
                 }
             }
@@ -564,6 +606,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             m.hist_idx = -1;
             if let Some((lo, _)) = m.input_sel() {
                 m.cursor = lo;
+                m.input_follow.set(true);
                 m.clear_input_selection();
             } else {
                 m.move_cursor(-1);
@@ -573,6 +616,7 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             m.hist_idx = -1;
             if let Some((_, hi)) = m.input_sel() {
                 m.cursor = hi;
+                m.input_follow.set(true);
                 m.clear_input_selection();
             } else {
                 m.move_cursor(1);
@@ -580,15 +624,21 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         }
         "home" => {
             m.cursor = 0;
+            m.input_follow.set(true);
             m.hist_idx = -1;
         }
         "end" => {
             m.cursor = m.input.chars().count();
+            m.input_follow.set(true);
             m.hist_idx = -1;
         }
         "wheel" => {
             let delta = if k.button == 64 { 2 } else { -2 };
-            scroll_by(m, delta);
+            if poll_y_in_composer(m, k.y) {
+                scroll_input_by(m, -delta);
+            } else {
+                scroll_by(m, delta);
+            }
         }
         "mouse" => handle_mouse(c, m, &k),
         "ctrl-v" | "empty-paste" => {
@@ -682,6 +732,7 @@ pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
         _ => return None,
     }
     item.expanded = !item.expanded;
+    m.touch_item(idx as usize);
     Some(idx as usize)
 }
 
@@ -860,6 +911,8 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
     }
     m.input.clear();
     m.cursor = 0;
+    m.input_scroll.set(0);
+    m.input_follow.set(true);
     m.clear_input_selection();
     m.slash_index = 0;
     m.mention_index = 0;
@@ -2132,9 +2185,13 @@ fn process_keys(c: &Client, m: &mut Model, batch: &[Key], quit: &mut bool) -> bo
     let mut i = 0usize;
     while i < batch.len() {
         if is_wheel(&batch[i]) && matches!(m.overlay, Overlay::None) {
+            let in_input = poll_y_in_composer(m, batch[i].y);
             let mut delta = 0i32;
             let mut ticks = 0i32;
-            while i < batch.len() && is_wheel(&batch[i]) {
+            while i < batch.len()
+                && is_wheel(&batch[i])
+                && poll_y_in_composer(m, batch[i].y) == in_input
+            {
                 delta += wheel_step(&batch[i]);
                 ticks += 1;
                 i += 1;
@@ -2144,10 +2201,16 @@ fn process_keys(c: &Client, m: &mut Model, batch: &[Key], quit: &mut bool) -> bo
             }
             let step = if ticks == 1 { delta * 2 } else { delta };
             let step = step.clamp(-10, 10);
-            let before = m.scroll;
-            scroll_by(m, step);
-            if m.scroll != before {
-                changed = true;
+            if in_input {
+                if scroll_input_by(m, -step) {
+                    changed = true;
+                }
+            } else {
+                let before = m.scroll;
+                scroll_by(m, step);
+                if m.scroll != before {
+                    changed = true;
+                }
             }
             continue;
         }
@@ -2191,16 +2254,34 @@ fn input_layout(m: &Model) -> (Vec<view::InputLine>, usize, usize, usize, usize,
     let inner = view::composer_inner(m);
     let layout = view::layout_input(&m.input, inner);
     let (row, col) = view::cursor_in_layout(&layout, m.cursor);
-    let max_vis = (m.height.max(10) / 3).clamp(4, 14);
-    let vis = layout.len().min(max_vis);
-    let max_scroll = layout.len().saturating_sub(vis);
-    let mut sc = 0usize;
-    if row >= vis {
-        sc = row + 1 - vis;
-    }
-    sc = sc.min(max_scroll);
+    let max_vis = view::composer_max_vis(m.height.max(10));
+    let (sc, vis) = view::settle_input_scroll(m, layout.len(), row, max_vis);
     let left = view::composer_left(m);
     (layout, left, sc, vis, row, col)
+}
+
+/// True when the wheel event at terminal row y should scroll the composer:
+/// the pointer sits inside the input box and its text overflows the viewport.
+fn poll_y_in_composer(m: &Model, y: usize) -> bool {
+    if m.box_rows == 0 || y < m.box_top || y >= m.box_top + m.box_rows {
+        return false;
+    }
+    if m.input.is_empty() {
+        return false;
+    }
+    let inner = view::composer_inner(m);
+    let layout = view::layout_input(&m.input, inner);
+    let max_vis = view::composer_max_vis(m.height.max(10));
+    layout.len() > max_vis
+}
+
+fn scroll_input_by(m: &mut Model, delta: i32) -> bool {
+    let (layout, _, sc, vis, _, _) = input_layout(m);
+    let max_scroll = layout.len().saturating_sub(vis) as i32;
+    let next = (sc as i32 + delta).clamp(0, max_scroll.max(0)) as usize;
+    m.input_follow.set(false);
+    m.input_scroll.set(next);
+    next != sc
 }
 
 fn input_cursor_row(m: &Model) -> usize {
@@ -2220,6 +2301,7 @@ fn input_move_vertical(m: &mut Model, dir: i32) -> InputMove {
     if dir < 0 {
         if row > 0 {
             m.cursor = view::rune_at_layout(&layout, row - 1, col);
+            m.input_follow.set(true);
             m.clear_input_selection();
             return InputMove::Moved;
         }
@@ -2227,6 +2309,7 @@ fn input_move_vertical(m: &mut Model, dir: i32) -> InputMove {
     } else {
         if row + 1 < layout.len() {
             m.cursor = view::rune_at_layout(&layout, row + 1, col);
+            m.input_follow.set(true);
             m.clear_input_selection();
             return InputMove::Moved;
         }
@@ -2255,6 +2338,7 @@ fn extend_input_horizontal(m: &mut Model, dir: isize) {
         m.sel_anchor = Some(m.cursor);
     }
     m.cursor = ((m.cursor as isize) + dir).clamp(0, n) as usize;
+    m.input_follow.set(true);
     if Some(m.cursor) == m.sel_anchor {
         m.sel_anchor = None;
     }
@@ -2271,8 +2355,10 @@ fn extend_input_vertical(m: &mut Model, dir: i32) -> bool {
     let (layout, _, _, _, row, col) = input_layout(m);
     if dir < 0 && row > 0 {
         m.cursor = view::rune_at_layout(&layout, row - 1, col);
+        m.input_follow.set(true);
     } else if dir > 0 && row + 1 < layout.len() {
         m.cursor = view::rune_at_layout(&layout, row + 1, col);
+        m.input_follow.set(true);
     }
     if Some(m.cursor) == m.sel_anchor {
         m.sel_anchor = None;
@@ -2300,6 +2386,7 @@ fn move_word(m: &mut Model, dir: isize) {
         }
     }
     m.cursor = pos;
+    m.input_follow.set(true);
     m.clear_input_selection();
     m.hist_idx = -1;
 }
@@ -2386,6 +2473,7 @@ fn handle_mouse(_c: &Client, m: &mut Model, k: &Key) {
     if btn == 32 {
         if m.input_selecting && !m.input.is_empty() {
             m.cursor = composer_rune_at(m, k.x, k.y);
+            m.input_follow.set(true);
         } else if m.chat_selecting {
             if let Some((row, col)) = chat_coords(m, k.x, k.y) {
                 m.chat_head = Some((row, col));
@@ -2408,6 +2496,7 @@ fn handle_mouse(_c: &Client, m: &mut Model, k: &Key) {
                 let _ = sc;
                 let pos = composer_rune_at(m, k.x, k.y);
                 m.cursor = pos;
+                m.input_follow.set(true);
                 m.sel_anchor = Some(pos);
                 m.input_selecting = true;
                 m.hist_idx = -1;
@@ -2979,6 +3068,36 @@ mod tests {
         b.load_draft();
         assert_eq!(b.attachments.len(), 0, "missing local file is dropped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wheel_over_composer_scrolls_composer_not_transcript() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 32, "0.6.17", "");
+        m.input = (0..20)
+            .map(|i| format!("line {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        m.cursor = m.input.chars().count();
+        sync_view(&mut m);
+        m.total_rows = 100;
+        m.view_rows = 10;
+        let input_bottom = m.input_scroll.get();
+        assert!(input_bottom > 0, "composer should start scrolled to cursor");
+        let mut inside = wheel(64);
+        inside.x = 20;
+        inside.y = m.box_top + 1;
+        let mut quit = false;
+        assert!(process_keys(&c, &mut m, &[inside.clone()], &mut quit));
+        assert!(m.input_scroll.get() < input_bottom);
+        assert_eq!(m.scroll, 0, "wheel over composer touched transcript");
+        let mut outside = wheel(64);
+        outside.x = 20;
+        outside.y = 2;
+        let before_input = m.input_scroll.get();
+        assert!(process_keys(&c, &mut m, &[outside], &mut quit));
+        assert_eq!(m.scroll, 2);
+        assert_eq!(m.input_scroll.get(), before_input);
     }
 
     #[test]

@@ -362,10 +362,112 @@ impl Engine {
             updated: now,
             ..Default::default()
         };
-        self.sessions.save(&sess)?;
+        // A new session is kept only in memory until its first message lands;
+        // empty sessions are not written to disk.
         let live = Arc::new(Live::new(sess.clone()));
         self.live.lock().unwrap().insert(sess.id.clone(), live);
         Ok(sess)
+    }
+
+    fn prompt_signatures(&self, project: &str) -> Vec<(String, String)> {
+        let paths = self.cfg.paths();
+        let read = |p: &std::path::Path| std::fs::read(p).unwrap_or_default();
+        let global = read(&paths.home.join("AGENTS.md"));
+        let project_rules = if project.is_empty() {
+            Vec::new()
+        } else {
+            read(&std::path::Path::new(project).join("AGENTS.md"))
+        };
+        let memory = self.cfg.memory().unwrap_or_default().join("\n");
+        let config = read(&paths.config);
+        let mcp = read(&paths.mcp);
+        vec![
+            ("core/date".to_string(), today()),
+            ("core/instructions".to_string(), sig_bytes(&global)),
+            ("core/config".to_string(), sig_bytes(&config)),
+            ("core/memory".to_string(), sig_bytes(memory.as_bytes())),
+            ("core/mcp".to_string(), sig_bytes(&mcp)),
+            (
+                "project/instructions".to_string(),
+                sig_bytes(&project_rules),
+            ),
+        ]
+    }
+
+    /// Records prompt-component signatures for a session and appends a visible
+    /// notice whenever instructions, config, memory or the date change.
+    pub fn check_instruction_changes(&self, id: &str) -> bool {
+        let _ = self.cfg.reload_if_changed();
+        let Ok(live) = self.live_for(id) else {
+            return false;
+        };
+        let (project, prev) = {
+            let sess = live.session.lock().unwrap();
+            (sess.project.clone(), sess.prompt_state.clone())
+        };
+        let cur = self.prompt_signatures(&project);
+        let first = prev.is_empty();
+        let changed: Vec<String> = if first {
+            Vec::new()
+        } else {
+            cur.iter()
+                .filter(|(k, v)| {
+                    prev.iter()
+                        .find(|(pk, _)| pk == k)
+                        .map(|(_, pv)| pv != v)
+                        .unwrap_or(true)
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let text = if changed.is_empty() {
+            String::new()
+        } else {
+            format!("Instructions updated: {}", changed.join(", "))
+        };
+        let appended;
+        {
+            let mut sess = live.session.lock().unwrap();
+            if sess.prompt_state == cur {
+                return false;
+            }
+            appended = !changed.is_empty();
+            if appended {
+                let seq = next_seq(&sess);
+                sess.entries.push(Entry {
+                    seq,
+                    kind: "status".into(),
+                    role: "system".into(),
+                    content: text.clone(),
+                    in_context: false,
+                    visible: true,
+                    at: store::now_rfc3339(),
+                    ..Default::default()
+                });
+            }
+            sess.prompt_state = cur;
+        }
+        let _ = self.save(&live);
+        if appended {
+            self.publish(
+                id,
+                json::obj(vec![
+                    ("type", json::s("status_entry")),
+                    ("content", json::s(&text)),
+                ]),
+            );
+        }
+        appended
+    }
+
+    /// Polls instruction files once for every live session; the daemon calls
+    /// this on a short timer so edits show up while the session is idle.
+    pub fn watch_instructions_once(&self) {
+        let _ = self.cfg.reload_if_changed();
+        let ids: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.check_instruction_changes(&id);
+        }
     }
 
     pub fn get(&self, id: &str) -> CrateResult<Session> {
@@ -417,32 +519,39 @@ impl Engine {
     }
 
     fn save(&self, live: &Live) -> CrateResult<()> {
-        let sess = live.session.lock().unwrap().clone();
+        let sess = live.session.lock().unwrap();
         self.sessions.save(&sess)
     }
 
     pub fn send(&self, id: &str, text: &str, files: &[String]) -> CrateResult<Sent> {
+        self.check_instruction_changes(id);
         let live = self.live_for(id)?;
         if live.busy() {
             let steer_id = live.add_steer(text);
             let _ = steer_id;
             let attachments = self.read_attachments(files);
-            let mut sess = live.session.lock().unwrap().clone();
-            let __seq = next_seq(&sess);
-            let mut __entry = Entry {
-                kind: "queued".into(),
-                role: "user".into(),
-                content: text.to_string(),
-                attachments,
-                in_context: false,
-                visible: true,
-                at: store::now_rfc3339(),
-                ..Default::default()
+            let (__entry, __seq) = {
+                let mut sess = live.session.lock().unwrap();
+                let seq = next_seq(&sess);
+                let entry = Entry {
+                    kind: "queued".into(),
+                    role: "user".into(),
+                    content: text.to_string(),
+                    attachments,
+                    in_context: false,
+                    visible: true,
+                    at: store::now_rfc3339(),
+                    ..Default::default()
+                };
+                let mut entry = entry;
+                entry.seq = seq;
+                sess.entries.push(entry.clone());
+                (entry, seq)
             };
-            __entry.seq = __seq;
-            sess.entries.push(__entry.clone());
-            *live.session.lock().unwrap() = sess.clone();
-            self.sessions.save(&sess)?;
+            {
+                let sess = live.session.lock().unwrap();
+                self.sessions.save(&sess)?;
+            }
             self.publish(id, event::message_event(&__entry));
             self.publish(
                 id,
@@ -874,10 +983,16 @@ impl Engine {
                 }
             }
 
-            let (sess_snap, messages) = {
+            let (sess_project, sess_effort, sess_routine, sess_caps, messages) = {
                 let sess = live.session.lock().unwrap();
                 let msgs = self.build_messages(&sess, &cfg, &agent, &tool_names);
-                (sess.clone(), msgs)
+                (
+                    sess.project.clone(),
+                    sess.effort.clone(),
+                    sess.routine_mode.clone(),
+                    sess.caps.clone(),
+                    msgs,
+                )
             };
 
             self.set_state(live, id, STATE_STREAMING, true);
@@ -886,10 +1001,10 @@ impl Engine {
                 model: agent.model.clone(),
                 messages,
                 tools: tool_defs.clone(),
-                effort: if sess_snap.effort.is_empty() {
+                effort: if sess_effort.is_empty() {
                     agent.effort.clone()
                 } else {
-                    sess_snap.effort.clone()
+                    sess_effort.clone()
                 },
                 preserve_reasoning: agent.preserve_reasoning,
                 temperature: agent.temperature,
@@ -897,7 +1012,7 @@ impl Engine {
                 seed: agent.seed,
                 top_k: agent.top_k,
                 repeat_penalty: agent.repeat_penalty,
-                caps: sess_snap.caps.clone(),
+                caps: sess_caps.clone(),
                 max_tokens: agent.max_tokens.unwrap_or(0),
                 session: id.to_string(),
                 request_id: format!("req-{}", now_ms()),
@@ -1087,7 +1202,7 @@ impl Engine {
                 self.set_state(live, id, STATE_DECIDING, true);
                 last_status = STATE_DECIDING.to_string();
                 let args = json::parse(&call.args).unwrap_or(Value::Null);
-                let project = sess_snap.project.clone();
+                let project = sess_project.clone();
                 let mut outcome_text = String::new();
                 let mut exit_code: Option<i64> = None;
                 let mut truncated = false;
@@ -1124,10 +1239,10 @@ impl Engine {
                     });
                 } else {
                     // Permission policy.
-                    let mode_eff = if sess_snap.routine_mode.is_empty() {
+                    let mode_eff = if sess_routine.is_empty() {
                         cfg.mode.clone()
                     } else {
-                        sess_snap.routine_mode.clone()
+                        sess_routine.clone()
                     };
                     let cmd = args.str_or("command", "");
                     let path_arg = args.str_or("path", "");
@@ -1349,10 +1464,11 @@ impl Engine {
         let fill = compute_fill(&sess);
         e.at = String::new();
         self.publish(id, event::message_event(&e));
-        let snapshot = sess.clone();
         drop(sess);
         live.state.lock().unwrap().fill = fill;
-        let _ = self.sessions.save_no_sync(&snapshot);
+        let snap = live.session.lock().unwrap();
+        let _ = self.sessions.save_no_sync(&snap);
+        drop(snap);
     }
 
     fn permission_request(
@@ -1820,7 +1936,10 @@ impl Engine {
                 let task = args.str_or("task", "");
                 let wait = args.opt_bool("wait").unwrap_or(cfg.subagent_wait);
                 let cfg_full = self.cfg.config();
-                let caller = live.session.lock().unwrap().clone();
+                let (caller_project, caller_id) = {
+                    let caller = live.session.lock().unwrap();
+                    (caller.project.clone(), caller.id.clone())
+                };
                 let target_agent = cfg_full
                     .agents
                     .iter()
@@ -1837,9 +1956,9 @@ impl Engine {
                 }
                 let child = Session {
                     id: store::new_id(),
-                    project: caller.project.clone(),
+                    project: caller_project,
                     agent: ta.id.clone(),
-                    parent: caller.id.clone(),
+                    parent: caller_id,
                     model: ta.model.clone(),
                     mode: config::WORK_EXECUTE.into(),
                     toolset: config::TOOLSET_FULL.into(),
@@ -1870,12 +1989,15 @@ impl Engine {
                 if to.is_empty() {
                     return Err("send_message needs a to".into());
                 }
-                let sender = live.session.lock().unwrap().clone();
+                let (sender_agent, sender_id) = {
+                    let sender = live.session.lock().unwrap();
+                    (sender.agent.clone(), sender.id.clone())
+                };
                 let engine = self;
                 if self.live_for(&to).is_ok() {
                     let _ = engine.send(
                         &to,
-                        &prompts::message(&sender.agent, &sender.id, &text),
+                        &prompts::message(&sender_agent, &sender_id, &text),
                         &[],
                     );
                     Ok(format!("Sent to {}", to))
@@ -3102,6 +3224,15 @@ fn today() -> String {
         .unwrap_or_else(|| store::now_rfc3339().chars().take(10).collect())
 }
 
+fn sig_bytes(bytes: &[u8]) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
 /// Calendar day in the host timezone for one stored RFC3339 timestamp.
 fn local_day(at: &str) -> Option<String> {
     let secs = parse_at_epoch(at)?;
@@ -4106,6 +4237,68 @@ mod tests {
         let seen = bodies.lock().unwrap().clone();
         assert!(seen[2].contains(&prompts::todo_note("P01")));
         assert!(seen[4].contains(&prompts::todo_note("P02")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instruction_edit_appends_updated_notice_once() {
+        let root = std::env::temp_dir().join(format!("st-instr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let home_dir = root.join("home");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(&home_dir);
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            live.session.lock().unwrap().entries.push(Entry {
+                seq: 1,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "hi".into(),
+                in_context: true,
+                visible: true,
+                ..Default::default()
+            });
+        }
+        assert!(
+            !engine.check_instruction_changes(&sess.id),
+            "baseline check is silent"
+        );
+        std::fs::write(paths.home.join("AGENTS.md"), "Always answer short.\n").unwrap();
+        assert!(engine.check_instruction_changes(&sess.id));
+        let got = engine.get(&sess.id).unwrap();
+        let last = got.entries.last().unwrap();
+        assert_eq!(last.kind, "status");
+        assert!(
+            last.content
+                .contains("Instructions updated: core/instructions"),
+            "{}",
+            last.content
+        );
+        assert!(
+            !engine.check_instruction_changes(&sess.id),
+            "repeat check is silent"
+        );
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| {
+            e.str_or("type", "") == "status_entry"
+                && e.str_or("content", "").contains("core/instructions")
+        }));
+        let loaded = crate::store::open(&paths.sessions)
+            .unwrap()
+            .load(&sess.id)
+            .unwrap();
+        assert!(!loaded.prompt_state.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
