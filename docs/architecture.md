@@ -38,7 +38,7 @@ the URL file.
 | `search` | Exa and SearXNG providers |
 | `git` | git binary wrapper: status, diff hunks, log, show, branches, patch, actions |
 | `mcp` | JSON-RPC client, stdio and Streamable HTTP transports, lazy server manager |
-| `store` | session JSON files and attachment stores |
+| `store` | session metadata JSON, append-only entry journals and attachment stores |
 | `tools` | read, grep, write, edit, bash, web_search, web_fetch, MCP calls and schemas (plus find_files for the @ picker) |
 | `perms` | permission broker that decides and blocks |
 | `agent` | turn order, session states, tool loop, compaction and undo |
@@ -58,7 +58,7 @@ Stop sets a cancel flag; HTTP body reads poll it every 200 ms.
 ## 4. State directory
 
 Everything lives under `~/.stharness` (or `$STHARNESS_HOME`): `config.json`,
-`allowlist.json`, `mcp.json`, `memory.md`, `routines.json`, `sessions/`,
+`allowlist.json`, `mcp.json`, `memory.md`, `routines.json`, `sessions/` (one metadata `.json` and one entry `.jsonl` per session),
 `files/`, `uploads/`, `log/`, `themes/`, `tui-theme`, `token`, `url`,
 `update-check.json`. Nothing is written into a project folder.
 

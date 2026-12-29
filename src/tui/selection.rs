@@ -113,19 +113,32 @@ pub fn highlight_ansi_range(s: &str, lo: usize, hi: usize, th: &Theme) -> String
 
 pub fn strip_left_gutter(s: &str) -> String {
     let trimmed = s.trim_start_matches(' ');
-    for prefix in ["┃ ", "│ ", "╭─ ", "╰"] {
-        if trimmed.starts_with(prefix) {
-            if prefix == "╰" {
-                return String::new();
+    if trimmed.starts_with('╰') {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("╭─ ") {
+        return rest.to_string();
+    }
+    // Card rows carry one decorative rail glyph after the left margin and a
+    // three-space lead before the text; stripping it keeps pasted prose clean.
+    for rail in ["┃", "│", "▏", "▌", "◆", "❯", "┊", "▎"] {
+        if let Some(rest) = trimmed.strip_prefix(rail) {
+            let rest = rest
+                .strip_prefix("   ")
+                .unwrap_or_else(|| rest.trim_start_matches(' '));
+            for inner in ["  │ ", " │ ", "│ "] {
+                if let Some(after) = rest.strip_prefix(inner) {
+                    return after.to_string();
+                }
             }
-            return trimmed[prefix.len()..].to_string();
+            return rest.to_string();
         }
     }
-    if s.starts_with("    ") {
-        return s[4..].to_string();
+    if let Some(rest) = s.strip_prefix("    ") {
+        return rest.to_string();
     }
-    if s.starts_with("  ") {
-        return s[2..].to_string();
+    if let Some(rest) = s.strip_prefix("  ") {
+        return rest.to_string();
     }
     s.to_string()
 }
@@ -155,7 +168,7 @@ pub fn extract_chat_selection(plain_lines: &[String], sel: Option<ChatSel>) -> S
         };
         let mut seg: String = runes[lo..hi].iter().collect();
         seg = seg.trim_end_matches(' ').to_string();
-        if start != end && lo <= 5 {
+        if lo <= 5 {
             seg = strip_left_gutter(&seg);
         }
         out.push(seg);
@@ -326,6 +339,18 @@ mod tests {
         let sel = normalize_chat_sel(0, 0, 1, 11);
         let txt = extract_chat_selection(&plain, sel);
         assert_eq!(txt, "hello\nworld");
+    }
+
+    #[test]
+    fn chat_selection_strips_modern_rails_and_inner_gutter() {
+        let plain = vec![
+            "  ▏   first line".to_string(),
+            "  ❯   second line".to_string(),
+            "  ▌     │ output line".to_string(),
+        ];
+        let sel = normalize_chat_sel(0, 0, 2, 30);
+        let txt = extract_chat_selection(&plain, sel);
+        assert_eq!(txt, "first line\nsecond line\noutput line");
     }
 
     #[test]

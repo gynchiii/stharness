@@ -1,4 +1,5 @@
-//! Sessions persist one JSON file each at 0600, beside a sidecar folder.
+//! Sessions persist metadata in one JSON file at 0600 and entries in an
+//! append-only JSONL journal beside it, with a sidecar folder for attachments.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -426,6 +427,9 @@ pub struct Session {
     pub tools: Vec<String>,
     pub routine_mode: String,
     pub memory: Vec<String>,
+    /// Last prompt-component signatures seen for this session; changes show
+    /// an instructions-updated notice in the transcript.
+    pub prompt_state: Vec<(String, String)>,
     pub entries: Vec<Entry>,
     /// Runtime preparation state, read once per session from the model server.
     /// Not serialized: a restart reads the model again before its next turn.
@@ -436,6 +440,15 @@ pub struct Session {
 
 impl Session {
     pub fn to_json(&self) -> Value {
+        self.to_json_entries(true)
+    }
+
+    /// Metadata only: entries travel in the append-only journal beside the file.
+    pub fn to_meta_json(&self) -> Value {
+        self.to_json_entries(false)
+    }
+
+    fn to_json_entries(&self, with_entries: bool) -> Value {
         let mut f: Vec<(&str, Value)> = Vec::new();
         f.push(("id", s(&self.id)));
         f.push(("project", s(&self.project)));
@@ -512,10 +525,23 @@ impl Session {
                 Value::Arr(self.memory.iter().map(|m| s(m)).collect()),
             ));
         }
-        f.push((
-            "entries",
-            Value::Arr(self.entries.iter().map(|e| e.to_json()).collect()),
-        ));
+        if !self.prompt_state.is_empty() {
+            f.push((
+                "prompt_state",
+                Value::Obj(
+                    self.prompt_state
+                        .iter()
+                        .map(|(k, v)| (k.clone(), s(v)))
+                        .collect(),
+                ),
+            ));
+        }
+        if with_entries {
+            f.push((
+                "entries",
+                Value::Arr(self.entries.iter().map(|e| e.to_json()).collect()),
+            ));
+        }
         obj(f)
     }
 
@@ -558,6 +584,15 @@ impl Session {
             tools: json::str_list(v, "tools"),
             routine_mode: v.str_or("routine_mode", ""),
             memory: json::str_list(v, "memory"),
+            prompt_state: v
+                .get("prompt_state")
+                .and_then(|m| m.as_obj())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.str().map(|x| (k.clone(), x.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
             entries: v
                 .get("entries")
                 .and_then(|e| e.as_arr())
@@ -603,9 +638,144 @@ impl Summary {
     }
 }
 
+#[derive(Clone)]
+struct SavedState {
+    entries: usize,
+    seqs: Vec<i64>,
+    sigs: Vec<u64>,
+    compactions: i64,
+    legacy: bool,
+    journal_bytes: i64,
+}
+
 struct Index {
     index: HashMap<String, Summary>,
     locks: HashMap<String, std::sync::Arc<Mutex<()>>>,
+    saved: HashMap<String, SavedState>,
+}
+
+fn hash_bytes(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn hash_str(h: &mut u64, s: &str) {
+    hash_bytes(h, s.as_bytes());
+    *h ^= 0xff;
+    *h = h.wrapping_mul(0x100000001b3);
+}
+
+/// Cheap change detector for journal appends: covers metadata and lengths so
+/// unchanged large entries are never serialized again just to compare them.
+fn entry_sig(e: &Entry) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    hash_str(&mut h, &e.kind);
+    hash_str(&mut h, &e.role);
+    h ^= e.content.len() as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= e.reasoning.len() as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    hash_str(&mut h, &e.tool_call_id);
+    hash_str(&mut h, &e.tool_name);
+    h ^= e.tool_calls.len() as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    for c in &e.tool_calls {
+        hash_str(&mut h, &c.id);
+        hash_str(&mut h, &c.name);
+        h ^= c.args.len() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if let Some(c) = e.exit_code {
+        hash_str(&mut h, &format!("x{}", c));
+    }
+    hash_str(&mut h, &e.todo_note);
+    h ^= u64::from(e.truncated)
+        | (u64::from(e.edited) << 1)
+        | (u64::from(e.in_context) << 2)
+        | (u64::from(e.visible) << 3);
+    h = h.wrapping_mul(0x100000001b3);
+    hash_str(&mut h, &e.from);
+    hash_str(&mut h, &e.from_session);
+    hash_str(&mut h, &e.at);
+    hash_str(&mut h, &format!("{:?}", e.usage));
+    hash_str(&mut h, &format!("{:?}", e.permission));
+    h ^= e.attachments.len() as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    for a in &e.attachments {
+        hash_str(&mut h, &a.path);
+        hash_str(&mut h, &a.kind);
+        h ^= a.bytes as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= e.meta.len() as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    for (k, v) in &e.meta {
+        hash_str(&mut h, k);
+        if let Value::Obj(fields) = v {
+            h ^= fields.len() as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            for (fk, fv) in fields {
+                hash_str(&mut h, fk);
+                match fv {
+                    Value::Int(n) => {
+                        h ^= *n as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    Value::Str(s) => hash_str(&mut h, s),
+                    _ => hash_str(&mut h, &json::write_compact(fv)),
+                }
+            }
+        } else {
+            hash_str(&mut h, &json::write_compact(v));
+        }
+    }
+    h
+}
+
+fn replay_journal(path: &std::path::Path, entries: &mut Vec<Entry>) -> CrateResult<()> {
+    use std::io::BufRead;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Read {}: {}", path.display(), e).into()),
+    };
+    let mut by_seq: HashMap<i64, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.seq, i))
+        .collect();
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = json::parse(&line) else {
+            // A torn tail line from a crash is ignored; the entries before it
+            // stay readable.
+            continue;
+        };
+        if let Some(ctl) = v.opt_str("__ctl") {
+            if ctl == "context" {
+                let keep = v.opt_int("keep_from");
+                for e in entries.iter_mut() {
+                    if keep.map(|k| e.seq < k).unwrap_or(true) {
+                        e.in_context = false;
+                    }
+                }
+            }
+            continue;
+        }
+        let entry = Entry::from_json(&v);
+        if let Some(&idx) = by_seq.get(&entry.seq) {
+            entries[idx] = entry;
+        } else {
+            by_seq.insert(entry.seq, entries.len());
+            entries.push(entry);
+        }
+    }
+    Ok(())
 }
 
 pub struct Sessions {
@@ -667,6 +837,7 @@ fn now_nanos() -> u64 {
 
 pub fn open(dir: &std::path::Path) -> CrateResult<Sessions> {
     let mut index = HashMap::new();
+    let mut saved = HashMap::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -680,12 +851,37 @@ pub fn open(dir: &std::path::Path) -> CrateResult<Sessions> {
                 eprintln!("Skipping corrupt session file {}", e.path().display());
                 continue;
             };
-            let sess = Session::from_json(&v);
-            let size = e.metadata().map(|m| m.len() as i64).unwrap_or(0);
-            let mut summary = summarise(&sess, size, &e.path());
+            let mut sess = Session::from_json(&v);
+            let meta_len = e.metadata().map(|m| m.len() as i64).unwrap_or(0);
+            let legacy = v
+                .get("entries")
+                .and_then(|x| x.as_arr())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let journal = dir.join(format!("{}.jsonl", id));
+            let journal_bytes = std::fs::metadata(&journal)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            if journal_bytes > 0 {
+                let _ = replay_journal(&journal, &mut sess.entries);
+            }
+            if sess.entries.is_empty() {
+                continue;
+            }
+            let size = meta_len + journal_bytes;
+            let mut summary = summarise(&sess, size, &e.path(), "");
             if summary.id.is_empty() {
                 summary.id = id.to_string();
             }
+            let state = SavedState {
+                entries: sess.entries.len(),
+                seqs: sess.entries.iter().map(|x| x.seq).collect(),
+                sigs: sess.entries.iter().map(entry_sig).collect(),
+                compactions: sess.compactions,
+                legacy,
+                journal_bytes,
+            };
+            saved.insert(summary.id.clone(), state);
             index.insert(summary.id.clone(), summary);
         }
     }
@@ -694,8 +890,30 @@ pub fn open(dir: &std::path::Path) -> CrateResult<Sessions> {
         inner: Mutex::new(Index {
             index,
             locks: HashMap::new(),
+            saved,
         }),
     })
+}
+
+fn append_lines(path: &std::path::Path, text: &str, sync: bool) -> CrateResult<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("Write {}: {}", path.display(), e))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("Write {}: {}", path.display(), e))?;
+    if sync {
+        f.sync_all()
+            .map_err(|e| format!("Sync {}: {}", path.display(), e))?;
+    }
+    Ok(())
 }
 
 impl Sessions {
@@ -705,6 +923,10 @@ impl Sessions {
 
     pub fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{}.json", id))
+    }
+
+    pub fn journal_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{}.jsonl", id))
     }
 
     pub fn files_dir(&self, id: &str) -> PathBuf {
@@ -760,7 +982,9 @@ impl Sessions {
         let path = self.path(id);
         let raw = std::fs::read_to_string(&path).map_err(|_| ERR_NOT_FOUND.to_string())?;
         let v = json::parse(&raw)?;
-        Ok(Session::from_json(&v))
+        let mut sess = Session::from_json(&v);
+        replay_journal(&self.journal_path(id), &mut sess.entries)?;
+        Ok(sess)
     }
 
     pub fn save(&self, sess: &Session) -> CrateResult<()> {
@@ -772,23 +996,123 @@ impl Sessions {
     }
 
     fn save_inner(&self, sess: &Session, sync: bool) -> CrateResult<()> {
+        if sess.entries.is_empty() {
+            return Ok(());
+        }
         let _lock = self.lock_for(&sess.id);
         let path = self.path(&sess.id);
-        let mut s = sess.clone();
-        if s.updated.is_empty() {
-            s.updated = now_rfc3339();
-        }
-        let text = json::write_indent(&s.to_json()) + "\n";
-        let res = if sync {
-            config::write_atomic(&path, text.as_bytes(), 0o600)
+        let journal = self.journal_path(&sess.id);
+        let updated_now = if sess.updated.is_empty() {
+            now_rfc3339()
         } else {
-            config::write_atomic_nosync(&path, text.as_bytes(), 0o600)
+            sess.updated.clone()
         };
-        res.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        let size = text.len() as i64;
-        let summary = summarise(&s, size, &path);
+        let mut meta = sess.to_meta_json();
+        if sess.updated.is_empty() {
+            if let Value::Obj(fields) = &mut meta {
+                if let Some(slot) = fields.iter_mut().find(|(k, _)| k == "updated") {
+                    slot.1 = s(&updated_now);
+                }
+            }
+        }
+        let meta_text = json::write_indent(&meta) + "\n";
+        let state = self.inner.lock().unwrap().saved.get(&sess.id).cloned();
+        let new_seqs: Vec<i64> = sess.entries.iter().map(|e| e.seq).collect();
+        let new_sigs: Vec<u64> = sess.entries.iter().map(entry_sig).collect();
+        let new_len = sess.entries.len();
+        let old_entries = state.as_ref().map(|x| x.entries).unwrap_or(0);
+        let old_sigs: &[u64] = state.as_ref().map(|x| x.sigs.as_slice()).unwrap_or(&[]);
+        let prefix_ok = old_entries <= new_len
+            && state
+                .as_ref()
+                .map(|x| x.seqs.as_slice() == &new_seqs[..old_entries])
+                .unwrap_or(false);
+        let legacy = state.as_ref().map(|x| x.legacy).unwrap_or(false);
+        let rewrite = legacy || !prefix_ok || old_entries == 0;
+        let mut rewritten_bytes = 0i64;
+        let mut appended_bytes = 0i64;
+        if rewrite {
+            let mut out = String::new();
+            for e in &sess.entries {
+                out.push_str(&json::write_compact(&e.to_json()));
+                out.push('\n');
+            }
+            if sync {
+                config::write_atomic(&journal, out.as_bytes(), 0o600)
+            } else {
+                config::write_atomic_nosync(&journal, out.as_bytes(), 0o600)
+            }
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            rewritten_bytes = out.len() as i64;
+        } else {
+            let mut out = String::new();
+            let compaction_changed =
+                sess.compactions != state.as_ref().map(|x| x.compactions).unwrap_or(0);
+            if compaction_changed {
+                let mut keep_from: Option<i64> = None;
+                for e in sess.entries.iter().rev() {
+                    if e.kind == "compaction" {
+                        keep_from = e
+                            .meta
+                            .iter()
+                            .find(|(k, _)| k == "tail")
+                            .and_then(|(_, v)| v.as_int());
+                        break;
+                    }
+                }
+                let ctl = obj(vec![
+                    ("__ctl", s("context")),
+                    (
+                        "keep_from",
+                        keep_from.map(Value::Int).unwrap_or(Value::Null),
+                    ),
+                ]);
+                out.push_str(&json::write_compact(&ctl));
+                out.push('\n');
+            } else {
+                for i in 0..old_entries {
+                    if new_sigs[i] != old_sigs[i] {
+                        out.push_str(&json::write_compact(&sess.entries[i].to_json()));
+                        out.push('\n');
+                    }
+                }
+            }
+            for e in &sess.entries[old_entries..] {
+                out.push_str(&json::write_compact(&e.to_json()));
+                out.push('\n');
+            }
+            if !out.is_empty() {
+                append_lines(&journal, &out, sync)?;
+                appended_bytes = out.len() as i64;
+            }
+        }
+        if sync {
+            config::write_atomic(&path, meta_text.as_bytes(), 0o600)
+        } else {
+            config::write_atomic_nosync(&path, meta_text.as_bytes(), 0o600)
+        }
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let old_journal = state.as_ref().map(|x| x.journal_bytes).unwrap_or(0);
+        let journal_bytes = if rewrite {
+            rewritten_bytes
+        } else {
+            old_journal + appended_bytes
+        };
+        let size = meta_text.len() as i64 + journal_bytes;
+        let summary = summarise(sess, size, &path, &updated_now);
         let mut held = self.inner.lock().unwrap();
-        held.index.insert(s.id.clone(), summary);
+        held.index.insert(sess.id.clone(), summary);
+        held.saved.insert(
+            sess.id.clone(),
+            SavedState {
+                entries: new_len,
+                seqs: new_seqs,
+                sigs: new_sigs,
+                compactions: sess.compactions,
+                legacy: false,
+                journal_bytes,
+            },
+        );
         Ok(())
     }
 
@@ -799,15 +1123,17 @@ impl Sessions {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ERR_NOT_FOUND.into()),
             Err(e) => return Err(format!("Delete {}: {}", self.path(id).display(), e).into()),
         }
+        let _ = std::fs::remove_file(self.journal_path(id));
         let _ = std::fs::remove_dir_all(self.files_dir(id));
         let mut held = self.inner.lock().unwrap();
         held.index.remove(id);
         held.locks.remove(id);
+        held.saved.remove(id);
         Ok(())
     }
 }
 
-fn summarise(sess: &Session, size: i64, path: &std::path::Path) -> Summary {
+fn summarise(sess: &Session, size: i64, path: &std::path::Path, updated_now: &str) -> Summary {
     let mut fill = 0i64;
     let mut messages = 0i64;
     for e in &sess.entries {
@@ -832,7 +1158,9 @@ fn summarise(sess: &Session, size: i64, path: &std::path::Path) -> Summary {
             }
         }
     }
-    let updated = if sess.updated.is_empty() {
+    let updated = if !updated_now.is_empty() {
+        updated_now.to_string()
+    } else if sess.updated.is_empty() {
         std::fs::metadata(path)
             .and_then(|m| m.modified())
             .ok()
@@ -939,6 +1267,105 @@ mod tests {
         assert_eq!(back.entries[0].usage.clone().unwrap().cached, Some(4));
         assert!(set2.has(&s.id));
         assert!(set2.list("/tmp/proj").len() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_splits_metadata_and_appends_changes() {
+        let dir = temp_dir("journal");
+        let set = open(&dir).unwrap();
+        let mut s = Session {
+            id: new_id(),
+            project: "/p".into(),
+            title: "T".into(),
+            ..Default::default()
+        };
+        s.entries.push(Entry {
+            seq: 1,
+            kind: "user".into(),
+            content: "hello".into(),
+            in_context: true,
+            visible: true,
+            ..Default::default()
+        });
+        set.save(&s).unwrap();
+        let meta = std::fs::read_to_string(set.path(&s.id)).unwrap();
+        assert!(!meta.contains("hello"), "entries stay out of metadata json");
+        let j1 = std::fs::read_to_string(set.journal_path(&s.id)).unwrap();
+        assert_eq!(j1.lines().count(), 1);
+        s.entries.push(Entry {
+            seq: 2,
+            kind: "assistant".into(),
+            content: "hi".into(),
+            in_context: true,
+            visible: true,
+            ..Default::default()
+        });
+        set.save(&s).unwrap();
+        let j2 = std::fs::read_to_string(set.journal_path(&s.id)).unwrap();
+        assert!(j2.starts_with(&j1), "append keeps earlier journal bytes");
+        assert_eq!(j2.lines().count(), 2);
+        s.entries[1].meta.push(("ms".into(), Value::Int(42)));
+        set.save(&s).unwrap();
+        let back = open(&dir).unwrap().load(&s.id).unwrap();
+        assert_eq!(back.entries.len(), 2);
+        assert_eq!(back.entries[1].meta.last().unwrap().0, "ms");
+        let empty = Session {
+            id: new_id(),
+            project: "/p".into(),
+            ..Default::default()
+        };
+        set.save(&empty).unwrap();
+        assert!(!set.path(&empty.id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_migrates_legacy_files_and_replays_compaction() {
+        let dir = temp_dir("legacy");
+        let id = new_id();
+        let legacy = Session {
+            id: id.clone(),
+            project: "/p".into(),
+            title: "T".into(),
+            entries: vec![Entry {
+                seq: 1,
+                kind: "user".into(),
+                content: "one".into(),
+                in_context: true,
+                visible: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join(format!("{}.json", id)),
+            json::write_indent(&legacy.to_json()),
+        )
+        .unwrap();
+        let set = open(&dir).unwrap();
+        let mut s = set.load(&id).unwrap();
+        assert_eq!(s.entries.len(), 1);
+        set.save(&s).unwrap();
+        let meta = std::fs::read_to_string(set.path(&id)).unwrap();
+        assert!(!meta.contains("\"entries\""));
+        s.compactions = 1;
+        s.entries[0].in_context = false;
+        s.entries.push(Entry {
+            seq: 2,
+            kind: "compaction".into(),
+            role: "user".into(),
+            content: "sum".into(),
+            in_context: true,
+            visible: true,
+            meta: vec![("tail".into(), Value::Int(9))],
+            ..Default::default()
+        });
+        set.save(&s).unwrap();
+        let back = open(&dir).unwrap().load(&id).unwrap();
+        assert_eq!(back.entries.len(), 2);
+        assert!(!back.entries[0].in_context);
+        assert_eq!(back.compactions, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

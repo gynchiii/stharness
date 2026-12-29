@@ -1114,6 +1114,35 @@ fn composer_title(m: &Model) -> String {
     border::border_label(&m.status).to_string()
 }
 
+/// How many wrapped input rows the composer shows at terminal height h.
+pub fn composer_max_vis(h: usize) -> usize {
+    (h / 3).clamp(4, 14)
+}
+
+/// Returns the composer scroll offset and visible row count. While following
+/// the cursor the offset tracks cursor_row; a wheel scroll clears follow and
+/// keeps the chosen viewport until the cursor moves again.
+pub fn settle_input_scroll(
+    m: &Model,
+    total: usize,
+    cursor_row: usize,
+    max_vis: usize,
+) -> (usize, usize) {
+    let vis = total.min(max_vis);
+    let max_scroll = total.saturating_sub(vis);
+    let mut sc = m.input_scroll.get().min(max_scroll);
+    if m.input_follow.get() && total > 0 {
+        if cursor_row < sc {
+            sc = cursor_row;
+        } else if cursor_row >= sc + vis {
+            sc = cursor_row + 1 - vis;
+        }
+        sc = sc.min(max_scroll);
+        m.input_scroll.set(sc);
+    }
+    (sc, vis)
+}
+
 fn composer_box(
     m: &Model,
     w: usize,
@@ -1127,7 +1156,7 @@ fn composer_box(
     let bg = &th.page;
     let inner = w.saturating_sub(2 * left + 3).max(1);
     let box_w = w.saturating_sub(2 * left).max(12);
-    let max_vis = (h / 3).clamp(4, 14);
+    let max_vis = composer_max_vis(h);
     let margin = " ".repeat(left);
 
     let (rows, line_starts, cursor_row0, cursor_col, total): (
@@ -1152,13 +1181,7 @@ fn composer_box(
         let layout = layout_input(&m.input, inner);
         let (r, c) = cursor_in_layout(&layout, m.cursor);
         let total = layout.len();
-        let vis = layout.len().min(max_vis);
-        let max_scroll = layout.len().saturating_sub(vis);
-        let mut sc = 0usize;
-        if r >= vis {
-            sc = r + 1 - vis;
-        }
-        sc = sc.min(max_scroll);
+        let (sc, vis) = settle_input_scroll(m, total, r, max_vis);
         let rows: Vec<String> = layout[sc..sc + vis]
             .iter()
             .map(|l| l.text.clone())
@@ -1706,55 +1729,24 @@ fn item_fingerprint(
     now: i64,
     prev_non_empty: bool,
 ) -> u64 {
+    // Item content is fingerprinted by its revision stamp instead of hashing
+    // the full text: a large transcript stays cheap to check every frame.
     let mut h = FastHasher::new();
-    h.write_u64(0x17E1);
+    h.write_u64(0x17E2);
+    h.write_u64(it.rev);
     h.write_u64(owner as u64);
     let is_card = matches!(it.kind.as_str(), "assistant" | "user" | "compaction");
     h.write_u64(u64::from(verb == "low" && is_card && prev_non_empty));
-    h.write_str(&it.kind);
-    h.write_str(&it.content);
-    h.write_str(&it.tool_name);
-    h.write_str(&it.args);
-    h.write_str(&it.output);
-    match it.exit {
-        Some(code) => {
-            h.write_u64(1);
-            h.write_u64(code as u64);
-        }
-        None => h.write_u64(0),
-    }
-    h.write_u64(
-        u64::from(it.truncated)
-            | (u64::from(it.running) << 1)
-            | (u64::from(it.steer) << 2)
-            | (u64::from(it.expanded) << 3),
-    );
     if it.running && matches!(it.kind.as_str(), "tool" | "proc") {
         h.write_u64((tick as usize % SPINNER.len()) as u64);
-    }
-    h.write_str(&it.outcome);
-    h.write_str(&it.agent);
-    h.write_u64(it.repeat as u64);
-    h.write_u64(it.attachments.len() as u64);
-    for att in &it.attachments {
-        h.write_str(&att.path);
-        h.write_str(&att.kind);
-        h.write_str(&att.refused);
+    } else {
+        h.write_u64(0);
     }
     if let Some(f) = &it.footer {
-        h.write_u64(1);
-        h.write_str(&f.mode);
-        h.write_str(&f.model);
-        h.write_u64(f.ms as u64);
-        h.write_u64(f.tok_per_s.to_bits());
         if !f.at.is_empty() {
             let age = fmt_relative_age(&f.at, now);
             h.write_str(&age);
-        } else {
-            h.write_u64(0);
         }
-    } else {
-        h.write_u64(0);
     }
     h.finish()
 }
@@ -4924,7 +4916,9 @@ mod tests {
         }
 
         // Appending a streaming delta to the last item only re-renders that item.
-        m.items.last_mut().unwrap().content.push_str(" more tokens");
+        let last_idx = m.items.len() - 1;
+        m.items[last_idx].content.push_str(" more tokens");
+        m.touch_item(last_idx);
         let warm = render_frame_meta(&m);
         {
             let c = m.transcript_cache.borrow();

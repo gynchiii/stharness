@@ -76,6 +76,14 @@ impl Client {
         self.request("GET", &format!("/api/sessions/{}", id), None)
     }
 
+    pub fn session_since(&self, id: &str, since_seq: i64) -> std::result::Result<Value, String> {
+        self.request(
+            "GET",
+            &format!("/api/sessions/{}?since_seq={}", id, since_seq),
+            None,
+        )
+    }
+
     pub fn create_session(&self, project: &str) -> std::result::Result<Value, String> {
         let b = obj(vec![("project", s(project))]);
         self.request("POST", "/api/sessions", Some(&b))

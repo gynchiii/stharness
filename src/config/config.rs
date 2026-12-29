@@ -566,7 +566,7 @@ pub fn defaults() -> Config {
         tools: Vec::new(),
         compact_at: 0.8,
         shell: default_shell(),
-        command_timeout: Duration::from_secs(120),
+        command_timeout: Duration::from_secs(600),
         background_after: Duration::from_secs(30),
         output_limit_bytes: 16384,
         max_tool_calls: 50,
@@ -696,7 +696,7 @@ impl File {
                 c.command_timeout = Duration::from_secs(v as u64);
             } else {
                 note(format!(
-                    "command_timeout_s {} is outside 1 to 3600, using 120",
+                    "command_timeout_s {} is outside 1 to 3600, using 600",
                     v
                 ));
             }
@@ -1309,7 +1309,7 @@ mod tests {
         assert_eq!(c.compact_at, 0.8);
         assert_eq!(c.mode, "ask");
         assert_eq!(c.toolset, "full");
-        assert_eq!(c.command_timeout, Duration::from_secs(120));
+        assert_eq!(c.command_timeout, Duration::from_secs(600));
         assert!(notes.iter().any(|n| n.contains("compact_at")));
         assert!(notes.iter().any(|n| n.contains("permissions")));
     }

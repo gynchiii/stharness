@@ -236,6 +236,13 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
         let warm = srv.clone();
         std::thread::spawn(move || warm.detect());
     }
+    {
+        let eng = engine.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            eng.watch_instructions_once();
+        });
+    }
     let schedule = routines::open(&p.routines.to_string_lossy(), store.clone())?;
     {
         let sched = schedule.clone();
