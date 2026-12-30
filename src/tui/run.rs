@@ -1938,6 +1938,20 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     let i = (index + 1).min(cmds.len().saturating_sub(1));
                     m.overlay = Overlay::Commands { filter, index: i };
                 }
+                "backspace" | "delete" => {
+                    let mut f = filter;
+                    f.pop();
+                    m.overlay = Overlay::Commands {
+                        filter: f,
+                        index: 0,
+                    };
+                }
+                "ctrl-u" => {
+                    m.overlay = Overlay::Commands {
+                        filter: String::new(),
+                        index: 0,
+                    };
+                }
                 "enter" => {
                     let cmd = cmds
                         .get(index.min(cmds.len().saturating_sub(1)))
@@ -2573,6 +2587,49 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("tui-verbosity")).unwrap_or_default();
         assert_eq!(saved.trim(), "high");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_palette_filter_handles_backspace_and_clear() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.19", "");
+        m.overlay = Overlay::Commands {
+            filter: "asdas".into(),
+            index: 0,
+        };
+        let mut quit = false;
+        handle_overlay_key(&c, &mut m, &Key::named("backspace"), &mut quit);
+        assert_eq!(
+            m.overlay,
+            Overlay::Commands {
+                filter: "asda".into(),
+                index: 0,
+            }
+        );
+        handle_overlay_key(&c, &mut m, &Key::named("delete"), &mut quit);
+        assert_eq!(
+            m.overlay,
+            Overlay::Commands {
+                filter: "asd".into(),
+                index: 0,
+            }
+        );
+        handle_overlay_key(&c, &mut m, &Key::ch('x'), &mut quit);
+        assert_eq!(
+            m.overlay,
+            Overlay::Commands {
+                filter: "asdx".into(),
+                index: 0,
+            }
+        );
+        handle_overlay_key(&c, &mut m, &Key::named("ctrl-u"), &mut quit);
+        assert_eq!(
+            m.overlay,
+            Overlay::Commands {
+                filter: String::new(),
+                index: 0,
+            }
+        );
     }
 
     #[test]
