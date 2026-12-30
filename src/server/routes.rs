@@ -333,25 +333,41 @@ impl Server {
                 out.json(200, "{\"ok\":true}");
                 Ok(())
             }
+            ("PUT", ["api", "sessions", id, "agent"]) => {
+                let b = body();
+                let agent_id = b.str_or("agent", "");
+                if agent_id.is_empty() {
+                    return Err((400, "agent is required".into()));
+                }
+                self.engine.set_agent(id, &agent_id).map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("No session") {
+                        (404, msg)
+                    } else if msg.contains("busy") || msg.contains("Stop the turn") {
+                        (409, msg)
+                    } else {
+                        (400, msg)
+                    }
+                })?;
+                out.json(200, &json::write_compact(&self.session_view(id)));
+                Ok(())
+            }
             ("PUT", ["api", "sessions", id, "permissions"]) => {
                 let b = body();
                 let fallback = b.str_or("mode", "");
                 let m = b.str_or("permissions", &fallback);
-                if !self.engine.live_for(id).map(|_| true).unwrap_or(false) {
-                    return Err((404, "No session with that id".into()));
-                }
+                let live = self.engine.live_for(id).map_err(|e| (404, e.to_string()))?;
                 if !m.is_empty() {
                     if !config::valid_mode(&m) {
                         return Err((400, "permissions is ask, allowlist or full".into()));
                     }
-                    self.cfg
-                        .update(|c| c.mode = m.clone())
+                    live.session.lock().unwrap().permissions = m.clone();
+                    let snapshot = live.session.lock().unwrap().clone();
+                    self.sessions
+                        .save(&snapshot)
                         .map_err(|e| (500, e.to_string()))?;
                 }
-                out.json(
-                    200,
-                    &json::write_compact(&Server::config_json(&self.cfg.config())),
-                );
+                out.json(200, "{\"ok\":true}");
                 Ok(())
             }
             ("POST", ["api", "permissions", id]) => {
@@ -1027,12 +1043,13 @@ impl Server {
         live: Option<&std::sync::Arc<crate::agent::Live>>,
         since: Option<i64>,
     ) -> Value {
-        let agent = self
-            .cfg
-            .config()
-            .agent_by_id(&sess.agent)
-            .cloned()
-            .unwrap_or_default();
+        let cfg = self.cfg.config();
+        let agent = crate::agent::engine::session_agent(&cfg, sess).unwrap_or_default();
+        let permissions = if sess.permissions.is_empty() {
+            cfg.mode.clone()
+        } else {
+            sess.permissions.clone()
+        };
         let (nctx, source) = agent.window(sess.n_ctx, &sess.n_ctx_source);
         let fill = live
             .map(|l| l.state.lock().unwrap().fill)
@@ -1060,6 +1077,7 @@ impl Server {
             ("id", s(&sess.id)),
             ("project", s(&sess.project)),
             ("title", s(&sess.title)),
+            ("agent", s(&sess.agent)),
             ("model", s(&sess.model)),
             ("parent", s(&sess.parent)),
             ("updated", s(&sess.updated)),
@@ -1071,6 +1089,7 @@ impl Server {
                     &sess.mode
                 }),
             ),
+            ("permissions", s(&permissions)),
             ("effort", s(&sess.effort)),
             ("routine_mode", s(&sess.routine_mode)),
             (

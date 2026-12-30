@@ -104,6 +104,17 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The agent a session runs with: its own selection when that agent still
+/// exists, otherwise the configured default for legacy or orphaned sessions.
+pub fn session_agent(cfg: &Config, sess: &Session) -> Option<config::Agent> {
+    if !sess.agent.is_empty() {
+        if let Some(a) = cfg.agent_by_id(&sess.agent) {
+            return Some(a.clone());
+        }
+    }
+    cfg.agent().cloned()
+}
+
 /// turn_start_index is the newest user message that is neither a steer nor a
 /// plan carry-on nudge; everything after it belongs to this turn.
 fn turn_start_index(entries: &[Entry]) -> usize {
@@ -814,9 +825,13 @@ impl Engine {
     }
 
     fn run_turn_inner(&self, id: &str, live: &Arc<Live>) -> std::result::Result<(), String> {
-        // Turn start: take the active agent once and hold it for the turn.
+        // Turn start: take the session's agent once and hold it for the turn.
         let cfg = self.cfg.config();
-        let Some(agent) = cfg.agent().cloned() else {
+        let chosen = {
+            let sess = live.session.lock().unwrap();
+            session_agent(&cfg, &sess)
+        };
+        let Some(agent) = chosen else {
             return Err("No agent configured: add one in /agent".to_string());
         };
         if agent.url.is_empty() || agent.model.is_empty() {
@@ -983,13 +998,14 @@ impl Engine {
                 }
             }
 
-            let (sess_project, sess_effort, sess_routine, sess_caps, messages) = {
+            let (sess_project, sess_effort, sess_routine, sess_permissions, sess_caps, messages) = {
                 let sess = live.session.lock().unwrap();
                 let msgs = self.build_messages(&sess, &cfg, &agent, &tool_names);
                 (
                     sess.project.clone(),
                     sess.effort.clone(),
                     sess.routine_mode.clone(),
+                    sess.permissions.clone(),
                     sess.caps.clone(),
                     msgs,
                 )
@@ -1238,11 +1254,14 @@ impl Engine {
                         ..Default::default()
                     });
                 } else {
-                    // Permission policy.
-                    let mode_eff = if sess_routine.is_empty() {
-                        cfg.mode.clone()
-                    } else {
+                    // Permission policy: an active routine pins its mode, then
+                    // the session's own policy, then the global default.
+                    let mode_eff = if !sess_routine.is_empty() {
                         sess_routine.clone()
+                    } else if !sess_permissions.is_empty() {
+                        sess_permissions.clone()
+                    } else {
+                        cfg.mode.clone()
                     };
                     let cmd = args.str_or("command", "");
                     let path_arg = args.str_or("path", "");
@@ -2270,6 +2289,47 @@ impl Engine {
         Ok(STATE_STOPPED.into())
     }
 
+    /// Point one idle session at another configured agent without touching
+    /// the global default used by new sessions or any other session.
+    pub fn set_agent(&self, id: &str, agent_id: &str) -> CrateResult<()> {
+        let cfg = self.cfg.config();
+        let Some(agent) = cfg.agent_by_id(agent_id) else {
+            return Err(crate::config::store::NO_SUCH_AGENT.into());
+        };
+        if !agent.enabled {
+            return Err(format!(
+                "Agent \"{}\" is disabled: enable it to select it",
+                agent.name
+            )
+            .into());
+        }
+        let live = self.live_for(id)?;
+        if live.busy() {
+            return Err("Stop the turn before switching agents".into());
+        }
+        let changed = {
+            let mut sess = live.session.lock().unwrap();
+            if sess.agent == agent.id && sess.model == agent.model {
+                None
+            } else {
+                sess.agent = agent.id.clone();
+                sess.model = agent.model.clone();
+                sess.n_ctx = 0;
+                sess.n_ctx_source.clear();
+                sess.caps = Caps::default();
+                sess.features = Features::default();
+                sess.prepared = false;
+                self.sessions.save(&sess)?;
+                Some(compute_fill(&sess))
+            }
+        };
+        if let Some(fill) = changed {
+            live.state.lock().unwrap().fill = fill;
+            self.publish(id, json::obj(vec![("type", json::s("resync"))]));
+        }
+        Ok(())
+    }
+
     /// Compact an idle session into one summary entry.
     pub fn compact(&self, id: &str) -> CrateResult<()> {
         let live = self.live_for(id)?;
@@ -2277,7 +2337,11 @@ impl Engine {
             return Err("Stop the turn before compacting".into());
         }
         let cfg = self.cfg.config();
-        let Some(agent) = cfg.agent().cloned() else {
+        let chosen = {
+            let sess = live.session.lock().unwrap();
+            session_agent(&cfg, &sess)
+        };
+        let Some(agent) = chosen else {
             return Err("No agent configured".into());
         };
         let (tool_names, offered) = {
@@ -4237,6 +4301,173 @@ mod tests {
         let seen = bodies.lock().unwrap().clone();
         assert!(seen[2].contains(&prompts::todo_note("P01")));
         assert!(seen[4].contains(&prompts::todo_note("P02")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn model_echo_server(bodies: std::sync::Arc<Mutex<Vec<String>>>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + content_len {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body =
+                    String::from_utf8_lossy(&buf[head_end..head_end + content_len]).to_string();
+                if target.starts_with("/v1/chat/completions") {
+                    bodies.lock().unwrap().push(body.clone());
+                    let model = json::parse(&body)
+                        .ok()
+                        .and_then(|v| v.opt_str("model"))
+                        .unwrap_or_default();
+                    let payload = sse_text(&format!("answer {}", model), 10, 2);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        payload
+                    );
+                } else {
+                    let models = r#"{"data":[{"id":"ModelA"},{"id":"ModelB"}]}"#;
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                        models
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    #[test]
+    fn session_agents_run_independently_in_parallel() {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = model_echo_server(bodies.clone());
+        let root = std::env::temp_dir().join(format!("st-parallel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_FULL.into();
+                c.agent_id = "agt_a".into();
+                c.agents = vec![
+                    config::Agent {
+                        id: "agt_a".into(),
+                        name: "Alpha".into(),
+                        enabled: true,
+                        url: base.clone(),
+                        protocol: "chat".into(),
+                        model: "ModelA".into(),
+                        ..Default::default()
+                    },
+                    config::Agent {
+                        id: "agt_b".into(),
+                        name: "Beta".into(),
+                        enabled: true,
+                        url: base.clone(),
+                        protocol: "chat".into(),
+                        model: "ModelB".into(),
+                        ..Default::default()
+                    },
+                ];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions.clone(), files, pool, broker);
+        let sess_a = engine.create(proj.to_str().unwrap()).unwrap();
+        let sess_b = engine.create(proj.to_str().unwrap()).unwrap();
+        engine.set_agent(&sess_b.id, "agt_b").unwrap();
+
+        // Selecting an agent for one session leaves the global default, the
+        // other session and its persisted record untouched.
+        assert_eq!(store.config().agent_id, "agt_a");
+        assert_eq!(engine.get(&sess_a.id).unwrap().agent, "agt_a");
+        let got_b = engine.get(&sess_b.id).unwrap();
+        assert_eq!(got_b.agent, "agt_b");
+        assert_eq!(got_b.model, "ModelB");
+
+        engine.send(&sess_a.id, "hello A", &[]).unwrap();
+        engine.send(&sess_b.id, "hello B", &[]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let a = engine.get(&sess_a.id).unwrap();
+            let b = engine.get(&sess_b.id).unwrap();
+            let a_done = a
+                .entries
+                .iter()
+                .any(|e| e.content.contains("answer ModelA"));
+            let b_done = b
+                .entries
+                .iter()
+                .any(|e| e.content.contains("answer ModelB"));
+            if a_done && b_done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "parallel turns did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let seen = bodies.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "expected one chat request per session");
+        let a_body = seen
+            .iter()
+            .find(|b| b.contains("hello A"))
+            .expect("request from session A");
+        let b_body = seen
+            .iter()
+            .find(|b| b.contains("hello B"))
+            .expect("request from session B");
+        assert!(a_body.contains("\"model\":\"ModelA\""), "body = {}", a_body);
+        assert!(b_body.contains("\"model\":\"ModelB\""), "body = {}", b_body);
+        let saved_b = sessions.load(&sess_b.id).unwrap();
+        assert_eq!(saved_b.agent, "agt_b");
+        assert_eq!(saved_b.model, "ModelB");
         let _ = std::fs::remove_dir_all(&root);
     }
 

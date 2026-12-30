@@ -411,6 +411,7 @@ pub struct Session {
     pub parent: String,
     pub model: String,
     pub mode: String,
+    pub permissions: String,
     pub effort: String,
     pub toolset: String,
     pub plan: Option<Plan>,
@@ -465,6 +466,9 @@ impl Session {
                 &self.mode
             }),
         ));
+        if !self.permissions.is_empty() {
+            f.push(("permissions", s(&self.permissions)));
+        }
         if !self.effort.is_empty() {
             f.push(("effort", s(&self.effort)));
         }
@@ -553,6 +557,7 @@ impl Session {
             parent: v.str_or("parent", ""),
             model: v.str_or("model", ""),
             mode: v.str_or("mode", "execute"),
+            permissions: v.str_or("permissions", ""),
             effort: v.str_or("effort", ""),
             toolset: v.str_or("toolset", "full"),
             plan: v.get("plan").map(Plan::from_json),

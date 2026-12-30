@@ -503,6 +503,18 @@ impl Model {
             .unwrap_or_default();
     }
 
+    /// The agent id shown for this pane: the session's own selection, or the
+    /// global default before a session exists.
+    pub fn agent_id(&self) -> String {
+        if let Some(s) = &self.session {
+            let id = s.str_or("agent", "");
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        self.state.str_or("agent", "").to_string()
+    }
+
     pub fn effort(&self) -> String {
         let inline = self
             .session
@@ -512,7 +524,7 @@ impl Model {
         if !inline.is_empty() {
             return inline;
         }
-        let id = self.state.str_or("agent", "");
+        let id = self.agent_id();
         for a in self
             .state
             .get("agents")
@@ -1795,7 +1807,12 @@ impl Model {
         if !sm.is_empty() {
             return sm;
         }
-        let id = self.state.str_or("agent", "");
+        let own = session.str_or("agent", "");
+        let id = if own.is_empty() {
+            self.state.str_or("agent", "").to_string()
+        } else {
+            own.to_string()
+        };
         if let Some(a) = self
             .state
             .get("agents")
@@ -1828,6 +1845,12 @@ impl Model {
     }
 
     pub fn permissions(&self) -> String {
+        if let Some(s) = &self.session {
+            let own = s.str_or("permissions", "");
+            if !own.is_empty() {
+                return own;
+            }
+        }
         let c = self
             .state
             .get("config")
@@ -1838,7 +1861,7 @@ impl Model {
     }
 
     pub fn agent_name(&self) -> String {
-        let id = self.state.str_or("agent", "");
+        let id = self.agent_id();
         let agents = self
             .state
             .get("agents")
@@ -2206,6 +2229,30 @@ mod tests {
         assert_eq!(footer.model, "m1");
         assert_eq!(footer.ms, 5000);
         assert!((footer.tok_per_s - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn session_agent_and_policy_override_global_state() {
+        let mut m = Model::new(80, 24, "0.6.0", "");
+        m.state = json::parse(
+            r#"{"agent":"a1","agents":[{"id":"a1","name":"local","model":"m1","effort":"low"},{"id":"a2","name":"other","model":"m2","effort":"high"}],"config":{"permissions":"full","compact_at":0.8}}"#,
+        )
+        .unwrap();
+        let snap = json::parse(
+            r#"{"id":"s1","project":"/tmp/p","state":"idle","agent":"a2","model":"m2","permissions":"ask","entries":[]}"#,
+        )
+        .unwrap();
+        m.apply_session(snap);
+        assert_eq!(m.agent_name(), "other");
+        assert_eq!(m.model_name(), "m2");
+        assert_eq!(m.effort(), "high");
+        assert_eq!(m.permissions(), "ask");
+        // A session snapshot without its own agent falls back to the default.
+        let legacy =
+            json::parse(r#"{"id":"s2","project":"/tmp/p","state":"idle","entries":[]}"#).unwrap();
+        m.apply_session(legacy);
+        assert_eq!(m.agent_name(), "local");
+        assert_eq!(m.permissions(), "full");
     }
 
     #[test]
