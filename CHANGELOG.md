@@ -4,6 +4,21 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.19 - 2026-12-29
+
+- Sessions now own their agent and model: `PUT /api/sessions/:id/agent`
+  switches only that session, leaving the global default and other panes
+  untouched, and turns resolve the agent from their session so concurrent
+  sessions can run different models.
+- Permission policy is per session: `/perm` and
+  `PUT /api/sessions/:id/permissions` store the policy on the session, with
+  active routines still pinning their mode and legacy sessions falling back to
+  the global default.
+- The TUI reads agent name, model, effort and policy from the session snapshot
+  and marks the session's agent as current in the picker.
+
+See [`docs/releases/v0.6.19.md`](docs/releases/v0.6.19.md) for the release notes.
+
 ## v0.6.18 - 2026-12-29
 
 - Composer mouse wheel now scrolls the input when the pointer is over it and
