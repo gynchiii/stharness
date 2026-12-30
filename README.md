@@ -79,9 +79,11 @@ Nothing is written into a project folder.
 - **Global and project rules.** `AGENTS.md` at a project's root loads into the
   system prompt; an optional `~/.stharness/AGENTS.md` loads ahead of it for every
   project.
-- **Agents.** Any number of named agents, one selected at a time. Each carries
-  its own address, key, protocol (`llamacpp`, `basalt`, `chat`, `responses`,
-  `anthropic`), model, reasoning effort, sampling, context and instructions.
+- **Agents.** Any number of named agents; each session selects its own, so
+  panes sharing the daemon can run different models at the same time. Each
+  agent carries its own address, key, protocol (`llamacpp`, `basalt`, `chat`,
+  `responses`, `anthropic`), model, reasoning effort, sampling, context and
+  instructions.
 - **Plan and execute.** Switch between Execute and Plan modes with `Shift+Tab`
   or `/mode`.
 - **Git panel.** `Ctrl+G` or `/diff` opens status, staged and unstaged lists,

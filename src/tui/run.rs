@@ -1150,6 +1150,16 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             };
             if !matches!(mode.as_str(), "ask" | "allowlist" | "full") {
                 m.notice = Some("Permissions is ask, allowlist or full".into());
+            } else if !m.session_id.is_empty() {
+                match c.set_permissions(&m.session_id, &mode) {
+                    Ok(_) => {
+                        if let Ok(doc) = c.session(&m.session_id) {
+                            m.apply_session(doc);
+                        }
+                        m.notice = Some(format!("Permissions: {}", mode));
+                    }
+                    Err(e) => m.notice = Some(e),
+                }
             } else {
                 let body = obj(vec![("permissions", s(&mode))]);
                 match c.set_config(&body) {
@@ -1895,9 +1905,19 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                 {
                     let id = a.str_or("id", "");
                     if !id.is_empty() {
-                        match c.select_agent(&id) {
-                            Ok(_) => refresh_state(c, m),
-                            Err(e) => m.notice = Some(e),
+                        if m.session_id.is_empty() {
+                            match c.select_agent(&id) {
+                                Ok(_) => refresh_state(c, m),
+                                Err(e) => m.notice = Some(e),
+                            }
+                        } else {
+                            match c.set_session_agent(&m.session_id, &id) {
+                                Ok(doc) => {
+                                    m.apply_session(doc);
+                                    refresh_state(c, m);
+                                }
+                                Err(e) => m.notice = Some(e),
+                            }
                         }
                     }
                 }

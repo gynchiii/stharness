@@ -2747,7 +2747,7 @@ fn format_tool_call(name: &str, raw_args: &str) -> (String, String, String) {
 /// Slash commands in alphabetical order for inline completion.
 pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("/agent", "Switch active agent"),
+        ("/agent", "Switch this session's agent"),
         ("/allowlist", "Review permanently allowed prefixes"),
         ("/attach", "Attach a local file or image path"),
         ("/branches", "List local and remote branches"),
@@ -3708,7 +3708,7 @@ fn build_overlay(
                 .map(|a| {
                     a.iter()
                         .map(|x| {
-                            let cur = x.str_or("id", "") == m.state.str_or("agent", "");
+                            let cur = x.str_or("id", "") == m.agent_id();
                             (
                                 format!(
                                     "{} {} {}",
@@ -3745,7 +3745,7 @@ fn build_overlay(
                 "Agents",
                 false,
                 "",
-                "Choose the model endpoint this harness talks to",
+                "Choose the model endpoint this session talks to",
                 &items,
                 cur,
                 "↑↓ move · Enter select · Esc close",

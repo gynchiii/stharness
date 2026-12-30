@@ -2,7 +2,9 @@
 
 `stharness` runs a terminal-first coding agent from a shell or a tmux pane.
 The TUI speaks the local daemon's HTTP API and SSE stream, reads nothing from
-session files directly, and adds no TUI framework beyond libc termios.
+session files directly, and adds no TUI framework beyond libc termios. Several
+panes can share one daemon: each session keeps its own agent, model, effort,
+work mode and permission policy, so switching one pane leaves the others alone.
 
 ## Launch
 
@@ -77,7 +79,7 @@ stharness --home /path/state  # uses a custom state directory
 | `/diff`, `/git <action>`, `/log`, `/branches` | Git status/diff viewer, actions and history |
 | `/mcp` | Inspect MCP servers; Enter toggles, `t` tests a server |
 | `/memory`, `/allowlist` | Remembered notes and allowed command prefixes |
-| `/project [folder]`, `/agent` | Switch project or active agent |
+| `/project [folder]`, `/agent` | Switch project or this session's agent |
 | `/theme [name]`, `/theme-export` | Pick a theme or export the active one |
 | `/update`, `/help`, `/quit` | Check updates, show keybindings or exit |
 

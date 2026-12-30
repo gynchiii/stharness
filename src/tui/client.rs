@@ -171,6 +171,15 @@ impl Client {
         self.request("POST", &format!("/api/agents/{}/select", id), None)
     }
 
+    pub fn set_session_agent(
+        &self,
+        id: &str,
+        agent_id: &str,
+    ) -> std::result::Result<Value, String> {
+        let b = obj(vec![("agent", s(agent_id))]);
+        self.request("PUT", &format!("/api/sessions/{}/agent", id), Some(&b))
+    }
+
     pub fn set_config(&self, b: &Value) -> std::result::Result<Value, String> {
         self.request("PUT", "/api/config", Some(b))
     }
