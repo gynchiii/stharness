@@ -4,6 +4,13 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.20 - 2026-12-30
+
+- The command palette filter is editable again: backspace and delete remove
+  the last character, and ctrl-u clears the filter and resets the selection.
+
+See [`docs/releases/v0.6.20.md`](docs/releases/v0.6.20.md) for the release notes.
+
 ## v0.6.19 - 2026-12-29
 
 - Sessions now own their agent and model: `PUT /api/sessions/:id/agent`
