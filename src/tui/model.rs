@@ -57,6 +57,13 @@ pub enum Overlay {
     Verbosity {
         index: usize,
     },
+    Queue {
+        index: usize,
+    },
+    QueueActions {
+        steer: String,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +71,13 @@ pub struct AttachmentView {
     pub path: String,
     pub kind: String,
     pub refused: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SteerView {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<AttachmentView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +132,12 @@ pub struct Model {
     pub sessions: Vec<Value>,
     pub session: Option<Value>,
     pub items: Vec<Item>,
+    /// Messages waiting behind the running turn, drawn as queued cards.
+    pub steers: Vec<SteerView>,
+    /// Screen row ranges of queued cards: (top y, bottom y, steer index).
+    pub queue_hits: Vec<(usize, usize, usize)>,
+    /// Background shell processes reported by the daemon.
+    pub procs: Vec<Value>,
     pub streaming: String,
     pub reasoning: String,
     pub busy: bool,
@@ -262,6 +282,9 @@ impl Model {
             sessions: Vec::new(),
             session: None,
             items: Vec::new(),
+            steers: Vec::new(),
+            queue_hits: Vec::new(),
+            procs: Vec::new(),
             streaming: String::new(),
             reasoning: String::new(),
             busy: false,
@@ -703,6 +726,9 @@ impl Model {
     }
 
     pub fn apply_session(&mut self, v: Value) {
+        self.steers = parse_steers(&v);
+        self.procs = parse_procs(&v);
+        self.queue_hits.clear();
         let old_footers: HashMap<String, TurnFooter> = self
             .items
             .iter()
@@ -892,6 +918,8 @@ impl Model {
         merged_fields.retain(|(k, _)| k != "entries");
         merged_fields.push(("entries".to_string(), Value::Arr(all_entries)));
         let merged = Value::Obj(merged_fields);
+        self.steers = parse_steers(&merged);
+        self.procs = parse_procs(&merged);
         self.session_id = new_id;
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
@@ -1311,6 +1339,12 @@ impl Model {
                     it.running = false;
                     self.touch_item(pos);
                 }
+            }
+            "queued" => {
+                self.steers = parse_steers(v);
+            }
+            "procs" => {
+                self.procs = parse_procs(v);
             }
             "message" => {
                 self.apply_message_entry(v);
@@ -1896,6 +1930,48 @@ impl Model {
         self.model_name_for(&Value::Null)
     }
 
+    pub fn running_procs(&self) -> usize {
+        self.procs
+            .iter()
+            .filter(|p| p.str_or("status", "") == "running")
+            .count()
+    }
+
+    /// The action rows for one queued message, matching its live position.
+    pub fn queue_actions(&self, steer_id: &str) -> Vec<(&'static str, &'static str)> {
+        let Some(idx) = self.steers.iter().position(|s| s.id == steer_id) else {
+            return Vec::new();
+        };
+        let total = self.steers.len();
+        let mut out: Vec<(&'static str, &'static str)> = vec![
+            (
+                "Force send now",
+                "Cut the active reply and run this prompt immediately",
+            ),
+            (
+                "Edit message",
+                "Pull out of queue into the composer so it cannot send while editing",
+            ),
+        ];
+        if idx > 0 {
+            out.push((
+                "Move up in queue",
+                "Raise priority ahead of the previous queued prompt",
+            ));
+        }
+        if idx + 1 < total {
+            out.push((
+                "Move down in queue",
+                "Lower priority behind the next queued prompt",
+            ));
+        }
+        out.push((
+            "Delete from queue",
+            "Discard this queued message permanently",
+        ));
+        out
+    }
+
     pub fn project_name(&self) -> String {
         if self.project.is_empty() {
             return String::new();
@@ -2076,6 +2152,28 @@ fn turn_status(s: &str) -> String {
         "stopped" | "failed" | "" => "idle".into(),
         other => other.to_string(),
     }
+}
+
+fn parse_procs(e: &Value) -> Vec<Value> {
+    e.get("procs")
+        .and_then(|a| a.as_arr())
+        .map(|a| a.to_vec())
+        .unwrap_or_default()
+}
+
+fn parse_steers(e: &Value) -> Vec<SteerView> {
+    e.get("steers")
+        .and_then(|a| a.as_arr())
+        .map(|a| {
+            a.iter()
+                .map(|x| SteerView {
+                    id: x.str_or("id", ""),
+                    text: x.str_or("text", ""),
+                    attachments: parse_attachments(x),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_attachments(e: &Value) -> Vec<AttachmentView> {

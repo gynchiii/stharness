@@ -280,6 +280,29 @@ impl Server {
                 out.json(200, &json::write_compact(&obj(vec![("state", s(&status))])));
                 Ok(())
             }
+            ("DELETE", ["api", "sessions", id, "steers", steer]) => {
+                self.engine
+                    .delete_steer(id, steer)
+                    .map_err(|e| (404, e.to_string()))?;
+                out.json(200, "{\"ok\":true}");
+                Ok(())
+            }
+            ("POST", ["api", "sessions", id, "steers", steer, "move"]) => {
+                let b = body();
+                let dir = b.opt_int("dir").unwrap_or(0);
+                self.engine
+                    .move_steer(id, steer, dir)
+                    .map_err(|e| (404, e.to_string()))?;
+                out.json(200, "{\"ok\":true}");
+                Ok(())
+            }
+            ("POST", ["api", "sessions", id, "steers", steer, "now"]) => {
+                self.engine
+                    .steer_now(id, steer)
+                    .map_err(|e| (404, e.to_string()))?;
+                out.json(200, "{\"ok\":true}");
+                Ok(())
+            }
             ("POST", ["api", "sessions", id, "compact"]) => {
                 self.engine.compact(id).map_err(|e| (409, e.to_string()))?;
                 out.json(200, "{\"ok\":true}");
@@ -1057,13 +1080,11 @@ impl Server {
         let state = live.map(|l| l.status()).unwrap_or_else(|| "idle".into());
         let steers: Vec<Value> = live
             .map(|l| {
-                l.state
-                    .lock()
-                    .unwrap()
-                    .steers
-                    .iter()
-                    .map(|st| obj(vec![("id", s(&st.id)), ("text", s(&st.text))]))
-                    .collect()
+                let held = l.state.lock().unwrap().steers.clone();
+                match crate::agent::session::steers_json(&held) {
+                    Value::Arr(a) => a,
+                    _ => Vec::new(),
+                }
             })
             .unwrap_or_default();
         let pending: Vec<Value> = self
@@ -1129,6 +1150,11 @@ impl Server {
                 ),
             ),
             ("steers", Value::Arr(steers)),
+            (
+                "procs",
+                live.map(|l| crate::agent::procs::list_json(&l.procs.lock().unwrap()))
+                    .unwrap_or_else(|| Value::Arr(Vec::new())),
+            ),
             ("state", s(&state)),
             ("n_ctx", Value::Int(nctx)),
             ("n_ctx_source", s(&source)),

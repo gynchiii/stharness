@@ -306,6 +306,7 @@ pub struct FrameMeta {
     pub box_top: usize,
     pub box_rows: usize,
     pub scroll: usize,
+    pub queue_hits: Vec<(usize, usize, usize)>,
 }
 
 /// Renders the frame and returns, for every terminal row, the transcript item
@@ -352,7 +353,7 @@ pub fn render_frame_parts(m: &Model) -> FrameParts {
         BOX_LEFT
     };
 
-    let dock = dock_lines(m, w, left, th);
+    let (dock, dock_queue_hits) = dock_lines(m, w, left, th);
     let card = m.permission.is_some() || m.question.is_some();
     let (mut box_rows, cursor_row, cursor_col, cursor_visible) =
         composer_box(m, w, h, th, left, card);
@@ -428,6 +429,13 @@ pub fn render_frame_parts(m: &Model) -> FrameParts {
         }
     }
     frame.extend(dock);
+    if !blank {
+        let dock_base = header_len + trans_rows;
+        for (a, b, idx) in dock_queue_hits {
+            meta.queue_hits
+                .push((dock_base + a + 1, dock_base + b + 1, idx));
+        }
+    }
     if !blank && !box_rows.is_empty() && view_total > trans_rows && view_start < view_max_start {
         let below = view_total - trans_rows - view_start;
         box_rows[0] = patch_scroll_badge(&box_rows[0], below, w, left, th);
@@ -746,7 +754,7 @@ fn hero_block(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let model = m.model_name();
     if agent.is_empty() {
         let hint = format!(
-            "{}{}No agent configured{}{} · {}{}type /agent to connect a model server{}",
+            "{}{}No agent configured{}{} · {}{}type /model to connect a model server{}",
             th.warn, "", RESET, th.muted, th.subtle, "", RESET
         );
         out.push(String::new());
@@ -896,8 +904,66 @@ fn footer_line(m: &Model, w: usize, th: &Theme) -> String {
     format!("{}{}{}{}", left, " ".repeat(gap), right, RESET)
 }
 
-fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
+fn queued_cards(
+    m: &Model,
+    w: usize,
+    left: usize,
+    th: &Theme,
+) -> (Vec<String>, Vec<(usize, usize, usize)>) {
     let mut out: Vec<String> = Vec::new();
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    if empty(m) || m.steers.is_empty() {
+        return (out, hits);
+    }
+    let content_w = w.saturating_sub(2 * left + 6).max(8);
+    let head = format!("{}◆{}", th.warn, RESET);
+    let cont = format!("{}│{}", th.warn, RESET);
+    for (i, st) in m.steers.iter().enumerate() {
+        let start = out.len();
+        let tag = if m.steers.len() > 1 {
+            format!("QUEUED #{}/{}", i + 1, m.steers.len())
+        } else {
+            "QUEUED".to_string()
+        };
+        let mut body: Vec<String> = vec![format!(
+            "{}{}{}{} · {}click to manage{}",
+            BOLD, th.warn, tag, RESET, th.subtle, RESET
+        )];
+        let text = if st.text.trim().is_empty() {
+            "(no text)"
+        } else {
+            st.text.trim()
+        };
+        let wrapped = wrap_text(text, content_w);
+        for l in wrapped.iter().take(2) {
+            body.push(format!("{}{}{}", th.text, l, RESET));
+        }
+        if wrapped.len() > 2 {
+            body.push(format!("{}…{}", th.muted, RESET));
+        }
+        if !st.attachments.is_empty() {
+            body.push(format!(
+                "{}({} attachment(s)){}",
+                th.subtle,
+                st.attachments.len(),
+                RESET
+            ));
+        }
+        let card = frame_message_card(&body, w, left, &th.bg_card, &head, &cont, th);
+        out.extend(card);
+        hits.push((start, out.len().saturating_sub(1), i));
+    }
+    (out, hits)
+}
+
+fn dock_lines(
+    m: &Model,
+    w: usize,
+    left: usize,
+    th: &Theme,
+) -> (Vec<String>, Vec<(usize, usize, usize)>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
     if let Some(notice) = &m.notice {
         let col = if m.notice_err {
             th.red.as_str()
@@ -959,6 +1025,14 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
             parts.join(&format!("{}  │  {}", th.muted, RESET))
         ));
     }
+    let (qlines, qhits) = queued_cards(m, w, left, th);
+    if !qlines.is_empty() {
+        let base = out.len();
+        for (a, b, idx) in qhits {
+            hits.push((base + a, base + b, idx));
+        }
+        out.extend(qlines);
+    }
     for block in dock_blocks(m, w.saturating_sub(2 * BOX_LEFT + 6).max(1), th) {
         let card = indent_card(&block, &th.bg_card, &th.warn);
         let spanned = card
@@ -968,7 +1042,7 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
         out.extend(spanned);
         out.push(String::new());
     }
-    out
+    (out, hits)
 }
 
 fn indent_card(lines: &[String], _bg: &str, bar: &str) -> Vec<String> {
@@ -1130,13 +1204,19 @@ fn pending_phase_cue(m: &Model, th: &Theme) -> String {
 }
 
 fn composer_title(m: &Model) -> String {
-    if m.status == "idle" {
-        return theme::BORDER_LABEL.to_string();
+    let base = if m.status == "idle" {
+        theme::BORDER_LABEL.to_string()
+    } else if matches!(m.status.as_str(), "streaming" | "preflight") && !m.turn_live {
+        "PROCESSING".to_string()
+    } else {
+        border::border_label(&m.status).to_string()
+    };
+    let procs = m.running_procs();
+    if procs == 0 {
+        return base;
     }
-    if matches!(m.status.as_str(), "streaming" | "preflight") && !m.turn_live {
-        return "PROCESSING".to_string();
-    }
-    border::border_label(&m.status).to_string()
+    let noun = if procs == 1 { "SHELL" } else { "SHELLS" };
+    format!("{} · {} {}", base, procs, noun)
 }
 
 /// How many wrapped input rows the composer shows at terminal height h.
@@ -1297,7 +1377,7 @@ fn composer_box(
     };
     let model = m.model_name();
     let (model_text, model_col) = if m.agent_name().is_empty() && model.is_empty() {
-        ("no agent (/agent)".to_string(), th.warn.as_str())
+        ("no agent (/model)".to_string(), th.warn.as_str())
     } else if model.is_empty() {
         ("no model (/model)".to_string(), th.warn.as_str())
     } else {
@@ -2854,7 +2934,6 @@ fn format_tool_call(name: &str, raw_args: &str) -> (String, String, String) {
 /// Slash commands in alphabetical order for inline completion.
 pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("/agent", "Switch this session's agent"),
         ("/allowlist", "Review permanently allowed prefixes"),
         ("/attach", "Attach a local file or image path"),
         ("/branches", "List local and remote branches"),
@@ -2875,7 +2954,7 @@ pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
         ("/mcp", "Inspect and toggle MCP servers"),
         ("/memory", "View saved harness memory notes"),
         ("/mode", "Switch between plan and execute"),
-        ("/model", "Switch model on the active agent"),
+        ("/model", "Switch this session's model and agent"),
         ("/new", "Start a new session"),
         ("/paste", "Paste clipboard image or file locally (Ctrl+V)"),
         ("/perm", "Change permission policy (ask, allowlist, full)"),
@@ -3189,14 +3268,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
             "Model & agent",
             "Switch model",
             model,
-            "Choose a model on the active agent without loading it",
-        ),
-        item(
-            "/agent",
-            "Model & agent",
-            "Switch agent",
-            agent,
-            "Point the harness at another configured agent",
+            &format!("Choose the model and agent for this session ({})", agent),
         ),
         item(
             "/effort",
@@ -4073,7 +4145,33 @@ fn build_overlay(
                     }
                 }
                 _ => {
-                    lines.push("No active background shells".to_string());
+                    if m.procs.is_empty() {
+                        lines.push("No active background shells".to_string());
+                    } else {
+                        for p in m
+                            .procs
+                            .iter()
+                            .filter(|p| p.str_or("status", "") == "running")
+                            .chain(
+                                m.procs
+                                    .iter()
+                                    .filter(|p| p.str_or("status", "") != "running"),
+                            )
+                        {
+                            let id = p.str_or("id", "");
+                            let st = p.str_or("status", "");
+                            let cmd = p.str_or("command", "");
+                            let mark = if st == "running" { "●" } else { "○" };
+                            lines.push(format!("{} {} [{}] {}", mark, id, st, cmd));
+                            if let Some(tail) = p.get("tail").and_then(|t| t.as_arr()) {
+                                if let Some(last) = tail.last().and_then(|x| x.str()) {
+                                    if !last.trim().is_empty() {
+                                        lines.push(format!("    {}", one_line(last)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let sub = tabs
@@ -4135,6 +4233,72 @@ fn build_overlay(
                 &items,
                 cur,
                 "↑↓ move · Enter apply · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
+        Overlay::Queue { index } => {
+            let items: Vec<PaletteItem> = m
+                .steers
+                .iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    let text = one_line(&st.text);
+                    let label = if text.is_empty() && !st.attachments.is_empty() {
+                        format!("({} attachment(s))", st.attachments.len())
+                    } else if text.is_empty() {
+                        "(empty)".to_string()
+                    } else {
+                        clip_plain(&text, 44)
+                    };
+                    PaletteItem {
+                        name: label,
+                        badge: format!("#{}", i + 1),
+                        category: String::new(),
+                        hint: format!("Queued #{} of {}", i + 1, m.steers.len()),
+                        active: false,
+                    }
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Queued messages",
+                false,
+                "",
+                &format!("{} waiting in queue", m.steers.len()),
+                &items,
+                cur,
+                "↑↓ move · Enter actions · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
+        Overlay::QueueActions { steer, index } => {
+            let actions = m.queue_actions(steer);
+            let pos = m.steers.iter().position(|s| s.id == *steer).unwrap_or(0);
+            let items: Vec<PaletteItem> = actions
+                .iter()
+                .map(|(name, hint)| PaletteItem {
+                    name: name.to_string(),
+                    badge: String::new(),
+                    category: String::new(),
+                    hint: hint.to_string(),
+                    active: false,
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Queued message",
+                false,
+                "",
+                &format!("Queued #{} of {}", pos + 1, m.steers.len()),
+                &items,
+                cur,
+                "↑↓ move · Enter run · Esc close",
                 w,
                 h,
                 th,
@@ -4592,7 +4756,7 @@ mod tests {
     fn notices_align_with_the_composer_margin() {
         let mut m = Model::new(100, 30, "0.6.0", "");
         m.notice = Some("Press Ctrl+C again to quit".into());
-        let rows = dock_lines(&m, 100, 8, &m.theme);
+        let (rows, _) = dock_lines(&m, 100, 8, &m.theme);
         assert!(rows[0].starts_with("        "));
         assert!(rows[0].contains("● Press Ctrl+C again to quit"));
     }
@@ -4624,6 +4788,50 @@ mod tests {
         assert_eq!(composer_title(&m), "LOADING");
         let load = strip_ansi(&pending_phase_cue(&m, &m.theme));
         assert!(load.contains("Loading model"), "load = {}", load);
+    }
+
+    #[test]
+    fn background_shells_append_a_count_to_the_composer_label() {
+        let mut m = Model::new(100, 30, "0.6.21", "");
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "run it".into(),
+            ..Default::default()
+        });
+        m.apply_event(&json::obj(vec![
+            ("type", json::s("procs")),
+            (
+                "procs",
+                Value::Arr(vec![
+                    json::obj(vec![
+                        ("id", json::s("p-1")),
+                        ("command", json::s("sleep 10")),
+                        ("status", json::s("running")),
+                    ]),
+                    json::obj(vec![
+                        ("id", json::s("p-2")),
+                        ("command", json::s("npm run dev")),
+                        ("status", json::s("running")),
+                    ]),
+                ]),
+            ),
+        ]));
+        assert_eq!(composer_title(&m), "STHARNESS · 2 SHELLS");
+        m.apply_event(&json::obj(vec![
+            ("type", json::s("procs")),
+            (
+                "procs",
+                Value::Arr(vec![json::obj(vec![
+                    ("id", json::s("p-1")),
+                    ("command", json::s("sleep 10")),
+                    ("status", json::s("running")),
+                ])]),
+            ),
+        ]));
+        assert_eq!(composer_title(&m), "STHARNESS · 1 SHELL");
+        let frame = strip_ansi(&frame_text(&m));
+        assert!(frame.contains("STHARNESS · 1 SHELL"), "{:?}", frame);
     }
 
     #[test]

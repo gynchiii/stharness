@@ -61,7 +61,7 @@ Flags:
 ```
 
 On first launch against a fresh state directory, `stharness` opens onto the
-home screen and guides you through `/agent` and `/project` directly inside the
+home screen and guides you through `/model` and `/project` directly inside the
 terminal. A session is scoped to one project folder and tool calls cannot leave
 it. Every write and every command asks for permission until you switch to
 `allowlist` or `full`.

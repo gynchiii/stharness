@@ -22,6 +22,23 @@ pub const STATE_FAILED: &str = "failed";
 pub struct Steer {
     pub id: String,
     pub text: String,
+    pub attachments: Vec<store::Attachment>,
+}
+
+/// Wire shape of one queued message: id, text and its attachments.
+pub fn steer_json(st: &Steer) -> Value {
+    obj(vec![
+        ("id", s(&st.id)),
+        ("text", s(&st.text)),
+        (
+            "attachments",
+            Value::Arr(st.attachments.iter().map(store::attachment_json).collect()),
+        ),
+    ])
+}
+
+pub fn steers_json(st: &[Steer]) -> Value {
+    Value::Arr(st.iter().map(steer_json).collect())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +66,7 @@ pub struct Live {
     pub undo: Mutex<Vec<UndoItem>>,
     pub question: Mutex<Option<String>>,
     pub mcp_tools: Mutex<Vec<crate::mcp::manager::Offered>>,
+    pub procs: Mutex<Vec<crate::agent::procs::Proc>>,
 }
 
 impl Live {
@@ -65,6 +83,7 @@ impl Live {
             undo: Mutex::new(Vec::new()),
             question: Mutex::new(None),
             mcp_tools: Mutex::new(Vec::new()),
+            procs: Mutex::new(Vec::new()),
         }
     }
 
@@ -89,26 +108,56 @@ impl Live {
             ("busy", Value::Bool(st.busy)),
             ("status", s(&st.status)),
             ("fill", Value::Int(st.fill)),
-            (
-                "steers",
-                Value::Arr(
-                    st.steers
-                        .iter()
-                        .map(|x| obj(vec![("id", s(&x.id)), ("text", s(&x.text))]))
-                        .collect(),
-                ),
-            ),
+            ("steers", steers_json(&st.steers)),
         ])
     }
 
-    pub fn add_steer(&self, text: &str) -> String {
+    pub fn add_steer(&self, text: &str, attachments: Vec<store::Attachment>) -> String {
         let id = crate::store::new_id();
         let mut st = self.state.lock().unwrap();
         st.steers.push(Steer {
             id: id.clone(),
             text: text.to_string(),
+            attachments,
         });
         id
+    }
+
+    pub fn has_steers(&self) -> bool {
+        !self.state.lock().unwrap().steers.is_empty()
+    }
+
+    pub fn delete_steer(&self, id: &str) -> Option<Steer> {
+        let mut st = self.state.lock().unwrap();
+        let idx = st.steers.iter().position(|x| x.id == id)?;
+        Some(st.steers.remove(idx))
+    }
+
+    /// Swap a queued message one slot earlier (dir < 0) or later (dir > 0).
+    pub fn move_steer(&self, id: &str, dir: i64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(idx) = st.steers.iter().position(|x| x.id == id) else {
+            return false;
+        };
+        let target = idx as i64 + if dir < 0 { -1 } else { 1 };
+        if target < 0 || target as usize >= st.steers.len() {
+            return false;
+        }
+        st.steers.swap(idx, target as usize);
+        true
+    }
+
+    /// Move a queued message to the front so the next turn takes it first.
+    pub fn front_steer(&self, id: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(idx) = st.steers.iter().position(|x| x.id == id) else {
+            return false;
+        };
+        if idx > 0 {
+            let chosen = st.steers.remove(idx);
+            st.steers.insert(0, chosen);
+        }
+        true
     }
 
     /// Take the oldest queued steer, for the preflight to absorb.
@@ -163,12 +212,33 @@ mod tests {
     #[test]
     fn steers_queue_in_order() {
         let live = Live::new(store::Session::default());
-        let a = live.add_steer("one");
-        live.add_steer("two");
+        let a = live.add_steer("one", Vec::new());
+        live.add_steer("two", Vec::new());
         assert!(!a.is_empty());
         assert_eq!(live.take_steer().unwrap().text, "one");
         assert_eq!(live.take_steer().unwrap().text, "two");
         assert!(live.take_steer().is_none());
+    }
+
+    #[test]
+    fn steers_reorder_and_delete_by_id() {
+        let live = Live::new(store::Session::default());
+        let a = live.add_steer("one", Vec::new());
+        let b = live.add_steer("two", Vec::new());
+        assert!(live.move_steer(&b, -1));
+        let order: Vec<String> = live
+            .state
+            .lock()
+            .unwrap()
+            .steers
+            .iter()
+            .map(|x| x.text.clone())
+            .collect();
+        assert_eq!(order, vec!["two", "one"]);
+        assert!(live.front_steer(&a));
+        assert_eq!(live.take_steer().unwrap().text, "one");
+        assert!(live.delete_steer(&b).is_some());
+        assert!(live.delete_steer(&b).is_none());
     }
 
     #[test]
