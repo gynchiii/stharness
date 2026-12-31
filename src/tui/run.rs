@@ -297,6 +297,7 @@ pub fn run(opt: Options) -> Result<(), String> {
                 m.view_rows = parts.meta.view_rows;
                 m.total_rows = parts.meta.total_rows;
                 m.scroll = parts.meta.scroll;
+                m.queue_hits = parts.meta.queue_hits.clone();
                 m.box_top = parts.meta.box_top;
                 m.box_rows = parts.meta.box_rows;
                 // Only changed rows are emitted; unchanged card rows keep
@@ -1098,6 +1099,122 @@ fn slash_text() -> &'static str {
     "slash"
 }
 
+fn open_queue(m: &mut Model) {
+    if m.steers.is_empty() {
+        m.notice = Some("No queued prompts".into());
+        m.notice_err = false;
+        return;
+    }
+    if m.steers.len() == 1 {
+        m.overlay = Overlay::QueueActions {
+            steer: m.steers[0].id.clone(),
+            index: 0,
+        };
+    } else {
+        m.overlay = Overlay::Queue { index: 0 };
+    }
+}
+
+fn apply_queue_action(c: &Client, m: &mut Model, steer_id: &str, action: &str) {
+    if m.session_id.is_empty() {
+        return;
+    }
+    match action {
+        "Force send now" => match c.steer_now(&m.session_id, steer_id) {
+            Ok(_) => {
+                m.overlay = Overlay::None;
+                m.notice = Some("Sending queued message now".into());
+                m.notice_err = false;
+            }
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        },
+        "Edit message" => {
+            let Some(idx) = m.steers.iter().position(|s| s.id == steer_id) else {
+                m.overlay = Overlay::None;
+                m.notice = Some("That message was already sent".into());
+                m.notice_err = true;
+                return;
+            };
+            let st = m.steers[idx].clone();
+            match c.delete_steer(&m.session_id, steer_id) {
+                Ok(_) => {
+                    m.steers.remove(idx);
+                    m.overlay = Overlay::None;
+                    m.input = st.text.clone();
+                    m.cursor = m.input.chars().count();
+                    m.input_scroll.set(0);
+                    m.input_follow.set(true);
+                    m.hist_idx = -1;
+                    m.slash_index = 0;
+                    m.mention_index = 0;
+                    m.clear_input_selection();
+                    m.attachments.clear();
+                    m.attach_seq = 0;
+                    for att in &st.attachments {
+                        if att.path.is_empty() || std::fs::metadata(&att.path).is_err() {
+                            continue;
+                        }
+                        let is_image =
+                            att.kind == "image" || crate::tui::attach::is_image_path(&att.path);
+                        m.attach_seq += 1;
+                        let kind = if is_image { "Image" } else { "File" };
+                        let tag = format!("[{} {}]", kind, m.attach_seq);
+                        let name = std::path::Path::new(&att.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| att.path.clone());
+                        m.attachments.push(crate::tui::model::PendingAttachment {
+                            tag,
+                            name,
+                            path: att.path.clone(),
+                            is_image,
+                        });
+                    }
+                    m.notice = Some("Removed from queue for editing: press Enter to send".into());
+                    m.notice_err = false;
+                }
+                Err(e) => {
+                    m.notice = Some(e);
+                    m.notice_err = true;
+                }
+            }
+        }
+        "Move up in queue" | "Move down in queue" => {
+            let dir = if action == "Move up in queue" { -1 } else { 1 };
+            match c.move_steer(&m.session_id, steer_id, dir) {
+                Ok(_) => {
+                    if let Some(idx) = m.steers.iter().position(|s| s.id == steer_id) {
+                        let target = idx as i64 + dir;
+                        if target >= 0 && (target as usize) < m.steers.len() {
+                            m.steers.swap(idx, target as usize);
+                        }
+                    }
+                }
+                Err(e) => {
+                    m.notice = Some(e);
+                    m.notice_err = true;
+                }
+            }
+        }
+        "Delete from queue" => match c.delete_steer(&m.session_id, steer_id) {
+            Ok(_) => {
+                m.steers.retain(|s| s.id != steer_id);
+                m.overlay = Overlay::None;
+                m.notice = Some("Deleted queued message".into());
+                m.notice_err = false;
+            }
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        },
+        _ => {}
+    }
+}
+
 fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
     let (cmd, rest) = match text.split_once(char::is_whitespace) {
         Some((a, b)) => (a, b.trim()),
@@ -1331,6 +1448,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                         m.session = None;
                         m.session_id.clear();
                         m.items.clear();
+                        m.steers.clear();
                         refresh_project_files(m);
                         refresh_sessions(c, m);
                         m.load_draft();
@@ -1348,9 +1466,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
         "/todos" | "/tasks" => open_drawer(m, 0),
         "/subagents" => open_drawer(m, 1),
         "/ps" | "/proc" | "/processes" => open_drawer(m, 2),
-        "/queue" => {
-            m.notice = Some("No queued prompts".into());
-        }
+        "/queue" => open_queue(m),
         "/model" => {
             let model = m.model_name();
             if model.is_empty() {
@@ -1908,6 +2024,7 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     m.session = None;
                     m.session_id.clear();
                     m.items.clear();
+                    m.steers.clear();
                     refresh_project_files(m);
                     refresh_sessions(c, m);
                     m.load_draft();
@@ -2155,6 +2272,64 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     };
                 }
             }
+        },
+        Overlay::Queue { index } => match k.name.as_str() {
+            "esc" => m.overlay = Overlay::None,
+            "up" => {
+                m.overlay = Overlay::Queue {
+                    index: index.saturating_sub(1),
+                };
+            }
+            "down" => {
+                let n = m.steers.len();
+                m.overlay = Overlay::Queue {
+                    index: (index + 1).min(n.saturating_sub(1)),
+                };
+            }
+            "enter" => {
+                if let Some(st) = m.steers.get(index) {
+                    let id = st.id.clone();
+                    m.overlay = Overlay::QueueActions {
+                        steer: id,
+                        index: 0,
+                    };
+                } else {
+                    m.overlay = Overlay::None;
+                }
+            }
+            _ if k.is("d") => {
+                if let Some(st) = m.steers.get(index) {
+                    let id = st.id.clone();
+                    apply_queue_action(c, m, &id, "Delete from queue");
+                }
+            }
+            _ => {}
+        },
+        Overlay::QueueActions { steer, index } => match k.name.as_str() {
+            "esc" => m.overlay = Overlay::None,
+            "up" => {
+                m.overlay = Overlay::QueueActions {
+                    steer,
+                    index: index.saturating_sub(1),
+                };
+            }
+            "down" => {
+                let n = m.queue_actions(&steer).len();
+                m.overlay = Overlay::QueueActions {
+                    steer,
+                    index: (index + 1).min(n.saturating_sub(1)),
+                };
+            }
+            "enter" => {
+                let actions = m.queue_actions(&steer);
+                if let Some((name, _)) = actions.get(index) {
+                    let name = *name;
+                    apply_queue_action(c, m, &steer, name);
+                } else {
+                    m.overlay = Overlay::None;
+                }
+            }
+            _ => {}
         },
         Overlay::Verbosity { index } => match k.name.as_str() {
             "esc" => m.overlay = Overlay::None,
@@ -2557,6 +2732,20 @@ fn handle_mouse(_c: &Client, m: &mut Model, k: &Key) {
     if btn != 0 {
         return;
     }
+    if let Some((_, _, idx)) = m
+        .queue_hits
+        .iter()
+        .find(|(top, bot, _)| k.y >= *top && k.y <= *bot)
+        .copied()
+    {
+        if let Some(st) = m.steers.get(idx) {
+            m.overlay = Overlay::QueueActions {
+                steer: st.id.clone(),
+                index: 0,
+            };
+        }
+        return;
+    }
     let in_box = m.box_rows > 0 && k.y >= m.box_top && k.y < m.box_top + m.box_rows;
     if in_box {
         m.clear_chat_selection();
@@ -2599,6 +2788,7 @@ mod tests {
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
         m.scroll = meta.scroll;
+        m.queue_hits = meta.queue_hits;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }
@@ -2937,6 +3127,93 @@ mod tests {
         assert_eq!(m.notice.as_deref(), Some("Press Ctrl+C again to quit"));
         handle_key(&c, &mut m, kitty(b"\x1b[99;5u"), &mut quit);
         assert!(quit);
+    }
+
+    #[test]
+    fn queued_messages_render_as_cards_and_click_opens_actions() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.status = "streaming".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "hi".into(),
+            ..Default::default()
+        });
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![
+                    json::obj(vec![("id", s("q1")), ("text", s("queued prompt"))]),
+                    json::obj(vec![("id", s("q2")), ("text", s("second prompt"))]),
+                ]),
+            ),
+        ]));
+        assert_eq!(m.steers.len(), 2);
+        let (_, _, meta) = view::render_frame_meta(&m);
+        m.queue_hits = meta.queue_hits.clone();
+        assert_eq!(m.queue_hits.len(), 2, "queued cards own screen rows");
+        let plain = view::strip_ansi(&view::frame_text(&m));
+        assert!(plain.contains("QUEUED #1/2"), "{:?}", plain);
+        assert!(plain.contains("queued prompt"), "{:?}", plain);
+        let (top, _, _) = m.queue_hits[0];
+        let mut press = Key::named("mouse");
+        press.x = 10;
+        press.y = top;
+        press.down = true;
+        let mut quit = false;
+        handle_key(&c, &mut m, press, &mut quit);
+        assert!(
+            matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q1"),
+            "{:?}",
+            m.overlay
+        );
+        let overlay = view::strip_ansi(&view::frame_text(&m));
+        assert!(overlay.contains("Force send now"), "{:?}", overlay);
+        assert!(overlay.contains("Delete from queue"), "{:?}", overlay);
+        assert!(overlay.contains("Queued #1 of 2"), "{:?}", overlay);
+    }
+
+    #[test]
+    fn queue_slash_opens_the_list_and_single_queue_opens_actions() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        run_slash(&c, &mut m, "/queue");
+        assert_eq!(m.notice.as_deref(), Some("No queued prompts"));
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![json::obj(vec![
+                    ("id", s("q1")),
+                    ("text", s("only one")),
+                ])]),
+            ),
+        ]));
+        run_slash(&c, &mut m, "/queue");
+        assert!(matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q1"));
+        m.overlay = Overlay::None;
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![
+                    json::obj(vec![("id", s("q1")), ("text", s("one"))]),
+                    json::obj(vec![("id", s("q2")), ("text", s("two"))]),
+                ]),
+            ),
+        ]));
+        run_slash(&c, &mut m, "/queue");
+        assert_eq!(m.overlay, Overlay::Queue { index: 0 });
+        let mut quit = false;
+        handle_overlay_key(&c, &mut m, &Key::named("down"), &mut quit);
+        assert_eq!(m.overlay, Overlay::Queue { index: 1 });
+        handle_overlay_key(&c, &mut m, &Key::named("enter"), &mut quit);
+        assert!(matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q2"));
     }
 
     #[test]

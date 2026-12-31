@@ -24,6 +24,14 @@ pub fn status_event(status: &str, fill: i64) -> Value {
     ])
 }
 
+/// The queue changed: browsers redraw their queued prompt cards from this.
+pub fn queued_event(steers: &[crate::agent::session::Steer]) -> Value {
+    obj(vec![
+        ("type", s("queued")),
+        ("steers", crate::agent::session::steers_json(steers)),
+    ])
+}
+
 pub fn delta_event(text: &str) -> Value {
     obj(vec![("type", s("delta")), ("text", s(text))])
 }

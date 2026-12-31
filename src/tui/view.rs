@@ -306,6 +306,7 @@ pub struct FrameMeta {
     pub box_top: usize,
     pub box_rows: usize,
     pub scroll: usize,
+    pub queue_hits: Vec<(usize, usize, usize)>,
 }
 
 /// Renders the frame and returns, for every terminal row, the transcript item
@@ -352,7 +353,7 @@ pub fn render_frame_parts(m: &Model) -> FrameParts {
         BOX_LEFT
     };
 
-    let dock = dock_lines(m, w, left, th);
+    let (dock, dock_queue_hits) = dock_lines(m, w, left, th);
     let card = m.permission.is_some() || m.question.is_some();
     let (mut box_rows, cursor_row, cursor_col, cursor_visible) =
         composer_box(m, w, h, th, left, card);
@@ -428,6 +429,13 @@ pub fn render_frame_parts(m: &Model) -> FrameParts {
         }
     }
     frame.extend(dock);
+    if !blank {
+        let dock_base = header_len + trans_rows;
+        for (a, b, idx) in dock_queue_hits {
+            meta.queue_hits
+                .push((dock_base + a + 1, dock_base + b + 1, idx));
+        }
+    }
     if !blank && !box_rows.is_empty() && view_total > trans_rows && view_start < view_max_start {
         let below = view_total - trans_rows - view_start;
         box_rows[0] = patch_scroll_badge(&box_rows[0], below, w, left, th);
@@ -896,8 +904,66 @@ fn footer_line(m: &Model, w: usize, th: &Theme) -> String {
     format!("{}{}{}{}", left, " ".repeat(gap), right, RESET)
 }
 
-fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
+fn queued_cards(
+    m: &Model,
+    w: usize,
+    left: usize,
+    th: &Theme,
+) -> (Vec<String>, Vec<(usize, usize, usize)>) {
     let mut out: Vec<String> = Vec::new();
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    if empty(m) || m.steers.is_empty() {
+        return (out, hits);
+    }
+    let content_w = w.saturating_sub(2 * left + 6).max(8);
+    let head = format!("{}◆{}", th.warn, RESET);
+    let cont = format!("{}│{}", th.warn, RESET);
+    for (i, st) in m.steers.iter().enumerate() {
+        let start = out.len();
+        let tag = if m.steers.len() > 1 {
+            format!("QUEUED #{}/{}", i + 1, m.steers.len())
+        } else {
+            "QUEUED".to_string()
+        };
+        let mut body: Vec<String> = vec![format!(
+            "{}{}{}{} · {}click to manage{}",
+            BOLD, th.warn, tag, RESET, th.subtle, RESET
+        )];
+        let text = if st.text.trim().is_empty() {
+            "(no text)"
+        } else {
+            st.text.trim()
+        };
+        let wrapped = wrap_text(text, content_w);
+        for l in wrapped.iter().take(2) {
+            body.push(format!("{}{}{}", th.text, l, RESET));
+        }
+        if wrapped.len() > 2 {
+            body.push(format!("{}…{}", th.muted, RESET));
+        }
+        if !st.attachments.is_empty() {
+            body.push(format!(
+                "{}({} attachment(s)){}",
+                th.subtle,
+                st.attachments.len(),
+                RESET
+            ));
+        }
+        let card = frame_message_card(&body, w, left, &th.bg_card, &head, &cont, th);
+        out.extend(card);
+        hits.push((start, out.len().saturating_sub(1), i));
+    }
+    (out, hits)
+}
+
+fn dock_lines(
+    m: &Model,
+    w: usize,
+    left: usize,
+    th: &Theme,
+) -> (Vec<String>, Vec<(usize, usize, usize)>) {
+    let mut out: Vec<String> = Vec::new();
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
     if let Some(notice) = &m.notice {
         let col = if m.notice_err {
             th.red.as_str()
@@ -959,6 +1025,14 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
             parts.join(&format!("{}  │  {}", th.muted, RESET))
         ));
     }
+    let (qlines, qhits) = queued_cards(m, w, left, th);
+    if !qlines.is_empty() {
+        let base = out.len();
+        for (a, b, idx) in qhits {
+            hits.push((base + a, base + b, idx));
+        }
+        out.extend(qlines);
+    }
     for block in dock_blocks(m, w.saturating_sub(2 * BOX_LEFT + 6).max(1), th) {
         let card = indent_card(&block, &th.bg_card, &th.warn);
         let spanned = card
@@ -968,7 +1042,7 @@ fn dock_lines(m: &Model, w: usize, left: usize, th: &Theme) -> Vec<String> {
         out.extend(spanned);
         out.push(String::new());
     }
-    out
+    (out, hits)
 }
 
 fn indent_card(lines: &[String], _bg: &str, bar: &str) -> Vec<String> {
@@ -4141,6 +4215,72 @@ fn build_overlay(
             );
             Some((b, t, l, false))
         }
+        Overlay::Queue { index } => {
+            let items: Vec<PaletteItem> = m
+                .steers
+                .iter()
+                .enumerate()
+                .map(|(i, st)| {
+                    let text = one_line(&st.text);
+                    let label = if text.is_empty() && !st.attachments.is_empty() {
+                        format!("({} attachment(s))", st.attachments.len())
+                    } else if text.is_empty() {
+                        "(empty)".to_string()
+                    } else {
+                        clip_plain(&text, 44)
+                    };
+                    PaletteItem {
+                        name: label,
+                        badge: format!("#{}", i + 1),
+                        category: String::new(),
+                        hint: format!("Queued #{} of {}", i + 1, m.steers.len()),
+                        active: false,
+                    }
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Queued messages",
+                false,
+                "",
+                &format!("{} waiting in queue", m.steers.len()),
+                &items,
+                cur,
+                "↑↓ move · Enter actions · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
+        Overlay::QueueActions { steer, index } => {
+            let actions = m.queue_actions(steer);
+            let pos = m.steers.iter().position(|s| s.id == *steer).unwrap_or(0);
+            let items: Vec<PaletteItem> = actions
+                .iter()
+                .map(|(name, hint)| PaletteItem {
+                    name: name.to_string(),
+                    badge: String::new(),
+                    category: String::new(),
+                    hint: hint.to_string(),
+                    active: false,
+                })
+                .collect();
+            let cur = (*index).min(items.len().saturating_sub(1));
+            let (b, t, l) = palette_box(
+                "Queued message",
+                false,
+                "",
+                &format!("Queued #{} of {}", pos + 1, m.steers.len()),
+                &items,
+                cur,
+                "↑↓ move · Enter run · Esc close",
+                w,
+                h,
+                th,
+            );
+            Some((b, t, l, false))
+        }
         Overlay::Verbosity { index } => {
             let levels: [(&str, &str, &str); 3] = [
                 (
@@ -4592,7 +4732,7 @@ mod tests {
     fn notices_align_with_the_composer_margin() {
         let mut m = Model::new(100, 30, "0.6.0", "");
         m.notice = Some("Press Ctrl+C again to quit".into());
-        let rows = dock_lines(&m, 100, 8, &m.theme);
+        let (rows, _) = dock_lines(&m, 100, 8, &m.theme);
         assert!(rows[0].starts_with("        "));
         assert!(rows[0].contains("● Press Ctrl+C again to quit"));
     }
