@@ -2,13 +2,22 @@
 //! point outside it and the state folder.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::json::Value;
 use crate::tools::truncate::truncate;
 use crate::tools::{Result_, Runner};
 
-const FIND_MAX_FILES: usize = 200;
-const FIND_MAX_MATCHES: usize = 200;
+/// Bounds matching ripgrep-style searches: one page of results by default,
+/// a hard time and file budget, and a cap on how much of one file is scanned.
+const DEFAULT_SEARCH_LIMIT: usize = 100;
+const MAX_SEARCH_LIMIT: usize = 200;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SCAN_FILES: usize = 50_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 << 20;
+const MAX_MATCH_LINE_CHARS: usize = 2_000;
 const CLIP: usize = 300;
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -21,7 +30,11 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 impl Runner {
-    pub fn grep(&self, args: &Value) -> std::result::Result<Result_, String> {
+    pub fn grep(
+        &self,
+        args: &Value,
+        cancel: &Arc<AtomicBool>,
+    ) -> std::result::Result<Result_, String> {
         // Accept both `text` (documented in tool_grep.md) and `pattern`.
         let mut text_pat = args
             .opt_str("text")
@@ -35,6 +48,10 @@ impl Runner {
                 name = "*".into();
             }
         }
+        let limit = args
+            .opt_int("limit")
+            .unwrap_or(DEFAULT_SEARCH_LIMIT as i64)
+            .clamp(1, MAX_SEARCH_LIMIT as i64) as usize;
         let inside = args.opt_str("path").unwrap_or_default();
         let target = if inside.is_empty() {
             self.root.clone()
@@ -54,11 +71,15 @@ impl Runner {
             Some(SimpleRegex::new_glob(&name)?)
         };
 
+        let started = Instant::now();
+        let mut scanned_files = 0usize;
+        let mut skipped_large = 0usize;
         let mut files: Vec<String> = Vec::new();
         let mut lines: Vec<(String, usize, String)> = Vec::new();
-        let mut matches = 0usize;
+        let mut truncated = false;
 
-        let mut scan_file = |p: &Path| {
+        let mut scan_file = |p: &Path| -> std::result::Result<bool, String> {
+            check_search(cancel, started)?;
             let rel = self.rel(&p.to_string_lossy());
             let base = p
                 .file_name()
@@ -66,50 +87,78 @@ impl Runner {
                 .unwrap_or_default();
             if let Some(nm) = &name_matcher {
                 if !nm.matches(&base) {
-                    return;
+                    return Ok(false);
                 }
             }
-            if files.len() >= FIND_MAX_FILES {
-                return;
+            scanned_files += 1;
+            if scanned_files > MAX_SCAN_FILES {
+                return Err(format!(
+                    "grep stopped after {} files: use a more specific path, name or pattern",
+                    MAX_SCAN_FILES
+                ));
             }
-            if let Some(m) = &matcher {
-                let Ok(text) = std::fs::read_to_string(p) else {
-                    return;
-                };
-                if text.as_bytes().contains(&0) {
-                    return;
+            let Some(m) = &matcher else {
+                if files.len() >= limit {
+                    truncated = true;
+                    return Ok(true);
                 }
-                let mut found = false;
-                for (i, line) in text.lines().enumerate() {
-                    if m.matches(line) {
-                        found = true;
-                        matches += 1;
-                        if lines.len() < FIND_MAX_MATCHES {
-                            lines.push((rel.clone(), i + 1, clip(line)));
-                        }
-                    }
-                }
-                if found {
-                    files.push(rel);
-                }
-            } else {
                 files.push(rel);
-                matches += 1;
+                return Ok(false);
+            };
+            let Ok(meta) = std::fs::metadata(p) else {
+                return Ok(false);
+            };
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                skipped_large += 1;
+                return Ok(false);
             }
+            let Ok(text) = std::fs::read_to_string(p) else {
+                return Ok(false);
+            };
+            if text.as_bytes().contains(&0) {
+                return Ok(false);
+            }
+            let mut file_pushed = false;
+            for (i, line) in text.lines().enumerate() {
+                if i % 128 == 0 {
+                    check_search(cancel, started)?;
+                }
+                let clipped_line: String;
+                let hay = if line.chars().nth(MAX_MATCH_LINE_CHARS).is_some() {
+                    clipped_line = line.chars().take(MAX_MATCH_LINE_CHARS).collect();
+                    clipped_line.as_str()
+                } else {
+                    line
+                };
+                if m.matches(hay) {
+                    if !file_pushed {
+                        files.push(rel.clone());
+                        file_pushed = true;
+                    }
+                    if lines.len() >= limit {
+                        truncated = true;
+                        return Ok(true);
+                    }
+                    lines.push((rel.clone(), i + 1, clip(line)));
+                }
+            }
+            Ok(false)
         };
 
         if meta.is_file() {
-            scan_file(Path::new(&target));
+            let _ = scan_file(Path::new(&target))?;
         } else {
             let explicit_path = !inside.is_empty();
             let mut stack = vec![PathBuf::from(&target)];
-            while let Some(dir) = stack.pop() {
+            'walk: while let Some(dir) = stack.pop() {
+                check_search(cancel, started)?;
                 let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
                 };
                 let mut entries: Vec<_> = entries.flatten().collect();
                 entries.sort_by_key(|e| e.file_name());
                 for e in entries {
+                    check_search(cancel, started)?;
                     let p = e.path();
                     let name_os = e.file_name();
                     let base = name_os.to_string_lossy();
@@ -131,7 +180,9 @@ impl Runner {
                             continue;
                         }
                     }
-                    scan_file(&p);
+                    if scan_file(&p)? {
+                        break 'walk;
+                    }
                 }
             }
         }
@@ -142,22 +193,32 @@ impl Runner {
                 out.push_str(f);
                 out.push('\n');
             }
-            out.push_str(&format!("{}\n", count(files.len(), "file", "files")));
+            if truncated {
+                out.push_str(&format!(
+                    "... results truncated: showing first {} files. Use a more specific path, name or limit.\n",
+                    files.len()
+                ));
+            } else {
+                out.push_str(&format!("{}\n", count(files.len(), "file", "files")));
+            }
         } else if files.is_empty() {
             out.push_str("No matches.\n");
         } else {
-            out.push_str(&format!(
-                "{} in {}\n",
-                count(matches, "match", "matches"),
-                count(files.len(), "file", "files")
-            ));
-            let mut shown = 0usize;
+            if truncated {
+                out.push_str(&format!(
+                    "more than {} matches in {}\n",
+                    limit,
+                    count(files.len(), "file", "files")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} in {}\n",
+                    count(lines.len(), "match", "matches"),
+                    count(files.len(), "file", "files")
+                ));
+            }
             let mut last_file = String::new();
             for (file, lineno, text) in &lines {
-                if shown >= 100 {
-                    out.push_str(&format!("... {} more matches\n", matches - shown));
-                    break;
-                }
                 if file != &last_file {
                     out.push('\n');
                     out.push_str(file);
@@ -165,16 +226,41 @@ impl Runner {
                     last_file = file.clone();
                 }
                 out.push_str(&format!("  {}: {}\n", lineno, text.trim()));
-                shown += 1;
+            }
+            if truncated {
+                out.push_str(&format!(
+                    "... results truncated: showing first {} matches. Use a more specific path, name or limit.\n",
+                    lines.len()
+                ));
             }
         }
-        let (output, truncated) = truncate(&out, self.output_limit);
+        if skipped_large > 0 {
+            out.push_str(&format!(
+                "{} larger than {} MB skipped\n",
+                count(skipped_large, "file", "files"),
+                MAX_SEARCH_FILE_BYTES / (1 << 20)
+            ));
+        }
+        let (output, byte_cut) = truncate(&out, self.output_limit);
         Ok(Result_ {
             output,
-            truncated,
+            truncated: truncated || byte_cut || skipped_large > 0,
             ..Default::default()
         })
     }
+}
+
+fn check_search(cancel: &AtomicBool, started: Instant) -> std::result::Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("grep stopped".into());
+    }
+    if started.elapsed() >= SEARCH_TIMEOUT {
+        return Err(format!(
+            "grep timed out after {} seconds: use a more specific path or pattern",
+            SEARCH_TIMEOUT.as_secs()
+        ));
+    }
+    Ok(())
 }
 
 fn clip(line: &str) -> String {
@@ -352,51 +438,47 @@ fn fold_char(c: char, ci: bool) -> char {
 }
 
 fn branch_matches(b: &Branch, chars: &[char]) -> bool {
+    // A position table keeps wildcard matching linear in pattern times line
+    // length, so repeated `.*` cannot backtrack exponentially on long lines.
+    let n = chars.len();
+    let mut cur = vec![false; n + 1];
     if b.anchored_start {
-        return match_from(&b.atoms, b.anchored_end, 0, chars, 0);
+        cur[0] = true;
+    } else {
+        cur.fill(true);
     }
-    for i in 0..=chars.len() {
-        if match_from(&b.atoms, b.anchored_end, 0, chars, i) {
-            return true;
-        }
-    }
-    false
-}
-
-fn match_from(atoms: &[Atom], anchored_end: bool, pi: usize, chars: &[char], ci: usize) -> bool {
-    if pi == atoms.len() {
-        return !anchored_end || ci == chars.len();
-    }
-    match atoms[pi] {
-        Atom::Wild => {
-            for skip in ci..=chars.len() {
-                if match_from(atoms, anchored_end, pi + 1, chars, skip) {
-                    return true;
+    for atom in &b.atoms {
+        let mut next = vec![false; n + 1];
+        if matches!(atom, Atom::Wild) {
+            let mut any = false;
+            for j in 0..=n {
+                any = any || cur[j];
+                next[j] = any;
+            }
+        } else {
+            for j in 0..n {
+                if cur[j] && atom_matches(atom, chars[j]) {
+                    next[j + 1] = true;
                 }
             }
-            false
         }
-        Atom::Any => ci < chars.len() && match_from(atoms, anchored_end, pi + 1, chars, ci + 1),
-        Atom::Digit => {
-            ci < chars.len()
-                && chars[ci].is_ascii_digit()
-                && match_from(atoms, anchored_end, pi + 1, chars, ci + 1)
-        }
-        Atom::Word => {
-            ci < chars.len()
-                && (chars[ci].is_ascii_alphanumeric() || chars[ci] == '_')
-                && match_from(atoms, anchored_end, pi + 1, chars, ci + 1)
-        }
-        Atom::Space => {
-            ci < chars.len()
-                && chars[ci].is_whitespace()
-                && match_from(atoms, anchored_end, pi + 1, chars, ci + 1)
-        }
-        Atom::Literal(want) => {
-            ci < chars.len()
-                && chars[ci] == want
-                && match_from(atoms, anchored_end, pi + 1, chars, ci + 1)
-        }
+        cur = next;
+    }
+    if b.anchored_end {
+        cur[n]
+    } else {
+        cur.into_iter().any(|x| x)
+    }
+}
+
+fn atom_matches(atom: &Atom, c: char) -> bool {
+    match atom {
+        Atom::Any => true,
+        Atom::Wild => false,
+        Atom::Digit => c.is_ascii_digit(),
+        Atom::Word => c.is_ascii_alphanumeric() || c == '_',
+        Atom::Space => c.is_whitespace(),
+        Atom::Literal(want) => c == *want,
     }
 }
 
@@ -502,11 +584,12 @@ mod tests {
 
         let cfg = crate::config::defaults();
         let runner = Runner::new(root.to_str().unwrap(), &cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
         let res = runner
-            .grep(&obj(vec![
-                ("text", s("error|warn")),
-                ("path", s("prod.log")),
-            ]))
+            .grep(
+                &obj(vec![("text", s("error|warn")), ("path", s("prod.log"))]),
+                &cancel,
+            )
             .unwrap();
         assert!(
             res.output.contains("2: WARN something happened"),
@@ -516,12 +599,91 @@ mod tests {
         assert!(res.output.contains("4: ERROR boom"), "{}", res.output);
 
         let esc = runner
-            .grep(&obj(vec![
-                ("text", s(r"\[payments\]")),
-                ("path", s("prod.log")),
-            ]))
+            .grep(
+                &obj(vec![("text", s(r"\[payments\]")), ("path", s("prod.log"))]),
+                &cancel,
+            )
             .unwrap();
         assert!(esc.output.contains("3: [payments]"), "{}", esc.output);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_stops_at_limit_and_marks_results_truncated() {
+        let root = std::env::temp_dir().join(format!("st-grep-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let text: String = (1..=20).map(|i| format!("needle {}\n", i)).collect();
+        std::fs::write(root.join("big.txt"), text).unwrap();
+        let cfg = crate::config::defaults();
+        let runner = Runner::new(root.to_str().unwrap(), &cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = runner
+            .grep(
+                &obj(vec![
+                    ("text", s("needle")),
+                    ("path", s("big.txt")),
+                    ("limit", Value::Int(5)),
+                ]),
+                &cancel,
+            )
+            .unwrap();
+        assert!(res.truncated, "{}", res.output);
+        assert!(res.output.contains("needle 1"), "{}", res.output);
+        assert!(res.output.contains("needle 5"), "{}", res.output);
+        assert!(!res.output.contains("needle 6"), "{}", res.output);
+        assert!(res.output.contains("results truncated"), "{}", res.output);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_skips_large_files_and_reports_them() {
+        let root = std::env::temp_dir().join(format!("st-grep-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut text = String::from("needle\n");
+        text.push_str(&"x".repeat((MAX_SEARCH_FILE_BYTES as usize) + 8));
+        std::fs::write(root.join("huge.txt"), text).unwrap();
+        let cfg = crate::config::defaults();
+        let runner = Runner::new(root.to_str().unwrap(), &cfg);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let res = runner
+            .grep(
+                &obj(vec![("text", s("needle")), ("path", s("huge.txt"))]),
+                &cancel,
+            )
+            .unwrap();
+        assert!(res.truncated, "{}", res.output);
+        assert!(
+            res.output.contains("1 file larger than 2 MB skipped"),
+            "{}",
+            res.output
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_stops_immediately_when_canceled() {
+        let root = std::env::temp_dir().join(format!("st-grep-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "needle\n").unwrap();
+        let cfg = crate::config::defaults();
+        let runner = Runner::new(root.to_str().unwrap(), &cfg);
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = runner
+            .grep(&obj(vec![("text", s("needle"))]), &cancel)
+            .unwrap_err();
+        assert_eq!(err, "grep stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn greedy_regex_stays_linear_on_long_lines() {
+        let regex = SimpleRegex::new_case_insensitive(".*a.*a.*a.*a.*b").unwrap();
+        let line = "a".repeat(2_000);
+        let started = Instant::now();
+        assert!(!regex.matches(&line));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

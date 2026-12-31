@@ -4,6 +4,17 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.23 - 2026-12-31
+
+- Grep accepts `limit` with default 100 and cap 200, stops scanning once the
+  limit is exceeded, and reports truncated results.
+- Grep now has a 30 second timeout, a 50,000 file scan cap, a 2 MB per-file
+  cap with a note for skipped files, and a 2,000 character line match cap.
+- The regex matcher uses a linear position table, so repeated wildcards no
+  longer backtrack exponentially on long lines.
+
+See [`docs/releases/v0.6.23.md`](docs/releases/v0.6.23.md) for the release notes.
+
 ## v0.6.22 - 2026-12-31
 
 - Question cards with options now highlight one option and consume up and

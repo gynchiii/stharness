@@ -106,7 +106,7 @@ impl Runner {
         match name {
             "read" => self.read_file(args),
             "read_image" => self.read_image(args),
-            "grep" => self.grep(args),
+            "grep" => self.grep(args, cancel),
             "write" => self.write_file(args),
             "edit" => self.edit_file(args),
             "bash" => self.bash(args, cancel),
