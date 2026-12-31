@@ -315,7 +315,32 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     (s, r)
 }
 
+/// Per-row frame output plus the modal shadow and cursor suffix. The event
+/// loop repaints only rows that differ from the previous frame so steady rows
+/// keep their background untouched while the composer border animates.
+pub struct FrameParts {
+    pub rows: Vec<String>,
+    pub tail: String,
+    pub row_map: Vec<i64>,
+    pub meta: FrameMeta,
+}
+
 pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
+    let parts = render_frame_parts(m);
+    let mut out = String::new();
+    if m.sync_updates {
+        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    } else {
+        out.push_str("\x1b[?25l\x1b[H");
+    }
+    for (i, line) in parts.rows.iter().enumerate() {
+        out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+    }
+    out.push_str(&parts.tail);
+    (out, parts.row_map, parts.meta)
+}
+
+pub fn render_frame_parts(m: &Model) -> FrameParts {
     let h = m.height.max(10);
     let w = m.width.max(24);
     let th = &m.theme;
@@ -471,12 +496,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         frame = next;
     }
 
-    let mut out = String::new();
-    if m.sync_updates {
-        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
-    } else {
-        out.push_str("\x1b[?25l\x1b[H");
-    }
+    let mut rows: Vec<String> = Vec::with_capacity(h);
     let scrollbar = if !overlay_active && !blank && view_total > trans_rows {
         Some(scroll_thumb(view_start, trans_rows, view_total))
     } else {
@@ -494,13 +514,13 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
                     format!("{}{}{}", th.muted, "│", RESET)
                 };
                 let body = write_line(&frame[i], w - 1, &th.page);
-                out.push_str(&format!("\x1b[{};1H{}{}{}", i + 1, body, th.page, bar));
+                rows.push(format!("{}{}{}", body, th.page, bar));
                 continue;
             }
         }
-        let line = write_line(&frame[i], w, &th.page);
-        out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+        rows.push(write_line(&frame[i], w, &th.page));
     }
+    let mut tail = String::new();
     if let Some((top, oleft, box_w, box_h)) = shadow {
         // Drop shadow on the right and bottom edges of the modal gives the
         // window depth over the dimmed backdrop without a full screen box.
@@ -511,7 +531,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
             }
             if oleft + box_w + 1 <= w {
                 let sw = 2usize.min(w.saturating_sub(oleft + box_w));
-                out.push_str(&format!(
+                tail.push_str(&format!(
                     "\x1b[{};{}H{}{}{}",
                     row,
                     oleft + box_w + 1,
@@ -524,7 +544,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let bot_row = top + box_h + 1;
         if bot_row >= 1 && bot_row <= h && oleft + 3 <= w {
             let sw = box_w.min(w.saturating_sub(oleft + 2));
-            out.push_str(&format!(
+            tail.push_str(&format!(
                 "\x1b[{};{}H{}{}{}",
                 bot_row,
                 oleft + 3,
@@ -538,14 +558,14 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
         if m.sync_updates {
-            out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
+            tail.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
         } else {
-            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
+            tail.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
         }
     } else if m.sync_updates {
-        out.push_str("\x1b[?25l\x1b[?2026l");
+        tail.push_str("\x1b[?25l\x1b[?2026l");
     } else {
-        out.push_str("\x1b[?25l");
+        tail.push_str("\x1b[?25l");
     }
     let mut row_map = vec![-1i64; h];
     if !blank {
@@ -556,7 +576,12 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
             }
         }
     }
-    (out, row_map, meta)
+    FrameParts {
+        rows,
+        tail,
+        row_map,
+        meta,
+    }
 }
 
 pub fn scroll_thumb(start: usize, view: usize, total: usize) -> (usize, usize) {
@@ -4509,6 +4534,37 @@ mod tests {
     #[test]
     fn width_ignores_ansi() {
         assert_eq!(width_of("\x1b[38;2;1;2;3mabc\x1b[0m"), 3);
+    }
+
+    #[test]
+    fn border_animation_repaints_only_composer_rows() {
+        let mut m = Model::new(100, 30, "0.6.0", "");
+        m.busy = true;
+        m.session_id = "s1".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "ship it".into(),
+            ..Default::default()
+        });
+        m.items.push(crate::tui::model::Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "on it".into(),
+            ..Default::default()
+        });
+        m.tick = 0;
+        let first = render_frame_parts(&m);
+        m.tick = 1;
+        let second = render_frame_parts(&m);
+        let top = first.meta.box_top - 1;
+        let bottom = top + first.meta.box_rows;
+        for i in 0..first.rows.len() {
+            if i < top || i >= bottom {
+                assert_eq!(first.rows[i], second.rows[i], "row {} changed", i + 1);
+            }
+        }
+        assert!(first.rows[top..bottom] != second.rows[top..bottom]);
     }
 
     #[test]

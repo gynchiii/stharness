@@ -134,6 +134,8 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut last_draw = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_clock = Instant::now();
+    let mut last_rows: Vec<String> = Vec::new();
+    let mut last_size: Option<(usize, usize)> = None;
     let mut quit = false;
 
     while !quit {
@@ -289,14 +291,32 @@ pub fn run(opt: Options) -> Result<(), String> {
             let animate = m.busy || m.overlay_changes_theme();
             let frame_due = last_draw.elapsed() >= FRAME_INTERVAL;
             if immediate_dirty || ((dirty || animate) && frame_due) {
-                let (frame, rows, meta) = view::render_frame_meta(&m);
-                m.row_item = rows;
-                m.header_rows = meta.header_rows;
-                m.view_rows = meta.view_rows;
-                m.total_rows = meta.total_rows;
-                m.scroll = meta.scroll;
-                m.box_top = meta.box_top;
-                m.box_rows = meta.box_rows;
+                let parts = view::render_frame_parts(&m);
+                m.row_item = parts.row_map;
+                m.header_rows = parts.meta.header_rows;
+                m.view_rows = parts.meta.view_rows;
+                m.total_rows = parts.meta.total_rows;
+                m.scroll = parts.meta.scroll;
+                m.box_top = parts.meta.box_top;
+                m.box_rows = parts.meta.box_rows;
+                // Only changed rows are emitted; unchanged card rows keep
+                // their background cells untouched during border animation.
+                let size = (m.width, m.height);
+                let full = last_size != Some(size) || last_rows.len() != parts.rows.len();
+                let mut frame = String::new();
+                if m.sync_updates {
+                    frame.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+                } else {
+                    frame.push_str("\x1b[?25l\x1b[H");
+                }
+                for (i, line) in parts.rows.iter().enumerate() {
+                    if full || last_rows.get(i) != Some(line) {
+                        frame.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+                    }
+                }
+                frame.push_str(&parts.tail);
+                last_rows = parts.rows;
+                last_size = Some(size);
                 let mut out = std::io::stdout();
                 let _ = out.write_all(frame.as_bytes());
                 let _ = out.flush();
