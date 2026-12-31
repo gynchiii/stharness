@@ -294,6 +294,7 @@ pub fn run(opt: Options) -> Result<(), String> {
                 m.header_rows = meta.header_rows;
                 m.view_rows = meta.view_rows;
                 m.total_rows = meta.total_rows;
+                m.scroll = meta.scroll;
                 m.box_top = meta.box_top;
                 m.box_rows = meta.box_rows;
                 let mut out = std::io::stdout();
@@ -2560,6 +2561,7 @@ mod tests {
         m.header_rows = meta.header_rows;
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
+        m.scroll = meta.scroll;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }

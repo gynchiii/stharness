@@ -305,6 +305,7 @@ pub struct FrameMeta {
     pub total_rows: usize,
     pub box_top: usize,
     pub box_rows: usize,
+    pub scroll: usize,
 }
 
 /// Renders the frame and returns, for every terminal row, the transcript item
@@ -364,7 +365,18 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         sync_transcript_cache(&mut cache, m, w, th);
         let total = cache.total_rows();
         let max_start = total.saturating_sub(trans_rows);
-        let start = max_start.saturating_sub(m.scroll).min(max_start);
+        // A wheel scroll pins the top row of the view until it reaches the
+        // bottom again, so streaming text below never drags the reader away.
+        let pinned = m.scroll > 0 && m.total_rows > 0 && m.view_rows > 0;
+        let start = if pinned {
+            m.total_rows
+                .saturating_sub(m.view_rows)
+                .saturating_sub(m.scroll)
+                .min(max_start)
+        } else {
+            max_start.saturating_sub(m.scroll).min(max_start)
+        };
+        meta.scroll = max_start.saturating_sub(start);
         view_start = start;
         view_total = total;
         view_max_start = max_start;
@@ -4733,6 +4745,59 @@ mod tests {
             !frame.contains(";80H"),
             "scrollbar must be rendered in one pass without second-pass cursor jumps"
         );
+    }
+
+    #[test]
+    fn streaming_content_keeps_a_scrolled_up_view_anchored() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        for i in 0..40 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let (_, _, meta1) = render_frame_meta(&m);
+        m.total_rows = meta1.total_rows;
+        m.view_rows = meta1.view_rows;
+        m.scroll = 10;
+        let (_, _, meta2) = render_frame_meta(&m);
+        assert_eq!(meta2.scroll, 10);
+        let max2 = meta2.total_rows.saturating_sub(meta2.view_rows);
+        let top_before = m.transcript_plain_lines()[max2 - 10].clone();
+        m.total_rows = meta2.total_rows;
+        m.view_rows = meta2.view_rows;
+        m.scroll = meta2.scroll;
+        for i in 40..60 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let (_, _, meta3) = render_frame_meta(&m);
+        assert!(
+            meta3.scroll > meta2.scroll,
+            "scroll distance grows as content appends"
+        );
+        let max3 = meta3.total_rows.saturating_sub(meta3.view_rows);
+        let top_after = m.transcript_plain_lines()[max3 - meta3.scroll].clone();
+        assert_eq!(top_after, top_before, "the same row stays at the top");
+        // Reaching the bottom re-attaches the view so streaming follows again.
+        m.total_rows = meta3.total_rows;
+        m.view_rows = meta3.view_rows;
+        m.scroll = 0;
+        m.items.push(Item {
+            kind: "status".into(),
+            role: "system".into(),
+            content: "tail".into(),
+            ..Default::default()
+        });
+        let (_, _, meta4) = render_frame_meta(&m);
+        assert_eq!(meta4.scroll, 0, "bottom stays stuck to the newest row");
     }
 
     #[test]
