@@ -146,6 +146,8 @@ pub struct Model {
     pub n_ctx: i64,
     pub permission: Option<Value>,
     pub question: Option<Value>,
+    /// Index of the highlighted option in the active question card.
+    pub question_index: usize,
     pub input: String,
     pub cursor: usize,
     /// Independent scroll offset of the composer viewport, in wrapped rows.
@@ -296,6 +298,7 @@ impl Model {
             n_ctx: 0,
             permission: None,
             question: None,
+            question_index: 0,
             input: String::new(),
             cursor: 0,
             input_scroll: std::cell::Cell::new(0),
@@ -770,10 +773,11 @@ impl Model {
             .and_then(|p| p.as_arr())
             .and_then(|a| a.last())
             .cloned();
-        self.question = v
+        let pending_question = v
             .get("question")
             .cloned()
             .filter(|q| !matches!(q, Value::Null));
+        self.set_question(pending_question);
         let fallback_mode = v.str_or("mode", "execute");
         let fallback_model = self.model_name_for(&v);
         let entries: Vec<Value> = v
@@ -956,10 +960,11 @@ impl Model {
             .and_then(|p| p.as_arr())
             .and_then(|a| a.last())
             .cloned();
-        self.question = v
+        let pending_question = v
             .get("question")
             .cloned()
             .filter(|q| !matches!(q, Value::Null));
+        self.set_question(pending_question);
         let fallback_mode = v.str_or("mode", "execute");
         let fallback_model = self.model_name_for(&v);
         for e in &new_entries {
@@ -1454,7 +1459,7 @@ impl Model {
                 }
             }
             "question" => {
-                self.question = Some(v.clone());
+                self.set_question(Some(v.clone()));
             }
             "question_done" => {
                 let id = v.str_or("id", "");
@@ -1464,7 +1469,7 @@ impl Model {
                     .and_then(|q| q.opt_str("id"))
                     .unwrap_or_default();
                 if mine == id || id.is_empty() {
-                    self.question = None;
+                    self.set_question(None);
                 }
             }
             "usage" => {
@@ -1509,7 +1514,7 @@ impl Model {
                 self.stop_armed = false;
                 self.turn_live = false;
                 self.phase_at = None;
-                self.question = None;
+                self.set_question(None);
                 self.permission = None;
                 self.settle_running_tools();
                 if self.notice_err
@@ -1929,6 +1934,48 @@ impl Model {
             .and_then(|m| m.str())
             .unwrap_or("")
             .to_string()
+    }
+
+    /// Replaces the active question, resetting the highlighted option when a
+    /// different question arrives and preserving it during unchanged snapshots.
+    pub fn set_question(&mut self, q: Option<Value>) {
+        let old_id = self
+            .question
+            .as_ref()
+            .and_then(|x| x.opt_str("id"))
+            .unwrap_or_default()
+            .to_string();
+        let new_id = q
+            .as_ref()
+            .and_then(|x| x.opt_str("id"))
+            .unwrap_or_default()
+            .to_string();
+        if old_id != new_id {
+            self.question_index = 0;
+        }
+        self.question = q;
+    }
+
+    pub fn question_options(&self) -> Vec<String> {
+        self.question
+            .as_ref()
+            .and_then(|q| q.get("options"))
+            .and_then(|o| o.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn selected_option_index(&self) -> usize {
+        let n = self.question_options().len();
+        if n == 0 {
+            0
+        } else {
+            self.question_index.min(n - 1)
+        }
     }
 
     pub fn mode(&self) -> String {
