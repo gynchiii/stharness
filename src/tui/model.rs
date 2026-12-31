@@ -1346,6 +1346,42 @@ impl Model {
             "procs" => {
                 self.procs = parse_procs(v);
             }
+            "retry" => {
+                self.streaming.clear();
+                self.reasoning.clear();
+                self.turn_live = false;
+                while self
+                    .items
+                    .last()
+                    .map(|it| {
+                        it.seq == 0
+                            && match it.kind.as_str() {
+                                "assistant" | "reasoning" => true,
+                                "tool" => it.running,
+                                _ => false,
+                            }
+                    })
+                    .unwrap_or(false)
+                {
+                    self.items.pop();
+                }
+                let msg = v.str_or("message", "");
+                let wait_ms = v.opt_int("wait_ms").unwrap_or(0);
+                let attempt = v.opt_int("attempt").unwrap_or(0);
+                let total = v.opt_int("total").unwrap_or(0);
+                let secs = wait_ms as f64 / 1000.0;
+                let label = format!(
+                    "Retrying in {:.1}s (attempt {} of {}): {}",
+                    secs, attempt, total, msg
+                );
+                append_status(&mut self.items, &label, "");
+                let rev = self.next_rev();
+                if let Some(last) = self.items.last_mut() {
+                    last.rev = rev;
+                }
+                self.notice = Some(label);
+                self.notice_err = false;
+            }
             "message" => {
                 self.apply_message_entry(v);
             }
@@ -2727,6 +2763,46 @@ mod tests {
             .find(|it| it.id == "c1")
             .map(|it| it.expanded)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn retry_event_clears_streamed_rows_and_shows_the_wait() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.status = "streaming".into();
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("delta")),
+            ("text", crate::json::s("partial answer")),
+        ]));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("reasoning")),
+            ("text", crate::json::s("partial thought")),
+        ]));
+        assert!(m.items.iter().any(|it| it.kind == "assistant"));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("retry")),
+            (
+                "message",
+                crate::json::s("The model server stopped sending for 90 seconds"),
+            ),
+            ("wait_ms", crate::json::Value::Int(5000)),
+            ("attempt", crate::json::Value::Int(1)),
+            ("total", crate::json::Value::Int(11)),
+        ]));
+        assert!(!m
+            .items
+            .iter()
+            .any(|it| it.kind == "assistant" && it.seq == 0));
+        assert!(!m.items.iter().any(|it| it.kind == "reasoning"));
+        assert!(m.streaming.is_empty() && m.reasoning.is_empty());
+        let notice = m.notice.unwrap_or_default();
+        assert!(notice.contains("Retrying in 5.0s"), "{}", notice);
+        assert!(notice.contains("attempt 1 of 11"), "{}", notice);
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.kind == "status" && it.content.contains("Retrying in 5.0s")));
     }
 
     #[test]

@@ -115,6 +115,63 @@ pub fn session_agent(cfg: &Config, sess: &Session) -> Option<config::Agent> {
     cfg.agent().cloned()
 }
 
+/// Backoff between chat attempts: 5s, 10s, 15s, 25s, 30s, 45s, 50s, 60s,
+/// 75s and finally 90s. When the last wait ends and the request still fails,
+/// the turn returns the error instead of retrying forever.
+pub const CHAT_RETRY_DELAYS: [Duration; 10] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+    Duration::from_secs(25),
+    Duration::from_secs(30),
+    Duration::from_secs(45),
+    Duration::from_secs(50),
+    Duration::from_secs(60),
+    Duration::from_secs(75),
+    Duration::from_secs(90),
+];
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(90);
+
+/// Failures worth sending again with the same request: a provider timeout or
+/// stalled stream, rate limits, server errors and a model still loading.
+pub fn chat_retryable(e: &ApiError) -> bool {
+    matches!(
+        e.kind.as_str(),
+        KIND_STALLED
+            | KIND_UPSTREAM
+            | KIND_BUSY
+            | KIND_MALFORMED
+            | KIND_MODEL_LOADING
+            | KIND_UNREACHABLE
+    )
+}
+
+fn chat_retry_wait(delay: Duration, cancel: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn retry_delay_for(err: &ApiError, attempt: usize) -> Option<Duration> {
+    let base = *CHAT_RETRY_DELAYS.get(attempt)?;
+    if err.retry_after > RETRY_AFTER_MAX {
+        return None;
+    }
+    if err.retry_after > base {
+        Some(err.retry_after)
+    } else {
+        Some(base)
+    }
+}
+
 /// turn_start_index is the newest user message that is neither a steer nor a
 /// plan carry-on nudge; everything after it belongs to this turn.
 fn turn_start_index(entries: &[Entry]) -> usize {
@@ -1113,29 +1170,64 @@ impl Engine {
             // polls it every tick so Esc stops within a few hundred ms.
             let cancel = live.cancel.clone();
             let turn_started = Instant::now();
-            let first_at = std::cell::Cell::new(None::<Instant>);
-            let mut on_event = |ev: Event| {
-                if first_at.get().is_none()
-                    && matches!(
-                        ev.kind,
-                        Some(EventKind::Content | EventKind::Reasoning | EventKind::ToolCall)
-                    )
-                {
-                    first_at.set(Some(Instant::now()));
-                }
-                match ev.kind {
-                    Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
-                    Some(EventKind::Reasoning) => {
-                        self.publish(id, event::reasoning_event(&ev.text))
+            let mut first_at = std::cell::Cell::new(None::<Instant>);
+            let mut attempt = 0usize;
+            let result = loop {
+                first_at.set(None);
+                let mut on_event = |ev: Event| {
+                    if first_at.get().is_none()
+                        && matches!(
+                            ev.kind,
+                            Some(EventKind::Content | EventKind::Reasoning | EventKind::ToolCall)
+                        )
+                    {
+                        first_at.set(Some(Instant::now()));
                     }
-                    Some(EventKind::ToolCall) => self.publish(
-                        id,
-                        event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
-                    ),
-                    _ => {}
+                    match ev.kind {
+                        Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                        Some(EventKind::Reasoning) => {
+                            self.publish(id, event::reasoning_event(&ev.text))
+                        }
+                        Some(EventKind::ToolCall) => self.publish(
+                            id,
+                            event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
+                        ),
+                        _ => {}
+                    }
+                };
+                let result = back.chat(&req, &cancel, &mut on_event);
+                let err = match result {
+                    Ok(r) => break Ok(r),
+                    Err(e) => e,
+                };
+                let Some(wait) = (if chat_retryable(&err) {
+                    retry_delay_for(&err, attempt)
+                } else {
+                    None
+                }) else {
+                    break Err(err);
+                };
+                if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break Err(err);
                 }
+                let msg = err.message.trim_end_matches('.').to_string();
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("retry")),
+                        ("message", json::s(&msg)),
+                        ("wait_ms", Value::Int(wait.as_millis() as i64)),
+                        ("attempt", Value::Int(attempt as i64 + 1)),
+                        ("total", Value::Int(CHAT_RETRY_DELAYS.len() as i64 + 1)),
+                    ]),
+                );
+                if !chat_retry_wait(wait, &cancel) {
+                    break Err(err);
+                }
+                attempt += 1;
+                self.set_state(live, id, STATE_STREAMING, true);
+                last_status = STATE_STREAMING.to_string();
             };
-            let result = back.chat(&req, &cancel, &mut on_event);
             let ended = Instant::now();
             let first = first_at.get();
             let first_ms = first
@@ -4697,6 +4789,57 @@ mod tests {
         );
         assert!(!bodies.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_retry_policy_waits_from_5s_to_90s_and_covers_stalls() {
+        assert_eq!(CHAT_RETRY_DELAYS[0], Duration::from_secs(5));
+        assert_eq!(CHAT_RETRY_DELAYS[1], Duration::from_secs(10));
+        assert_eq!(CHAT_RETRY_DELAYS[2], Duration::from_secs(15));
+        assert_eq!(
+            CHAT_RETRY_DELAYS.last().copied(),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 0),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 9),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 10),
+            None
+        );
+        assert!(chat_retryable(&stalled_error(
+            "chat",
+            Duration::from_secs(90)
+        )));
+        assert!(chat_retryable(&classify(
+            "chat", "http://m", "x", 500, "fail", None
+        )));
+        assert!(chat_retryable(&classify(
+            "chat",
+            "http://m",
+            "x",
+            429,
+            "slow down",
+            None
+        )));
+        assert!(!chat_retryable(&classify(
+            "chat", "http://m", "x", 401, "bad key", None
+        )));
+        assert!(!chat_retryable(&classify(
+            "chat", "http://m", "x", 400, "bad", None
+        )));
+        let mut long = stalled_error("chat", Duration::from_secs(1));
+        long.retry_after = Duration::from_secs(120);
+        assert_eq!(retry_delay_for(&long, 0), None);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let started = Instant::now();
+        assert!(!chat_retry_wait(Duration::from_secs(5), &cancel));
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[test]
