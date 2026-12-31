@@ -429,7 +429,7 @@ fn open_session(c: &Client, m: &mut Model, id: &str) {
 
 fn new_session(c: &Client, m: &mut Model) {
     m.remember_draft();
-    match c.create_session(&m.project) {
+    match c.create_session(&m.project, &m.agent_id()) {
         Ok(sess) => {
             m.apply_session(sess);
             refresh_sessions(c, m);
@@ -961,7 +961,7 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
     m.remember_draft();
     m.stop_armed = false;
     if m.session_id.is_empty() {
-        match c.create_session(&m.project) {
+        match c.create_session(&m.project, &m.agent_id()) {
             Ok(sess) => {
                 m.apply_session(sess);
                 refresh_sessions(c, m);
@@ -2060,10 +2060,7 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     let id = a.str_or("id", "");
                     if !id.is_empty() {
                         if m.session_id.is_empty() {
-                            match c.select_agent(&id) {
-                                Ok(_) => refresh_state(c, m),
-                                Err(e) => m.notice = Some(e),
-                            }
+                            m.pending_agent = Some(id.clone());
                         } else {
                             match c.set_session_agent(&m.session_id, &id) {
                                 Ok(doc) => {

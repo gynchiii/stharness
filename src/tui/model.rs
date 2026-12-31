@@ -176,6 +176,9 @@ pub struct Model {
     pub quit_armed: bool,
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
+    /// Agent chosen in a sessionless pane; it seeds the next session without
+    /// changing the global default used by other panes.
+    pub pending_agent: Option<String>,
     pub streamed_marker: String,
     pub bg_tx: Option<std::sync::mpsc::Sender<Value>>,
     pub row_item: Vec<i64>,
@@ -321,6 +324,7 @@ impl Model {
             quit_armed: false,
             stop_armed: false,
             pending_theme_original: None,
+            pending_agent: None,
             streamed_marker: String::new(),
             bg_tx: None,
             row_item: Vec::new(),
@@ -547,6 +551,13 @@ impl Model {
                 return id;
             }
         }
+        if self.session_id.is_empty() {
+            if let Some(id) = &self.pending_agent {
+                if !id.is_empty() {
+                    return id.clone();
+                }
+            }
+        }
         self.state.str_or("agent", "").to_string()
     }
 
@@ -735,6 +746,9 @@ impl Model {
             .filter_map(|it| it.footer.clone().map(|f| (format!("a{}", it.seq), f)))
             .collect();
         self.session_id = v.str_or("id", "");
+        if !self.session_id.is_empty() {
+            self.pending_agent = None;
+        }
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
         let was_busy = self.busy;
@@ -1346,6 +1360,42 @@ impl Model {
             "procs" => {
                 self.procs = parse_procs(v);
             }
+            "retry" => {
+                self.streaming.clear();
+                self.reasoning.clear();
+                self.turn_live = false;
+                while self
+                    .items
+                    .last()
+                    .map(|it| {
+                        it.seq == 0
+                            && match it.kind.as_str() {
+                                "assistant" | "reasoning" => true,
+                                "tool" => it.running,
+                                _ => false,
+                            }
+                    })
+                    .unwrap_or(false)
+                {
+                    self.items.pop();
+                }
+                let msg = v.str_or("message", "");
+                let wait_ms = v.opt_int("wait_ms").unwrap_or(0);
+                let attempt = v.opt_int("attempt").unwrap_or(0);
+                let total = v.opt_int("total").unwrap_or(0);
+                let secs = wait_ms as f64 / 1000.0;
+                let label = format!(
+                    "Retrying in {:.1}s (attempt {} of {}): {}",
+                    secs, attempt, total, msg
+                );
+                append_status(&mut self.items, &label, "");
+                let rev = self.next_rev();
+                if let Some(last) = self.items.last_mut() {
+                    last.rev = rev;
+                }
+                self.notice = Some(label);
+                self.notice_err = false;
+            }
             "message" => {
                 self.apply_message_entry(v);
             }
@@ -1856,10 +1906,12 @@ impl Model {
             return sm;
         }
         let own = session.str_or("agent", "");
-        let id = if own.is_empty() {
-            self.state.str_or("agent", "").to_string()
-        } else {
+        let id = if !own.is_empty() {
             own.to_string()
+        } else if session.str_or("id", "").is_empty() {
+            self.agent_id()
+        } else {
+            self.state.str_or("agent", "").to_string()
         };
         if let Some(a) = self
             .state
@@ -2354,7 +2406,12 @@ mod tests {
             r#"{"id":"s1","project":"/tmp/p","state":"idle","agent":"a2","model":"m2","permissions":"ask","entries":[]}"#,
         )
         .unwrap();
+        m.pending_agent = Some("a2".into());
+        assert_eq!(m.agent_name(), "other");
+        assert_eq!(m.model_name(), "m2");
+        assert_eq!(m.state.str_or("agent", ""), "a1");
         m.apply_session(snap);
+        assert_eq!(m.pending_agent, None);
         assert_eq!(m.agent_name(), "other");
         assert_eq!(m.model_name(), "m2");
         assert_eq!(m.effort(), "high");
@@ -2727,6 +2784,46 @@ mod tests {
             .find(|it| it.id == "c1")
             .map(|it| it.expanded)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn retry_event_clears_streamed_rows_and_shows_the_wait() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.status = "streaming".into();
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("delta")),
+            ("text", crate::json::s("partial answer")),
+        ]));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("reasoning")),
+            ("text", crate::json::s("partial thought")),
+        ]));
+        assert!(m.items.iter().any(|it| it.kind == "assistant"));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("retry")),
+            (
+                "message",
+                crate::json::s("The model server stopped sending for 90 seconds"),
+            ),
+            ("wait_ms", crate::json::Value::Int(5000)),
+            ("attempt", crate::json::Value::Int(1)),
+            ("total", crate::json::Value::Int(11)),
+        ]));
+        assert!(!m
+            .items
+            .iter()
+            .any(|it| it.kind == "assistant" && it.seq == 0));
+        assert!(!m.items.iter().any(|it| it.kind == "reasoning"));
+        assert!(m.streaming.is_empty() && m.reasoning.is_empty());
+        let notice = m.notice.unwrap_or_default();
+        assert!(notice.contains("Retrying in 5.0s"), "{}", notice);
+        assert!(notice.contains("attempt 1 of 11"), "{}", notice);
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.kind == "status" && it.content.contains("Retrying in 5.0s")));
     }
 
     #[test]

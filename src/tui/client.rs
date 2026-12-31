@@ -84,8 +84,8 @@ impl Client {
         )
     }
 
-    pub fn create_session(&self, project: &str) -> std::result::Result<Value, String> {
-        let b = obj(vec![("project", s(project))]);
+    pub fn create_session(&self, project: &str, agent: &str) -> std::result::Result<Value, String> {
+        let b = obj(vec![("project", s(project)), ("agent", s(agent))]);
         self.request("POST", "/api/sessions", Some(&b))
     }
 
