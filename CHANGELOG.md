@@ -4,6 +4,21 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.21 - 2026-12-31
+
+- Transcript and composer: scrolled-up chat stays anchored while streaming,
+  input history restores the draft, every folded tool card expands, verbosity
+  labels read Few text, A bit more text and VERBOSE, and frame updates repaint
+  only changed rows.
+- Queue and shells: messages sent mid-turn show as queue cards with edit,
+  reorder, force send and delete actions; background bash commands report
+  their count in the composer and in the drawer; `/agent` becomes `/model`.
+- Retries and sessions: chat retries stalled and transient failures from 5s
+  up to 90s, SSE stops on stop frames, and agent choice in a sessionless pane
+  stays local to that pane.
+
+See [`docs/releases/v0.6.21.md`](docs/releases/v0.6.21.md) for the release notes.
+
 ## v0.6.20 - 2026-12-30
 
 - The command palette filter is editable again: backspace and delete remove
