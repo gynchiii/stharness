@@ -4,6 +4,15 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.22 - 2026-12-31
+
+- Question cards with options now highlight one option and consume up and
+  down arrows, so the selection moves instead of input history.
+- Enter answers the highlighted option, and the selection resets when a new
+  question arrives.
+
+See [`docs/releases/v0.6.22.md`](docs/releases/v0.6.22.md) for the release notes.
+
 ## v0.6.21 - 2026-12-31
 
 - Transcript and composer: scrolled-up chat stays anchored while streaming,

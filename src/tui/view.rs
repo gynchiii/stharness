@@ -1085,18 +1085,11 @@ fn dock_blocks(m: &Model, w: usize, th: &Theme) -> Vec<Vec<String>> {
         for l in wrap_text(&text, w.saturating_sub(2).max(8)) {
             b.push(format!("{}{}{}", BOLD, th.text, l) + RESET);
         }
-        let opts: Vec<String> = q
-            .get("options")
-            .and_then(|o| o.as_arr())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let opts = m.question_options();
+        let selected = m.selected_option_index();
         for (i, o) in opts.iter().enumerate() {
             let line = format!("{}) {}", i + 1, o);
-            if i == 0 {
+            if i == selected {
                 b.push(format!(
                     "{}{}{}▌ {}{}{} {}",
                     th.bg_select, th.warn, "", BOLD, th.text, line, RESET
@@ -4698,6 +4691,21 @@ mod tests {
     #[test]
     fn width_ignores_ansi() {
         assert_eq!(width_of("\x1b[38;2;1;2;3mabc\x1b[0m"), 3);
+    }
+
+    #[test]
+    fn question_card_highlights_selected_option() {
+        let mut m = Model::new(100, 30, "0.6.21", "");
+        m.set_question(Some(
+            json::parse(r#"{"id":"q1","question":"pick one","options":["one","two","three"]}"#)
+                .unwrap(),
+        ));
+        m.question_index = 1;
+        let rows = render_frame_parts(&m).rows;
+        let first = rows.iter().find(|r| r.contains("1) one")).unwrap();
+        let second = rows.iter().find(|r| r.contains("2) two")).unwrap();
+        assert!(!first.contains(&m.theme.bg_select));
+        assert!(second.contains(&m.theme.bg_select));
     }
 
     #[test]
