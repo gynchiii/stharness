@@ -84,8 +84,8 @@ impl Client {
         )
     }
 
-    pub fn create_session(&self, project: &str) -> std::result::Result<Value, String> {
-        let b = obj(vec![("project", s(project))]);
+    pub fn create_session(&self, project: &str, agent: &str) -> std::result::Result<Value, String> {
+        let b = obj(vec![("project", s(project)), ("agent", s(agent))]);
         self.request("POST", "/api/sessions", Some(&b))
     }
 
@@ -178,6 +178,36 @@ impl Client {
     ) -> std::result::Result<Value, String> {
         let b = obj(vec![("agent", s(agent_id))]);
         self.request("PUT", &format!("/api/sessions/{}/agent", id), Some(&b))
+    }
+
+    pub fn delete_steer(&self, id: &str, steer: &str) -> std::result::Result<Value, String> {
+        self.request(
+            "DELETE",
+            &format!("/api/sessions/{}/steers/{}", id, steer),
+            None,
+        )
+    }
+
+    pub fn move_steer(
+        &self,
+        id: &str,
+        steer: &str,
+        dir: i64,
+    ) -> std::result::Result<Value, String> {
+        let b = obj(vec![("dir", Value::Int(dir))]);
+        self.request(
+            "POST",
+            &format!("/api/sessions/{}/steers/{}/move", id, steer),
+            Some(&b),
+        )
+    }
+
+    pub fn steer_now(&self, id: &str, steer: &str) -> std::result::Result<Value, String> {
+        self.request(
+            "POST",
+            &format!("/api/sessions/{}/steers/{}/now", id, steer),
+            None,
+        )
     }
 
     pub fn set_config(&self, b: &Value) -> std::result::Result<Value, String> {

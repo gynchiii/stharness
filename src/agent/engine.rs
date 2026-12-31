@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::agent::event::{self, Publisher};
 use crate::agent::session::{Live, LiveState, Question, STATE_COMPACTING};
 use crate::agent::session::{
-    STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_LOADING,
+    Steer, STATE_DECIDING, STATE_EXECUTING, STATE_FAILED, STATE_FINAL, STATE_IDLE, STATE_LOADING,
     STATE_PREFLIGHT, STATE_STOPPED, STATE_STREAMING,
 };
 use crate::config::config::{self, Config};
@@ -113,6 +113,63 @@ pub fn session_agent(cfg: &Config, sess: &Session) -> Option<config::Agent> {
         }
     }
     cfg.agent().cloned()
+}
+
+/// Backoff between chat attempts: 5s, 10s, 15s, 25s, 30s, 45s, 50s, 60s,
+/// 75s and finally 90s. When the last wait ends and the request still fails,
+/// the turn returns the error instead of retrying forever.
+pub const CHAT_RETRY_DELAYS: [Duration; 10] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+    Duration::from_secs(25),
+    Duration::from_secs(30),
+    Duration::from_secs(45),
+    Duration::from_secs(50),
+    Duration::from_secs(60),
+    Duration::from_secs(75),
+    Duration::from_secs(90),
+];
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(90);
+
+/// Failures worth sending again with the same request: a provider timeout or
+/// stalled stream, rate limits, server errors and a model still loading.
+pub fn chat_retryable(e: &ApiError) -> bool {
+    matches!(
+        e.kind.as_str(),
+        KIND_STALLED
+            | KIND_UPSTREAM
+            | KIND_BUSY
+            | KIND_MALFORMED
+            | KIND_MODEL_LOADING
+            | KIND_UNREACHABLE
+    )
+}
+
+fn chat_retry_wait(delay: Duration, cancel: &std::sync::atomic::AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn retry_delay_for(err: &ApiError, attempt: usize) -> Option<Duration> {
+    let base = *CHAT_RETRY_DELAYS.get(attempt)?;
+    if err.retry_after > RETRY_AFTER_MAX {
+        return None;
+    }
+    if err.retry_after > base {
+        Some(err.retry_after)
+    } else {
+        Some(base)
+    }
 }
 
 /// turn_start_index is the newest user message that is neither a steer nor a
@@ -277,6 +334,52 @@ impl Engine {
         defs
     }
 
+    /// Start one bash call with background:true and report its tail via events.
+    fn start_background(
+        &self,
+        live: &Arc<Live>,
+        id: &str,
+        args: &Value,
+        runner: &Runner,
+    ) -> std::result::Result<tools::Result_, String> {
+        let running = live
+            .procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.running())
+            .count();
+        if running >= 8 {
+            return Err("This session already has 8 commands running in the background".into());
+        }
+        let command = args.str_or("command", "");
+        let pubr = self.publisher.lock().unwrap().clone();
+        let sid = id.to_string();
+        let live_cb = live.clone();
+        let on_end: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let list = live_cb.procs.lock().unwrap().clone();
+            if let Some(p) = pubr.clone() {
+                p.publish(&sid, crate::agent::procs::procs_event(&list));
+            }
+        });
+        let proc = crate::agent::procs::spawn(&command, &runner.shell, &runner.root, on_end)?;
+        let started = prompts::bash_started(&proc.id, proc.pid as i64, "");
+        {
+            let mut held = live.procs.lock().unwrap();
+            held.push(proc.clone());
+            if held.len() > 32 {
+                let cut = held.len() - 32;
+                held.drain(..cut);
+            }
+        }
+        let list = live.procs.lock().unwrap().clone();
+        self.publish(id, crate::agent::procs::procs_event(&list));
+        Ok(tools::Result_ {
+            output: started,
+            ..Default::default()
+        })
+    }
+
     fn execute_mcp(
         &self,
         live: &Arc<Live>,
@@ -358,8 +461,29 @@ impl Engine {
     }
 
     pub fn create(&self, project: &str) -> CrateResult<Session> {
+        self.create_with_agent(project, "")
+    }
+
+    /// Creates a session for the requested agent when one is given, so a
+    /// sessionless pane can pick its own model without changing the global
+    /// default used by other new sessions.
+    pub fn create_with_agent(&self, project: &str, preferred: &str) -> CrateResult<Session> {
         let cfg = self.cfg.config();
-        let agent = cfg.agent().cloned().unwrap_or_default();
+        let agent = if preferred.is_empty() {
+            cfg.agent().cloned().unwrap_or_default()
+        } else {
+            let Some(agent) = cfg.agent_by_id(preferred) else {
+                return Err(crate::config::store::NO_SUCH_AGENT.into());
+            };
+            if !agent.enabled {
+                return Err(format!(
+                    "Agent \"{}\" is disabled: enable it to select it",
+                    agent.name
+                )
+                .into());
+            }
+            agent.clone()
+        };
         let now = store::now_rfc3339();
         let sess = Session {
             id: store::new_id(),
@@ -538,40 +662,15 @@ impl Engine {
         self.check_instruction_changes(id);
         let live = self.live_for(id)?;
         if live.busy() {
-            let steer_id = live.add_steer(text);
-            let _ = steer_id;
             let attachments = self.read_attachments(files);
-            let (__entry, __seq) = {
-                let mut sess = live.session.lock().unwrap();
-                let seq = next_seq(&sess);
-                let entry = Entry {
-                    kind: "queued".into(),
-                    role: "user".into(),
-                    content: text.to_string(),
-                    attachments,
-                    in_context: false,
-                    visible: true,
-                    at: store::now_rfc3339(),
-                    ..Default::default()
-                };
-                let mut entry = entry;
-                entry.seq = seq;
-                sess.entries.push(entry.clone());
-                (entry, seq)
+            live.add_steer(text, attachments);
+            let (steers, fill) = {
+                let st = live.state.lock().unwrap();
+                (st.steers.clone(), st.fill)
             };
-            {
-                let sess = live.session.lock().unwrap();
-                self.sessions.save(&sess)?;
-            }
-            self.publish(id, event::message_event(&__entry));
-            self.publish(
-                id,
-                event::status_event(&live.status(), live.state.lock().unwrap().fill),
-            );
-            return Ok(Sent {
-                seq: __seq,
-                busy: true,
-            });
+            self.publish(id, event::queued_event(&steers));
+            self.publish(id, event::status_event(&live.status(), fill));
+            return Ok(Sent { seq: 0, busy: true });
         }
         let attachments = self.read_attachments(files);
         let entry = Entry {
@@ -810,6 +909,9 @@ impl Engine {
                     card.as_ref(),
                 ),
             );
+            if status == STATE_STOPPED {
+                self.flush_steer(id, live);
+            }
             return;
         }
         let fill = st.fill;
@@ -822,6 +924,62 @@ impl Engine {
             id,
             event::done_event_with_card(false, STATE_IDLE, fill, card.as_ref()),
         );
+        self.flush_steer(id, live);
+    }
+
+    /// Deliver the queued message that is now first in a new turn when a turn
+    /// ended before it could absorb it (a stop or a late arrival).
+    fn flush_steer(self: &Arc<Self>, id: &str, live: &Arc<Live>) {
+        if live.busy() {
+            return;
+        }
+        let Some(st) = live.take_steer() else {
+            return;
+        };
+        let steers = live.state.lock().unwrap().steers.clone();
+        self.publish(id, event::queued_event(&steers));
+        self.start_steer_turn(id, live, st);
+    }
+
+    /// Append one queued message as a steered user entry and run its turn.
+    fn start_steer_turn(self: &Arc<Self>, id: &str, live: &Arc<Live>, st: Steer) {
+        let entry = {
+            let mut sess = live.session.lock().unwrap();
+            let seq = next_seq(&sess);
+            let mut e = Entry {
+                seq,
+                kind: "user".into(),
+                role: "user".into(),
+                content: st.text,
+                attachments: st.attachments,
+                in_context: true,
+                visible: true,
+                at: store::now_rfc3339(),
+                meta: vec![("steer".to_string(), Value::Bool(true))],
+                ..Default::default()
+            };
+            e.seq = seq;
+            sess.entries.push(e.clone());
+            e
+        };
+        let _ = self.sessions.save_no_sync(&live.session.lock().unwrap());
+        self.publish(id, event::message_event(&entry));
+        live.cancel
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let fill = {
+            let mut st = live.state.lock().unwrap();
+            st.busy = true;
+            st.status = STATE_PREFLIGHT.into();
+            st.started = Some(Instant::now());
+            st.fill
+        };
+        self.publish(id, event::status_event(&live.status(), fill));
+        let engine = self.clone();
+        let s_id = id.to_string();
+        let live2 = live.clone();
+        std::thread::spawn(move || {
+            engine.run_turn(&s_id, &live2);
+        });
     }
 
     fn run_turn_inner(&self, id: &str, live: &Arc<Live>) -> std::result::Result<(), String> {
@@ -832,10 +990,10 @@ impl Engine {
             session_agent(&cfg, &sess)
         };
         let Some(agent) = chosen else {
-            return Err("No agent configured: add one in /agent".to_string());
+            return Err("No agent configured: add one in /model".to_string());
         };
         if agent.url.is_empty() || agent.model.is_empty() {
-            return Err("The active agent has no address or model: edit it in /agent".to_string());
+            return Err("The active agent has no address or model: edit it in /model".to_string());
         }
         let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
         let back: Arc<dyn Backend> = backend::make(client.clone());
@@ -919,37 +1077,33 @@ impl Engine {
             last_status = STATE_PREFLIGHT.to_string();
 
             // Absorb a queued message into the running turn before measuring context.
-            let steer = live.take_steer();
+            if let Some(st) = live.take_steer() {
+                let entry = {
+                    let mut sess = live.session.lock().unwrap();
+                    let seq = next_seq(&sess);
+                    let mut e = Entry {
+                        seq,
+                        kind: "user".into(),
+                        role: "user".into(),
+                        content: st.text,
+                        attachments: st.attachments,
+                        in_context: true,
+                        visible: true,
+                        at: store::now_rfc3339(),
+                        meta: vec![("steer".to_string(), Value::Bool(true))],
+                        ..Default::default()
+                    };
+                    e.seq = seq;
+                    sess.entries.push(e.clone());
+                    e
+                };
+                let _ = self.sessions.save_no_sync(&live.session.lock().unwrap());
+                let steers = live.state.lock().unwrap().steers.clone();
+                self.publish(id, event::queued_event(&steers));
+                self.publish(id, event::message_event(&entry));
+            }
             let (tool_names, offered) = {
                 let mut sess = live.session.lock().unwrap();
-                if let Some(st) = steer {
-                    // The queued row already drawn in the transcript becomes the
-                    // steered user message instead of appearing twice.
-                    if let Some(e) = sess
-                        .entries
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.kind == "queued" && e.content == st.text)
-                    {
-                        e.kind = "user".into();
-                        e.in_context = true;
-                        e.meta.push(("steer".to_string(), Value::Bool(true)));
-                    } else {
-                        let __seq = next_seq(&sess);
-                        let mut __entry = Entry {
-                            kind: "user".into(),
-                            role: "user".into(),
-                            content: st.text,
-                            in_context: true,
-                            visible: true,
-                            at: store::now_rfc3339(),
-                            meta: vec![("steer".to_string(), Value::Bool(true))],
-                            ..Default::default()
-                        };
-                        __entry.seq = __seq;
-                        sess.entries.push(__entry);
-                    }
-                }
                 let offered = self.mcp_offered(&sess, &cfg);
                 let names = self.tool_names(&sess, &cfg, &agent);
                 (names, offered)
@@ -1037,29 +1191,64 @@ impl Engine {
             // polls it every tick so Esc stops within a few hundred ms.
             let cancel = live.cancel.clone();
             let turn_started = Instant::now();
-            let first_at = std::cell::Cell::new(None::<Instant>);
-            let mut on_event = |ev: Event| {
-                if first_at.get().is_none()
-                    && matches!(
-                        ev.kind,
-                        Some(EventKind::Content | EventKind::Reasoning | EventKind::ToolCall)
-                    )
-                {
-                    first_at.set(Some(Instant::now()));
-                }
-                match ev.kind {
-                    Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
-                    Some(EventKind::Reasoning) => {
-                        self.publish(id, event::reasoning_event(&ev.text))
+            let mut first_at = std::cell::Cell::new(None::<Instant>);
+            let mut attempt = 0usize;
+            let result = loop {
+                first_at.set(None);
+                let mut on_event = |ev: Event| {
+                    if first_at.get().is_none()
+                        && matches!(
+                            ev.kind,
+                            Some(EventKind::Content | EventKind::Reasoning | EventKind::ToolCall)
+                        )
+                    {
+                        first_at.set(Some(Instant::now()));
                     }
-                    Some(EventKind::ToolCall) => self.publish(
-                        id,
-                        event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
-                    ),
-                    _ => {}
+                    match ev.kind {
+                        Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                        Some(EventKind::Reasoning) => {
+                            self.publish(id, event::reasoning_event(&ev.text))
+                        }
+                        Some(EventKind::ToolCall) => self.publish(
+                            id,
+                            event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
+                        ),
+                        _ => {}
+                    }
+                };
+                let result = back.chat(&req, &cancel, &mut on_event);
+                let err = match result {
+                    Ok(r) => break Ok(r),
+                    Err(e) => e,
+                };
+                let Some(wait) = (if chat_retryable(&err) {
+                    retry_delay_for(&err, attempt)
+                } else {
+                    None
+                }) else {
+                    break Err(err);
+                };
+                if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break Err(err);
                 }
+                let msg = err.message.trim_end_matches('.').to_string();
+                self.publish(
+                    id,
+                    json::obj(vec![
+                        ("type", json::s("retry")),
+                        ("message", json::s(&msg)),
+                        ("wait_ms", Value::Int(wait.as_millis() as i64)),
+                        ("attempt", Value::Int(attempt as i64 + 1)),
+                        ("total", Value::Int(CHAT_RETRY_DELAYS.len() as i64 + 1)),
+                    ]),
+                );
+                if !chat_retry_wait(wait, &cancel) {
+                    break Err(err);
+                }
+                attempt += 1;
+                self.set_state(live, id, STATE_STREAMING, true);
+                last_status = STATE_STREAMING.to_string();
             };
-            let result = back.chat(&req, &cancel, &mut on_event);
             let ended = Instant::now();
             let first = first_at.get();
             let first_ms = first
@@ -1166,6 +1355,9 @@ impl Engine {
                         &mut carry_done,
                     )
                 {
+                    continue;
+                }
+                if live.has_steers() {
                     continue;
                 }
                 let _ = finish;
@@ -1312,7 +1504,11 @@ impl Engine {
                         for (k, v) in &runner.seen.lock().unwrap().clone() {
                             let _ = (k, v);
                         }
-                        let ran = if call.name.starts_with("mcp__") {
+                        let ran = if call.name == "bash"
+                            && args.opt_bool("background").unwrap_or(false)
+                        {
+                            self.start_background(live, id, &args, &runner)
+                        } else if call.name.starts_with("mcp__") {
                             self.execute_mcp(live, &call.name, &args, &cfg)
                         } else {
                             runner.execute(&call.name, &args, &live.cancel)
@@ -2024,7 +2220,27 @@ impl Engine {
                     Err(format!("No session with handle {}", to))
                 }
             }
-            "processes" => Ok("No background processes.".into()),
+            "processes" => {
+                let procs = live.procs.lock().unwrap().clone();
+                if procs.is_empty() {
+                    Ok("No commands are running in the background.".into())
+                } else {
+                    let now = now_ms();
+                    let mut out = String::new();
+                    for p in &procs {
+                        let status = p.status.lock().unwrap().clone();
+                        let secs = (now - p.started_at).max(0) / 1000;
+                        out.push_str(&format!(
+                            "{} [{}] {}s {} (pid {})\n",
+                            p.id, status, secs, p.command, p.pid
+                        ));
+                        for line in p.tail.lock().unwrap().iter().rev().take(3).rev() {
+                            out.push_str(&format!("  {}\n", line));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
             _ => Err(format!("No tool named {}", name)),
         }
     }
@@ -2286,7 +2502,59 @@ impl Engine {
                 }
             }
         }
+        for p in live.procs.lock().unwrap().iter() {
+            p.stop();
+        }
         Ok(STATE_STOPPED.into())
+    }
+
+    /// Remove one queued message before a turn absorbs it.
+    pub fn delete_steer(&self, id: &str, steer_id: &str) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        let gone = live
+            .delete_steer(steer_id)
+            .ok_or("That queued message was already sent")?;
+        for a in &gone.attachments {
+            if !a.file.is_empty() {
+                let _ = self.files.remove(&a.file);
+            }
+        }
+        let steers = live.state.lock().unwrap().steers.clone();
+        self.publish(id, event::queued_event(&steers));
+        Ok(())
+    }
+
+    /// Move one queued message earlier or later in the queue.
+    pub fn move_steer(&self, id: &str, steer_id: &str, dir: i64) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        if !live.move_steer(steer_id, dir) {
+            return Err("That queued message was already sent".into());
+        }
+        let steers = live.state.lock().unwrap().steers.clone();
+        self.publish(id, event::queued_event(&steers));
+        Ok(())
+    }
+
+    /// Bring one queued message to the front and cut the running turn so it
+    /// runs next; an idle session starts it right away.
+    pub fn steer_now(&self, id: &str, steer_id: &str) -> CrateResult<()> {
+        let live = self.live_for(id)?;
+        if !live.front_steer(steer_id) {
+            return Err("That queued message was already sent".into());
+        }
+        let steers = live.state.lock().unwrap().steers.clone();
+        self.publish(id, event::queued_event(&steers));
+        if live.busy() {
+            let _ = self.stop(id);
+        } else if let Some(st) = live.take_steer() {
+            let left = live.state.lock().unwrap().steers.clone();
+            self.publish(id, event::queued_event(&left));
+            let arc = self.me.lock().unwrap().as_ref().and_then(|w| w.upgrade());
+            if let Some(arc) = arc {
+                arc.start_steer_turn(id, &live, st);
+            }
+        }
+        Ok(())
     }
 
     /// Point one idle session at another configured agent without touching
@@ -4304,7 +4572,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn model_echo_server(bodies: std::sync::Arc<Mutex<Vec<String>>>) -> String {
+    fn model_echo_server(bodies: std::sync::Arc<Mutex<Vec<String>>>, delay: Duration) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4355,6 +4623,9 @@ mod tests {
                     String::from_utf8_lossy(&buf[head_end..head_end + content_len]).to_string();
                 if target.starts_with("/v1/chat/completions") {
                     bodies.lock().unwrap().push(body.clone());
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
                     let model = json::parse(&body)
                         .ok()
                         .and_then(|v| v.opt_str("model"))
@@ -4382,7 +4653,7 @@ mod tests {
     #[test]
     fn session_agents_run_independently_in_parallel() {
         let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-        let base = model_echo_server(bodies.clone());
+        let base = model_echo_server(bodies.clone(), Duration::ZERO);
         let root = std::env::temp_dir().join(format!("st-parallel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let proj = root.join("proj");
@@ -4424,6 +4695,17 @@ mod tests {
         let sess_a = engine.create(proj.to_str().unwrap()).unwrap();
         let sess_b = engine.create(proj.to_str().unwrap()).unwrap();
         engine.set_agent(&sess_b.id, "agt_b").unwrap();
+
+        // Creating a session with a preferred agent applies it at creation
+        // time and leaves the global default untouched.
+        let sess_pref = engine
+            .create_with_agent(proj.to_str().unwrap(), "agt_b")
+            .unwrap();
+        assert_eq!(sess_pref.agent, "agt_b");
+        assert_eq!(sess_pref.model, "ModelB");
+        assert!(engine
+            .create_with_agent(proj.to_str().unwrap(), "agt_missing")
+            .is_err());
 
         // Selecting an agent for one session leaves the global default, the
         // other session and its persisted record untouched.
@@ -4469,6 +4751,127 @@ mod tests {
         assert_eq!(saved_b.agent, "agt_b");
         assert_eq!(saved_b.model, "ModelB");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queued_message_waits_outside_entries_then_runs_as_a_steered_turn() {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = model_echo_server(bodies.clone(), Duration::from_millis(120));
+        let root = std::env::temp_dir().join(format!("st-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_FULL.into();
+                c.agent_id = "agt_q".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_q".into(),
+                    name: "Queue".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "chat".into(),
+                    model: "ModelA".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        engine.send(&sess.id, "first", &[]).unwrap();
+        engine.send(&sess.id, "second later", &[]).unwrap();
+        let live = engine.live_for(&sess.id).unwrap();
+        let steers = live.state.lock().unwrap().steers.clone();
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].text, "second later");
+        let doc = engine.get(&sess.id).unwrap();
+        assert!(
+            !doc.entries.iter().any(|e| e.content == "second later"),
+            "a queued message must not enter the transcript until taken"
+        );
+        assert!(!doc.entries.iter().any(|e| e.kind == "queued"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let doc = engine.get(&sess.id).unwrap();
+            let done = doc.entries.iter().any(|e| e.kind == "assistant")
+                && live.state.lock().unwrap().steers.is_empty();
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "queued turn did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let doc = engine.get(&sess.id).unwrap();
+        let steered = doc
+            .entries
+            .iter()
+            .find(|e| e.kind == "user" && e.content == "second later")
+            .expect("queued message was absorbed");
+        assert!(entry_meta_bool(steered, "steer"));
+        assert!(
+            doc.entries.iter().any(|e| e.kind == "assistant"),
+            "the absorbed queue ran through the model"
+        );
+        assert!(!bodies.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_retry_policy_waits_from_5s_to_90s_and_covers_stalls() {
+        assert_eq!(CHAT_RETRY_DELAYS[0], Duration::from_secs(5));
+        assert_eq!(CHAT_RETRY_DELAYS[1], Duration::from_secs(10));
+        assert_eq!(CHAT_RETRY_DELAYS[2], Duration::from_secs(15));
+        assert_eq!(
+            CHAT_RETRY_DELAYS.last().copied(),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 0),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 9),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            retry_delay_for(&stalled_error("chat", Duration::ZERO), 10),
+            None
+        );
+        assert!(chat_retryable(&stalled_error(
+            "chat",
+            Duration::from_secs(90)
+        )));
+        assert!(chat_retryable(&classify(
+            "chat", "http://m", "x", 500, "fail", None
+        )));
+        assert!(chat_retryable(&classify(
+            "chat",
+            "http://m",
+            "x",
+            429,
+            "slow down",
+            None
+        )));
+        assert!(!chat_retryable(&classify(
+            "chat", "http://m", "x", 401, "bad key", None
+        )));
+        assert!(!chat_retryable(&classify(
+            "chat", "http://m", "x", 400, "bad", None
+        )));
+        let mut long = stalled_error("chat", Duration::from_secs(1));
+        long.retry_after = Duration::from_secs(120);
+        assert_eq!(retry_delay_for(&long, 0), None);
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let started = Instant::now();
+        assert!(!chat_retry_wait(Duration::from_secs(5), &cancel));
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

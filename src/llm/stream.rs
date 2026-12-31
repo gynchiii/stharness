@@ -58,7 +58,7 @@ pub fn read_sse(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            process_line(
+            if process_line(
                 &line,
                 &mut data,
                 &mut has_data,
@@ -68,7 +68,9 @@ pub fn read_sse(
                 first,
                 rest,
                 on_frame,
-            )?;
+            )? {
+                return Ok(dropped);
+            }
         }
         if pending.len() > MAX_FRAME_BYTES {
             dropped += 1;
@@ -92,23 +94,25 @@ fn process_line(
     first: std::time::Duration,
     rest: std::time::Duration,
     on_frame: &mut dyn FnMut(&str) -> Result<bool, ApiError>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     if line.is_empty() {
         if *has_data && !*skipping {
             let payload = String::from_utf8_lossy(data).to_string();
             let stop = on_frame(&payload)?;
             *idle = rest;
             if stop {
-                std::mem::swap(idle, &mut std::time::Duration::from_millis(0));
+                // The stream asked to stop after this frame; leaving the loop
+                // now avoids a zero timeout being reported as a stall.
+                return Ok(true);
             }
         }
         data.clear();
         *has_data = false;
         *skipping = false;
-        return Ok(());
+        return Ok(false);
     }
     if line[0] == b':' {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(rest) = line.strip_prefix(b"data:") {
         let value = rest.strip_prefix(b" ").unwrap_or(rest);
@@ -130,7 +134,7 @@ fn process_line(
         *dropped += 1;
     }
     let _ = first;
-    Ok(())
+    Ok(false)
 }
 
 /// Whole-body fallback for a server that ignored stream:true.
@@ -178,3 +182,63 @@ pub fn parse_usage(v: &crate::json::Value) -> Option<CapturedUsage> {
 }
 
 pub fn null() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_frame_ends_the_reader_instead_of_timing_out_at_zero() {
+        let mut data = Vec::new();
+        let mut has_data = false;
+        let mut skipping = false;
+        let mut dropped = 0usize;
+        let mut idle = std::time::Duration::from_secs(90);
+        let mut frames = 0usize;
+        let mut on = |_payload: &str| {
+            frames += 1;
+            Ok(frames == 1)
+        };
+        let mut feed = |line: &[u8],
+                        data: &mut Vec<u8>,
+                        has_data: &mut bool,
+                        skipping: &mut bool,
+                        dropped: &mut usize,
+                        idle: &mut std::time::Duration,
+                        on: &mut dyn FnMut(&str) -> Result<bool, ApiError>| {
+            process_line(
+                line,
+                data,
+                has_data,
+                skipping,
+                dropped,
+                idle,
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(90),
+                on,
+            )
+        };
+        assert!(!feed(
+            b"data: {\"a\":1}",
+            &mut data,
+            &mut has_data,
+            &mut skipping,
+            &mut dropped,
+            &mut idle,
+            &mut on
+        )
+        .unwrap());
+        assert!(feed(
+            b"",
+            &mut data,
+            &mut has_data,
+            &mut skipping,
+            &mut dropped,
+            &mut idle,
+            &mut on
+        )
+        .unwrap());
+        assert_eq!(idle, std::time::Duration::from_secs(90));
+        assert_eq!(frames, 1);
+    }
+}

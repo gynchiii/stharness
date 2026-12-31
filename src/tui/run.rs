@@ -12,7 +12,7 @@ use crate::tui::attach;
 use crate::tui::client::{self, Client};
 use crate::tui::keys::{self, Key};
 use crate::tui::mentions;
-use crate::tui::model::{Model, Overlay};
+use crate::tui::model::{verbosity_label, Model, Overlay};
 use crate::tui::selection;
 use crate::tui::theme;
 use crate::tui::view;
@@ -134,6 +134,8 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut last_draw = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_clock = Instant::now();
+    let mut last_rows: Vec<String> = Vec::new();
+    let mut last_size: Option<(usize, usize)> = None;
     let mut quit = false;
 
     while !quit {
@@ -289,13 +291,33 @@ pub fn run(opt: Options) -> Result<(), String> {
             let animate = m.busy || m.overlay_changes_theme();
             let frame_due = last_draw.elapsed() >= FRAME_INTERVAL;
             if immediate_dirty || ((dirty || animate) && frame_due) {
-                let (frame, rows, meta) = view::render_frame_meta(&m);
-                m.row_item = rows;
-                m.header_rows = meta.header_rows;
-                m.view_rows = meta.view_rows;
-                m.total_rows = meta.total_rows;
-                m.box_top = meta.box_top;
-                m.box_rows = meta.box_rows;
+                let parts = view::render_frame_parts(&m);
+                m.row_item = parts.row_map;
+                m.header_rows = parts.meta.header_rows;
+                m.view_rows = parts.meta.view_rows;
+                m.total_rows = parts.meta.total_rows;
+                m.scroll = parts.meta.scroll;
+                m.queue_hits = parts.meta.queue_hits.clone();
+                m.box_top = parts.meta.box_top;
+                m.box_rows = parts.meta.box_rows;
+                // Only changed rows are emitted; unchanged card rows keep
+                // their background cells untouched during border animation.
+                let size = (m.width, m.height);
+                let full = last_size != Some(size) || last_rows.len() != parts.rows.len();
+                let mut frame = String::new();
+                if m.sync_updates {
+                    frame.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+                } else {
+                    frame.push_str("\x1b[?25l\x1b[H");
+                }
+                for (i, line) in parts.rows.iter().enumerate() {
+                    if full || last_rows.get(i) != Some(line) {
+                        frame.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+                    }
+                }
+                frame.push_str(&parts.tail);
+                last_rows = parts.rows;
+                last_size = Some(size);
                 let mut out = std::io::stdout();
                 let _ = out.write_all(frame.as_bytes());
                 let _ = out.flush();
@@ -407,7 +429,7 @@ fn open_session(c: &Client, m: &mut Model, id: &str) {
 
 fn new_session(c: &Client, m: &mut Model) {
     m.remember_draft();
-    match c.create_session(&m.project) {
+    match c.create_session(&m.project, &m.agent_id()) {
         Ok(sess) => {
             m.apply_session(sess);
             refresh_sessions(c, m);
@@ -707,8 +729,8 @@ fn output_line_count(s: &str) -> usize {
         .count()
 }
 
-/// Folds or unfolds the card drawn on terminal row y (1-based). Only long tool
-/// or proc output and multi-row reasoning thoughts are expandable.
+/// Folds or unfolds the card drawn on terminal row y (1-based). Tool and proc
+/// cards with folded output or a clipped call head, and long thoughts, expand.
 pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if y < 1 || y > m.row_item.len() {
         return None;
@@ -717,20 +739,22 @@ pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if idx < 0 || idx as usize >= m.items.len() {
         return None;
     }
-    let item = &mut m.items[idx as usize];
-    match item.kind.as_str() {
-        "tool" | "proc" => {
-            if output_line_count(&item.output) <= 8 {
-                return None;
-            }
-        }
-        "reasoning" => {
-            if view::wrapped_line_count(&item.content, 60) <= 1 {
-                return None;
-            }
-        }
-        _ => return None,
+    let verb = if m.verbosity.is_empty() {
+        "medium"
+    } else {
+        m.verbosity.as_str()
+    };
+    let width = m.width;
+    let item = &m.items[idx as usize];
+    let expandable = match item.kind.as_str() {
+        "tool" | "proc" => view::tool_expandable(item, width, verb),
+        "reasoning" => view::reasoning_expandable(item, width, verb),
+        _ => false,
+    };
+    if !expandable {
+        return None;
     }
+    let item = &mut m.items[idx as usize];
     item.expanded = !item.expanded;
     m.touch_item(idx as usize);
     Some(idx as usize)
@@ -762,11 +786,26 @@ fn open_verbosity(m: &mut Model) {
     m.overlay = Overlay::Verbosity { index };
 }
 
-fn set_verbosity(m: &mut Model, level: &str) {
-    if !matches!(level, "low" | "medium" | "high") {
-        m.notice = Some("Verbosity must be low, medium or high".into());
-        return;
+/// Accepts the stored levels and the visible labels from /verbosity text.
+fn parse_verbosity(level: &str) -> Option<&'static str> {
+    match level.trim().to_lowercase().as_str() {
+        "low" | "few text" | "few-text" => Some("low"),
+        "medium" | "abit-more text" | "abit more text" | "a bit more text" => Some("medium"),
+        "high" | "verbose" => Some("high"),
+        _ => None,
     }
+}
+
+fn set_verbosity(m: &mut Model, level: &str) {
+    let Some(level) = parse_verbosity(level) else {
+        m.notice = Some(format!(
+            "Verbosity must be {}, {} or {}",
+            verbosity_label("low"),
+            verbosity_label("medium"),
+            verbosity_label("high")
+        ));
+        return;
+    };
     m.verbosity = level.to_string();
     if !m.home_dir.is_empty() {
         let _ = std::fs::create_dir_all(&m.home_dir);
@@ -775,7 +814,7 @@ fn set_verbosity(m: &mut Model, level: &str) {
             format!("{}\n", level),
         );
     }
-    m.notice = Some(format!("Verbosity set to {}", level));
+    m.notice = Some(format!("Verbosity set to {}", verbosity_label(level)));
 }
 
 fn cycle_verbosity(m: &mut Model) {
@@ -922,7 +961,7 @@ fn send_input(c: &Client, m: &mut Model) -> bool {
     m.remember_draft();
     m.stop_armed = false;
     if m.session_id.is_empty() {
-        match c.create_session(&m.project) {
+        match c.create_session(&m.project, &m.agent_id()) {
             Ok(sess) => {
                 m.apply_session(sess);
                 refresh_sessions(c, m);
@@ -1058,6 +1097,122 @@ fn mention_files(m: &Model, text: &str) -> Vec<String> {
 
 fn slash_text() -> &'static str {
     "slash"
+}
+
+fn open_queue(m: &mut Model) {
+    if m.steers.is_empty() {
+        m.notice = Some("No queued prompts".into());
+        m.notice_err = false;
+        return;
+    }
+    if m.steers.len() == 1 {
+        m.overlay = Overlay::QueueActions {
+            steer: m.steers[0].id.clone(),
+            index: 0,
+        };
+    } else {
+        m.overlay = Overlay::Queue { index: 0 };
+    }
+}
+
+fn apply_queue_action(c: &Client, m: &mut Model, steer_id: &str, action: &str) {
+    if m.session_id.is_empty() {
+        return;
+    }
+    match action {
+        "Force send now" => match c.steer_now(&m.session_id, steer_id) {
+            Ok(_) => {
+                m.overlay = Overlay::None;
+                m.notice = Some("Sending queued message now".into());
+                m.notice_err = false;
+            }
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        },
+        "Edit message" => {
+            let Some(idx) = m.steers.iter().position(|s| s.id == steer_id) else {
+                m.overlay = Overlay::None;
+                m.notice = Some("That message was already sent".into());
+                m.notice_err = true;
+                return;
+            };
+            let st = m.steers[idx].clone();
+            match c.delete_steer(&m.session_id, steer_id) {
+                Ok(_) => {
+                    m.steers.remove(idx);
+                    m.overlay = Overlay::None;
+                    m.input = st.text.clone();
+                    m.cursor = m.input.chars().count();
+                    m.input_scroll.set(0);
+                    m.input_follow.set(true);
+                    m.hist_idx = -1;
+                    m.slash_index = 0;
+                    m.mention_index = 0;
+                    m.clear_input_selection();
+                    m.attachments.clear();
+                    m.attach_seq = 0;
+                    for att in &st.attachments {
+                        if att.path.is_empty() || std::fs::metadata(&att.path).is_err() {
+                            continue;
+                        }
+                        let is_image =
+                            att.kind == "image" || crate::tui::attach::is_image_path(&att.path);
+                        m.attach_seq += 1;
+                        let kind = if is_image { "Image" } else { "File" };
+                        let tag = format!("[{} {}]", kind, m.attach_seq);
+                        let name = std::path::Path::new(&att.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| att.path.clone());
+                        m.attachments.push(crate::tui::model::PendingAttachment {
+                            tag,
+                            name,
+                            path: att.path.clone(),
+                            is_image,
+                        });
+                    }
+                    m.notice = Some("Removed from queue for editing: press Enter to send".into());
+                    m.notice_err = false;
+                }
+                Err(e) => {
+                    m.notice = Some(e);
+                    m.notice_err = true;
+                }
+            }
+        }
+        "Move up in queue" | "Move down in queue" => {
+            let dir = if action == "Move up in queue" { -1 } else { 1 };
+            match c.move_steer(&m.session_id, steer_id, dir) {
+                Ok(_) => {
+                    if let Some(idx) = m.steers.iter().position(|s| s.id == steer_id) {
+                        let target = idx as i64 + dir;
+                        if target >= 0 && (target as usize) < m.steers.len() {
+                            m.steers.swap(idx, target as usize);
+                        }
+                    }
+                }
+                Err(e) => {
+                    m.notice = Some(e);
+                    m.notice_err = true;
+                }
+            }
+        }
+        "Delete from queue" => match c.delete_steer(&m.session_id, steer_id) {
+            Ok(_) => {
+                m.steers.retain(|s| s.id != steer_id);
+                m.overlay = Overlay::None;
+                m.notice = Some("Deleted queued message".into());
+                m.notice_err = false;
+            }
+            Err(e) => {
+                m.notice = Some(e);
+                m.notice_err = true;
+            }
+        },
+        _ => {}
+    }
 }
 
 fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
@@ -1293,6 +1448,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                         m.session = None;
                         m.session_id.clear();
                         m.items.clear();
+                        m.steers.clear();
                         refresh_project_files(m);
                         refresh_sessions(c, m);
                         m.load_draft();
@@ -1302,25 +1458,22 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                 }
             }
         }
-        "/agent" => {
+        "/model" => {
             refresh_state(c, m);
-            m.overlay = Overlay::Agents { index: 0 };
+            let cur = m.agent_id();
+            let idx = m
+                .state
+                .get("agents")
+                .and_then(|a| a.as_arr())
+                .and_then(|a| a.iter().position(|x| x.str_or("id", "") == cur))
+                .unwrap_or(0);
+            m.overlay = Overlay::Agents { index: idx };
         }
         "/status" => open_context(m),
         "/todos" | "/tasks" => open_drawer(m, 0),
         "/subagents" => open_drawer(m, 1),
         "/ps" | "/proc" | "/processes" => open_drawer(m, 2),
-        "/queue" => {
-            m.notice = Some("No queued prompts".into());
-        }
-        "/model" => {
-            let model = m.model_name();
-            if model.is_empty() {
-                m.notice = Some("No model configured (/agent)".into());
-            } else {
-                m.notice = Some(format!("Model: {} · /agent switches it", model));
-            }
-        }
+        "/queue" => open_queue(m),
         "/settings" => open_context(m),
         "/tools" => {
             let toolset = m
@@ -1335,7 +1488,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             if rest.is_empty() {
                 open_verbosity(m);
             } else {
-                set_verbosity(m, &rest.to_lowercase());
+                set_verbosity(m, rest);
             }
         }
         "/attach" => {
@@ -1870,6 +2023,7 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     m.session = None;
                     m.session_id.clear();
                     m.items.clear();
+                    m.steers.clear();
                     refresh_project_files(m);
                     refresh_sessions(c, m);
                     m.load_draft();
@@ -1906,10 +2060,7 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     let id = a.str_or("id", "");
                     if !id.is_empty() {
                         if m.session_id.is_empty() {
-                            match c.select_agent(&id) {
-                                Ok(_) => refresh_state(c, m),
-                                Err(e) => m.notice = Some(e),
-                            }
+                            m.pending_agent = Some(id.clone());
                         } else {
                             match c.set_session_agent(&m.session_id, &id) {
                                 Ok(doc) => {
@@ -2117,6 +2268,64 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
                     };
                 }
             }
+        },
+        Overlay::Queue { index } => match k.name.as_str() {
+            "esc" => m.overlay = Overlay::None,
+            "up" => {
+                m.overlay = Overlay::Queue {
+                    index: index.saturating_sub(1),
+                };
+            }
+            "down" => {
+                let n = m.steers.len();
+                m.overlay = Overlay::Queue {
+                    index: (index + 1).min(n.saturating_sub(1)),
+                };
+            }
+            "enter" => {
+                if let Some(st) = m.steers.get(index) {
+                    let id = st.id.clone();
+                    m.overlay = Overlay::QueueActions {
+                        steer: id,
+                        index: 0,
+                    };
+                } else {
+                    m.overlay = Overlay::None;
+                }
+            }
+            _ if k.is("d") => {
+                if let Some(st) = m.steers.get(index) {
+                    let id = st.id.clone();
+                    apply_queue_action(c, m, &id, "Delete from queue");
+                }
+            }
+            _ => {}
+        },
+        Overlay::QueueActions { steer, index } => match k.name.as_str() {
+            "esc" => m.overlay = Overlay::None,
+            "up" => {
+                m.overlay = Overlay::QueueActions {
+                    steer,
+                    index: index.saturating_sub(1),
+                };
+            }
+            "down" => {
+                let n = m.queue_actions(&steer).len();
+                m.overlay = Overlay::QueueActions {
+                    steer,
+                    index: (index + 1).min(n.saturating_sub(1)),
+                };
+            }
+            "enter" => {
+                let actions = m.queue_actions(&steer);
+                if let Some((name, _)) = actions.get(index) {
+                    let name = *name;
+                    apply_queue_action(c, m, &steer, name);
+                } else {
+                    m.overlay = Overlay::None;
+                }
+            }
+            _ => {}
         },
         Overlay::Verbosity { index } => match k.name.as_str() {
             "esc" => m.overlay = Overlay::None,
@@ -2519,6 +2728,20 @@ fn handle_mouse(_c: &Client, m: &mut Model, k: &Key) {
     if btn != 0 {
         return;
     }
+    if let Some((_, _, idx)) = m
+        .queue_hits
+        .iter()
+        .find(|(top, bot, _)| k.y >= *top && k.y <= *bot)
+        .copied()
+    {
+        if let Some(st) = m.steers.get(idx) {
+            m.overlay = Overlay::QueueActions {
+                steer: st.id.clone(),
+                index: 0,
+            };
+        }
+        return;
+    }
     let in_box = m.box_rows > 0 && k.y >= m.box_top && k.y < m.box_top + m.box_rows;
     if in_box {
         m.clear_chat_selection();
@@ -2560,6 +2783,8 @@ mod tests {
         m.header_rows = meta.header_rows;
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
+        m.scroll = meta.scroll;
+        m.queue_hits = meta.queue_hits;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }
@@ -2575,8 +2800,9 @@ mod tests {
         assert_eq!(m.overlay, Overlay::Verbosity { index: 1 });
         let frame = view::frame_text(&m);
         assert!(frame.contains("Verbosity"));
-        assert!(frame.contains("low"));
-        assert!(frame.contains("high"));
+        assert!(frame.contains("Few text"));
+        assert!(frame.contains("A bit more text"));
+        assert!(frame.contains("VERBOSE"));
         let down = Key::named("down");
         handle_overlay_key(&c, &mut m, &down, &mut false);
         assert_eq!(m.overlay, Overlay::Verbosity { index: 2 });
@@ -2877,6 +3103,28 @@ mod tests {
     }
 
     #[test]
+    fn model_slash_opens_the_picker_and_agent_command_is_gone() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.state = json::parse(
+            r#"{"agent":"a2","agents":[{"id":"a1","name":"local","model":"m1"},{"id":"a2","name":"paid","model":"m2"}]}"#,
+        )
+        .unwrap();
+        m.session =
+            Some(json::parse(r#"{"id":"s1","agent":"a2","model":"m2","entries":[]}"#).unwrap());
+        let out = run_slash(&c, &mut m, "/model");
+        assert!(matches!(out, SlashOutcome::Handled));
+        assert_eq!(m.overlay, Overlay::Agents { index: 1 });
+        assert_eq!(m.notice, None);
+        let cmds = view::slash_commands();
+        assert!(cmds.iter().any(|(c, _)| *c == "/model"));
+        assert!(!cmds.iter().any(|(c, _)| *c == "/agent"));
+        let out = run_slash(&c, &mut m, "/agent");
+        assert!(matches!(out, SlashOutcome::NotSlash));
+    }
+
+    #[test]
     fn slash_recognises_commands() {
         let cmds = view::slash_commands();
         assert!(cmds.iter().any(|(c, _)| *c == "/theme"));
@@ -2897,6 +3145,93 @@ mod tests {
         assert_eq!(m.notice.as_deref(), Some("Press Ctrl+C again to quit"));
         handle_key(&c, &mut m, kitty(b"\x1b[99;5u"), &mut quit);
         assert!(quit);
+    }
+
+    #[test]
+    fn queued_messages_render_as_cards_and_click_opens_actions() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.status = "streaming".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "hi".into(),
+            ..Default::default()
+        });
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![
+                    json::obj(vec![("id", s("q1")), ("text", s("queued prompt"))]),
+                    json::obj(vec![("id", s("q2")), ("text", s("second prompt"))]),
+                ]),
+            ),
+        ]));
+        assert_eq!(m.steers.len(), 2);
+        let (_, _, meta) = view::render_frame_meta(&m);
+        m.queue_hits = meta.queue_hits.clone();
+        assert_eq!(m.queue_hits.len(), 2, "queued cards own screen rows");
+        let plain = view::strip_ansi(&view::frame_text(&m));
+        assert!(plain.contains("QUEUED #1/2"), "{:?}", plain);
+        assert!(plain.contains("queued prompt"), "{:?}", plain);
+        let (top, _, _) = m.queue_hits[0];
+        let mut press = Key::named("mouse");
+        press.x = 10;
+        press.y = top;
+        press.down = true;
+        let mut quit = false;
+        handle_key(&c, &mut m, press, &mut quit);
+        assert!(
+            matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q1"),
+            "{:?}",
+            m.overlay
+        );
+        let overlay = view::strip_ansi(&view::frame_text(&m));
+        assert!(overlay.contains("Force send now"), "{:?}", overlay);
+        assert!(overlay.contains("Delete from queue"), "{:?}", overlay);
+        assert!(overlay.contains("Queued #1 of 2"), "{:?}", overlay);
+    }
+
+    #[test]
+    fn queue_slash_opens_the_list_and_single_queue_opens_actions() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        run_slash(&c, &mut m, "/queue");
+        assert_eq!(m.notice.as_deref(), Some("No queued prompts"));
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![json::obj(vec![
+                    ("id", s("q1")),
+                    ("text", s("only one")),
+                ])]),
+            ),
+        ]));
+        run_slash(&c, &mut m, "/queue");
+        assert!(matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q1"));
+        m.overlay = Overlay::None;
+        m.apply_event(&json::obj(vec![
+            ("type", s("queued")),
+            (
+                "steers",
+                Value::Arr(vec![
+                    json::obj(vec![("id", s("q1")), ("text", s("one"))]),
+                    json::obj(vec![("id", s("q2")), ("text", s("two"))]),
+                ]),
+            ),
+        ]));
+        run_slash(&c, &mut m, "/queue");
+        assert_eq!(m.overlay, Overlay::Queue { index: 0 });
+        let mut quit = false;
+        handle_overlay_key(&c, &mut m, &Key::named("down"), &mut quit);
+        assert_eq!(m.overlay, Overlay::Queue { index: 1 });
+        handle_overlay_key(&c, &mut m, &Key::named("enter"), &mut quit);
+        assert!(matches!(m.overlay, Overlay::QueueActions { ref steer, .. } if steer == "q2"));
     }
 
     #[test]
@@ -2927,6 +3262,59 @@ mod tests {
         m.row_item = rows;
         assert_eq!(expand_at(&mut m, click_row), Some(0));
         assert!(!m.items[0].expanded);
+    }
+
+    #[test]
+    fn every_folded_tool_card_expands_at_medium_verbosity() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 6"}"#.into(),
+            output: (1..=6)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        let before = view::strip_ansi(&view::frame_text(&m));
+        assert!(before.contains("… 2 more lines"), "{:?}", before);
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let after = view::strip_ansi(&view::frame_text(&m));
+        assert!(after.contains("6"), "expanded card reveals hidden lines");
+        assert!(!after.contains("more lines"));
+    }
+
+    #[test]
+    fn clipped_tool_head_expands_to_the_full_call() {
+        let mut m = Model::new(60, 24, "0.6.21", "");
+        let command = "echo this command is far too long to fit on one tool row in the card";
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: json::write_compact(&json::obj(vec![
+                ("command", json::s(command)),
+                ("description", json::s("long command")),
+            ])),
+            output: "ok".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let plain = view::strip_ansi(&view::frame_text(&m));
+        assert!(plain.contains("far too long to fit on"), "{:?}", plain);
+        assert!(plain.contains("one tool row in the card"), "{:?}", plain);
     }
 
     #[test]

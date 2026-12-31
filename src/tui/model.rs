@@ -7,6 +7,15 @@ use crate::json::{self, obj, s, Value};
 use crate::tui::attach;
 use crate::tui::theme::{self, Theme};
 
+/// The label a person sees for a stored verbosity level.
+pub fn verbosity_label(level: &str) -> &'static str {
+    match level {
+        "low" => "Few text",
+        "high" => "VERBOSE",
+        _ => "A bit more text",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     None,
@@ -48,6 +57,13 @@ pub enum Overlay {
     Verbosity {
         index: usize,
     },
+    Queue {
+        index: usize,
+    },
+    QueueActions {
+        steer: String,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +71,13 @@ pub struct AttachmentView {
     pub path: String,
     pub kind: String,
     pub refused: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SteerView {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<AttachmentView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +132,12 @@ pub struct Model {
     pub sessions: Vec<Value>,
     pub session: Option<Value>,
     pub items: Vec<Item>,
+    /// Messages waiting behind the running turn, drawn as queued cards.
+    pub steers: Vec<SteerView>,
+    /// Screen row ranges of queued cards: (top y, bottom y, steer index).
+    pub queue_hits: Vec<(usize, usize, usize)>,
+    /// Background shell processes reported by the daemon.
+    pub procs: Vec<Value>,
     pub streaming: String,
     pub reasoning: String,
     pub busy: bool,
@@ -147,6 +176,9 @@ pub struct Model {
     pub quit_armed: bool,
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
+    /// Agent chosen in a sessionless pane; it seeds the next session without
+    /// changing the global default used by other panes.
+    pub pending_agent: Option<String>,
     pub streamed_marker: String,
     pub bg_tx: Option<std::sync::mpsc::Sender<Value>>,
     pub row_item: Vec<i64>,
@@ -158,6 +190,8 @@ pub struct Model {
     pub drafts: BTreeMap<String, Value>,
     pub history: Vec<String>,
     pub hist_idx: i64,
+    /// Composer text and cursor saved when Up leaves the live draft for history.
+    pub hist_draft: Option<(String, usize)>,
     pub sel_anchor: Option<usize>,
     pub chat_anchor: Option<(usize, usize)>,
     pub chat_head: Option<(usize, usize)>,
@@ -251,6 +285,9 @@ impl Model {
             sessions: Vec::new(),
             session: None,
             items: Vec::new(),
+            steers: Vec::new(),
+            queue_hits: Vec::new(),
+            procs: Vec::new(),
             streaming: String::new(),
             reasoning: String::new(),
             busy: false,
@@ -287,6 +324,7 @@ impl Model {
             quit_armed: false,
             stop_armed: false,
             pending_theme_original: None,
+            pending_agent: None,
             streamed_marker: String::new(),
             bg_tx: None,
             row_item: Vec::new(),
@@ -298,6 +336,7 @@ impl Model {
             drafts,
             history,
             hist_idx: -1,
+            hist_draft: None,
             sel_anchor: None,
             chat_anchor: None,
             chat_head: None,
@@ -512,6 +551,13 @@ impl Model {
                 return id;
             }
         }
+        if self.session_id.is_empty() {
+            if let Some(id) = &self.pending_agent {
+                if !id.is_empty() {
+                    return id.clone();
+                }
+            }
+        }
         self.state.str_or("agent", "").to_string()
     }
 
@@ -691,12 +737,18 @@ impl Model {
     }
 
     pub fn apply_session(&mut self, v: Value) {
+        self.steers = parse_steers(&v);
+        self.procs = parse_procs(&v);
+        self.queue_hits.clear();
         let old_footers: HashMap<String, TurnFooter> = self
             .items
             .iter()
             .filter_map(|it| it.footer.clone().map(|f| (format!("a{}", it.seq), f)))
             .collect();
         self.session_id = v.str_or("id", "");
+        if !self.session_id.is_empty() {
+            self.pending_agent = None;
+        }
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
         let was_busy = self.busy;
@@ -880,6 +932,8 @@ impl Model {
         merged_fields.retain(|(k, _)| k != "entries");
         merged_fields.push(("entries".to_string(), Value::Arr(all_entries)));
         let merged = Value::Obj(merged_fields);
+        self.steers = parse_steers(&merged);
+        self.procs = parse_procs(&merged);
         self.session_id = new_id;
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
@@ -1300,6 +1354,48 @@ impl Model {
                     self.touch_item(pos);
                 }
             }
+            "queued" => {
+                self.steers = parse_steers(v);
+            }
+            "procs" => {
+                self.procs = parse_procs(v);
+            }
+            "retry" => {
+                self.streaming.clear();
+                self.reasoning.clear();
+                self.turn_live = false;
+                while self
+                    .items
+                    .last()
+                    .map(|it| {
+                        it.seq == 0
+                            && match it.kind.as_str() {
+                                "assistant" | "reasoning" => true,
+                                "tool" => it.running,
+                                _ => false,
+                            }
+                    })
+                    .unwrap_or(false)
+                {
+                    self.items.pop();
+                }
+                let msg = v.str_or("message", "");
+                let wait_ms = v.opt_int("wait_ms").unwrap_or(0);
+                let attempt = v.opt_int("attempt").unwrap_or(0);
+                let total = v.opt_int("total").unwrap_or(0);
+                let secs = wait_ms as f64 / 1000.0;
+                let label = format!(
+                    "Retrying in {:.1}s (attempt {} of {}): {}",
+                    secs, attempt, total, msg
+                );
+                append_status(&mut self.items, &label, "");
+                let rev = self.next_rev();
+                if let Some(last) = self.items.last_mut() {
+                    last.rev = rev;
+                }
+                self.notice = Some(label);
+                self.notice_err = false;
+            }
             "message" => {
                 self.apply_message_entry(v);
             }
@@ -1589,6 +1685,7 @@ impl Model {
         }
         if dir < 0 {
             if self.hist_idx < 0 {
+                self.hist_draft = Some((self.input.clone(), self.cursor));
                 self.hist_idx = self.history.len() as i64 - 1;
             } else if self.hist_idx > 0 {
                 self.hist_idx -= 1;
@@ -1605,8 +1702,9 @@ impl Model {
             }
         }
         if self.hist_idx < 0 {
-            self.input.clear();
-            self.cursor = 0;
+            let (input, cursor) = self.hist_draft.take().unwrap_or_default();
+            self.input = input;
+            self.cursor = cursor.min(self.input.chars().count());
         } else {
             self.input = self.history[self.hist_idx as usize].clone();
             self.cursor = self.input.chars().count();
@@ -1808,10 +1906,12 @@ impl Model {
             return sm;
         }
         let own = session.str_or("agent", "");
-        let id = if own.is_empty() {
-            self.state.str_or("agent", "").to_string()
-        } else {
+        let id = if !own.is_empty() {
             own.to_string()
+        } else if session.str_or("id", "").is_empty() {
+            self.agent_id()
+        } else {
+            self.state.str_or("agent", "").to_string()
         };
         if let Some(a) = self
             .state
@@ -1880,6 +1980,48 @@ impl Model {
             return self.model_name_for(s);
         }
         self.model_name_for(&Value::Null)
+    }
+
+    pub fn running_procs(&self) -> usize {
+        self.procs
+            .iter()
+            .filter(|p| p.str_or("status", "") == "running")
+            .count()
+    }
+
+    /// The action rows for one queued message, matching its live position.
+    pub fn queue_actions(&self, steer_id: &str) -> Vec<(&'static str, &'static str)> {
+        let Some(idx) = self.steers.iter().position(|s| s.id == steer_id) else {
+            return Vec::new();
+        };
+        let total = self.steers.len();
+        let mut out: Vec<(&'static str, &'static str)> = vec![
+            (
+                "Force send now",
+                "Cut the active reply and run this prompt immediately",
+            ),
+            (
+                "Edit message",
+                "Pull out of queue into the composer so it cannot send while editing",
+            ),
+        ];
+        if idx > 0 {
+            out.push((
+                "Move up in queue",
+                "Raise priority ahead of the previous queued prompt",
+            ));
+        }
+        if idx + 1 < total {
+            out.push((
+                "Move down in queue",
+                "Lower priority behind the next queued prompt",
+            ));
+        }
+        out.push((
+            "Delete from queue",
+            "Discard this queued message permanently",
+        ));
+        out
     }
 
     pub fn project_name(&self) -> String {
@@ -2064,6 +2206,28 @@ fn turn_status(s: &str) -> String {
     }
 }
 
+fn parse_procs(e: &Value) -> Vec<Value> {
+    e.get("procs")
+        .and_then(|a| a.as_arr())
+        .map(|a| a.to_vec())
+        .unwrap_or_default()
+}
+
+fn parse_steers(e: &Value) -> Vec<SteerView> {
+    e.get("steers")
+        .and_then(|a| a.as_arr())
+        .map(|a| {
+            a.iter()
+                .map(|x| SteerView {
+                    id: x.str_or("id", ""),
+                    text: x.str_or("text", ""),
+                    attachments: parse_attachments(x),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_attachments(e: &Value) -> Vec<AttachmentView> {
     e.get("attachments")
         .and_then(|a| a.as_arr())
@@ -2242,7 +2406,12 @@ mod tests {
             r#"{"id":"s1","project":"/tmp/p","state":"idle","agent":"a2","model":"m2","permissions":"ask","entries":[]}"#,
         )
         .unwrap();
+        m.pending_agent = Some("a2".into());
+        assert_eq!(m.agent_name(), "other");
+        assert_eq!(m.model_name(), "m2");
+        assert_eq!(m.state.str_or("agent", ""), "a1");
         m.apply_session(snap);
+        assert_eq!(m.pending_agent, None);
         assert_eq!(m.agent_name(), "other");
         assert_eq!(m.model_name(), "m2");
         assert_eq!(m.effort(), "high");
@@ -2300,6 +2469,26 @@ mod tests {
         assert!(again.history.iter().any(|x| x == "older prompt"));
         assert!(!again.history.iter().any(|x| x == "continue"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_recall_restores_the_draft_text_after_coming_back_down() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.push_history("first prompt");
+        m.push_history("second prompt");
+        m.input = "work in progress".into();
+        m.cursor = 4;
+        assert!(m.recall_history(-1));
+        assert_eq!(m.input, "second prompt");
+        assert!(m.recall_history(-1));
+        assert_eq!(m.input, "first prompt");
+        assert!(m.recall_history(1));
+        assert_eq!(m.input, "second prompt");
+        assert!(m.recall_history(1));
+        assert_eq!(m.input, "work in progress");
+        assert_eq!(m.cursor, 4);
+        assert_eq!(m.hist_idx, -1);
+        assert!(!m.recall_history(1));
     }
 
     #[test]
@@ -2595,6 +2784,46 @@ mod tests {
             .find(|it| it.id == "c1")
             .map(|it| it.expanded)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn retry_event_clears_streamed_rows_and_shows_the_wait() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.busy = true;
+        m.status = "streaming".into();
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("delta")),
+            ("text", crate::json::s("partial answer")),
+        ]));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("reasoning")),
+            ("text", crate::json::s("partial thought")),
+        ]));
+        assert!(m.items.iter().any(|it| it.kind == "assistant"));
+        m.apply_event(&crate::json::obj(vec![
+            ("type", crate::json::s("retry")),
+            (
+                "message",
+                crate::json::s("The model server stopped sending for 90 seconds"),
+            ),
+            ("wait_ms", crate::json::Value::Int(5000)),
+            ("attempt", crate::json::Value::Int(1)),
+            ("total", crate::json::Value::Int(11)),
+        ]));
+        assert!(!m
+            .items
+            .iter()
+            .any(|it| it.kind == "assistant" && it.seq == 0));
+        assert!(!m.items.iter().any(|it| it.kind == "reasoning"));
+        assert!(m.streaming.is_empty() && m.reasoning.is_empty());
+        let notice = m.notice.unwrap_or_default();
+        assert!(notice.contains("Retrying in 5.0s"), "{}", notice);
+        assert!(notice.contains("attempt 1 of 11"), "{}", notice);
+        assert!(m
+            .items
+            .iter()
+            .any(|it| it.kind == "status" && it.content.contains("Retrying in 5.0s")));
     }
 
     #[test]

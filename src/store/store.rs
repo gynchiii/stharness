@@ -228,7 +228,7 @@ fn permission_from_json(v: &Value) -> PermissionRecord {
     }
 }
 
-fn attachment_json(a: &Attachment) -> Value {
+pub fn attachment_json(a: &Attachment) -> Value {
     let mut f = Vec::new();
     f.push(("path", s(&a.path)));
     f.push(("kind", s(&a.kind)));

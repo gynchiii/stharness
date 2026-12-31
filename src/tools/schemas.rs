@@ -109,6 +109,7 @@ fn one(name: &str) -> Option<ToolDef> {
                     ("command", str_prop("Shell command to run")),
                     ("description", str_prop("Short command summary")),
                     ("timeout_s", int_prop("Timeout in seconds")),
+                    ("background", bool_prop("Run in the background")),
                 ],
                 vec!["command"],
             ),

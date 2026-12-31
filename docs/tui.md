@@ -79,7 +79,7 @@ stharness --home /path/state  # uses a custom state directory
 | `/diff`, `/git <action>`, `/log`, `/branches` | Git status/diff viewer, actions and history |
 | `/mcp` | Inspect MCP servers; Enter toggles, `t` tests a server |
 | `/memory`, `/allowlist` | Remembered notes and allowed command prefixes |
-| `/project [folder]`, `/agent` | Switch project or this session's agent |
+| `/project [folder]`, `/model` | Switch project or this session's model and agent |
 | `/theme [name]`, `/theme-export` | Pick a theme or export the active one |
 | `/update`, `/help`, `/quit` | Check updates, show keybindings or exit |
 
