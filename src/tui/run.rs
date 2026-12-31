@@ -567,7 +567,9 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
         "word-left" => move_word(m, -1),
         "word-right" => move_word(m, 1),
         "up" => {
-            if let Some((_, cmds)) = view::slash_active(m) {
+            if !m.question_options().is_empty() {
+                move_question_option(m, -1);
+            } else if let Some((_, cmds)) = view::slash_active(m) {
                 let n = cmds.len();
                 m.slash_index = if m.slash_index == 0 {
                     n - 1
@@ -598,7 +600,9 @@ fn handle_key(c: &Client, m: &mut Model, k: Key, quit: &mut bool) {
             }
         }
         "down" => {
-            if let Some((_, cmds)) = view::slash_active(m) {
+            if !m.question_options().is_empty() {
+                move_question_option(m, 1);
+            } else if let Some((_, cmds)) = view::slash_active(m) {
                 m.slash_index = (m.slash_index + 1) % cmds.len();
             } else if let Some(hits) = view::mention_active(m) {
                 m.mention_index = (m.mention_index + 1) % hits.len();
@@ -887,6 +891,21 @@ fn decide_permission(c: &Client, m: &mut Model, decision: &str) {
     }
 }
 
+/// Moves the highlighted option in the active question card, wrapping at the
+/// ends so one arrow always changes the selection.
+fn move_question_option(m: &mut Model, delta: isize) {
+    let n = m.question_options().len();
+    if n == 0 {
+        return;
+    }
+    let cur = m.selected_option_index();
+    m.question_index = if delta < 0 {
+        (cur + n - 1) % n
+    } else {
+        (cur + 1) % n
+    };
+}
+
 fn answer_question_index(c: &Client, m: &mut Model, idx: usize) {
     let Some(q) = m.question.clone() else {
         return;
@@ -902,7 +921,7 @@ fn answer_question_index(c: &Client, m: &mut Model, idx: usize) {
     if let Err(e) = c.answer_question(&id, opt) {
         m.notice = Some(e);
     } else {
-        m.question = None;
+        m.set_question(None);
     }
 }
 
@@ -912,7 +931,8 @@ fn answer_selected(c: &Client, m: &mut Model) {
         return;
     }
     if m.question.is_some() {
-        answer_question_index(c, m, 0);
+        let idx = m.selected_option_index();
+        answer_question_index(c, m, idx);
         return;
     }
     if let Some(n) = &m.notice {
@@ -2948,6 +2968,32 @@ mod tests {
         assert_eq!(m.hist_idx, -1);
         handle_key(&c, &mut m, down, &mut quit);
         assert!(matches!(m.overlay, Overlay::Drawer { tab: 0, .. }));
+    }
+
+    #[test]
+    fn arrows_choose_question_options_before_input_history() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.push_history("old");
+        m.set_question(Some(
+            json::parse(r#"{"id":"q1","question":"pick one","options":["one","two","three"]}"#)
+                .unwrap(),
+        ));
+        let mut quit = false;
+        handle_key(&c, &mut m, Key::named("down"), &mut quit);
+        assert_eq!(m.selected_option_index(), 1);
+        handle_key(&c, &mut m, Key::named("down"), &mut quit);
+        assert_eq!(m.selected_option_index(), 2);
+        handle_key(&c, &mut m, Key::named("down"), &mut quit);
+        assert_eq!(m.selected_option_index(), 0);
+        handle_key(&c, &mut m, Key::named("up"), &mut quit);
+        assert_eq!(m.selected_option_index(), 2);
+        assert_eq!(m.input, "");
+        assert_eq!(m.hist_idx, -1);
+        m.set_question(None);
+        assert_eq!(m.question_index, 0);
+        handle_key(&c, &mut m, Key::named("up"), &mut quit);
+        assert_eq!(m.input, "old");
     }
 
     #[test]
