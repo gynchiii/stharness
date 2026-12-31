@@ -912,10 +912,10 @@ impl Engine {
             session_agent(&cfg, &sess)
         };
         let Some(agent) = chosen else {
-            return Err("No agent configured: add one in /agent".to_string());
+            return Err("No agent configured: add one in /model".to_string());
         };
         if agent.url.is_empty() || agent.model.is_empty() {
-            return Err("The active agent has no address or model: edit it in /agent".to_string());
+            return Err("The active agent has no address or model: edit it in /model".to_string());
         }
         let client = self.pool.get(&agent.url, &agent.key, &agent.protocol);
         let back: Arc<dyn Backend> = backend::make(client.clone());

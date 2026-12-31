@@ -754,7 +754,7 @@ fn hero_block(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let model = m.model_name();
     if agent.is_empty() {
         let hint = format!(
-            "{}{}No agent configured{}{} · {}{}type /agent to connect a model server{}",
+            "{}{}No agent configured{}{} · {}{}type /model to connect a model server{}",
             th.warn, "", RESET, th.muted, th.subtle, "", RESET
         );
         out.push(String::new());
@@ -1377,7 +1377,7 @@ fn composer_box(
     };
     let model = m.model_name();
     let (model_text, model_col) = if m.agent_name().is_empty() && model.is_empty() {
-        ("no agent (/agent)".to_string(), th.warn.as_str())
+        ("no agent (/model)".to_string(), th.warn.as_str())
     } else if model.is_empty() {
         ("no model (/model)".to_string(), th.warn.as_str())
     } else {
@@ -2934,7 +2934,6 @@ fn format_tool_call(name: &str, raw_args: &str) -> (String, String, String) {
 /// Slash commands in alphabetical order for inline completion.
 pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("/agent", "Switch this session's agent"),
         ("/allowlist", "Review permanently allowed prefixes"),
         ("/attach", "Attach a local file or image path"),
         ("/branches", "List local and remote branches"),
@@ -2955,7 +2954,7 @@ pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
         ("/mcp", "Inspect and toggle MCP servers"),
         ("/memory", "View saved harness memory notes"),
         ("/mode", "Switch between plan and execute"),
-        ("/model", "Switch model on the active agent"),
+        ("/model", "Switch this session's model and agent"),
         ("/new", "Start a new session"),
         ("/paste", "Paste clipboard image or file locally (Ctrl+V)"),
         ("/perm", "Change permission policy (ask, allowlist, full)"),
@@ -3269,14 +3268,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
             "Model & agent",
             "Switch model",
             model,
-            "Choose a model on the active agent without loading it",
-        ),
-        item(
-            "/agent",
-            "Model & agent",
-            "Switch agent",
-            agent,
-            "Point the harness at another configured agent",
+            &format!("Choose the model and agent for this session ({})", agent),
         ),
         item(
             "/effort",

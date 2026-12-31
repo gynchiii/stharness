@@ -1458,23 +1458,22 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
                 }
             }
         }
-        "/agent" => {
+        "/model" => {
             refresh_state(c, m);
-            m.overlay = Overlay::Agents { index: 0 };
+            let cur = m.agent_id();
+            let idx = m
+                .state
+                .get("agents")
+                .and_then(|a| a.as_arr())
+                .and_then(|a| a.iter().position(|x| x.str_or("id", "") == cur))
+                .unwrap_or(0);
+            m.overlay = Overlay::Agents { index: idx };
         }
         "/status" => open_context(m),
         "/todos" | "/tasks" => open_drawer(m, 0),
         "/subagents" => open_drawer(m, 1),
         "/ps" | "/proc" | "/processes" => open_drawer(m, 2),
         "/queue" => open_queue(m),
-        "/model" => {
-            let model = m.model_name();
-            if model.is_empty() {
-                m.notice = Some("No model configured (/agent)".into());
-            } else {
-                m.notice = Some(format!("Model: {} · /agent switches it", model));
-            }
-        }
         "/settings" => open_context(m),
         "/tools" => {
             let toolset = m
@@ -3104,6 +3103,28 @@ mod tests {
                 row
             );
         }
+    }
+
+    #[test]
+    fn model_slash_opens_the_picker_and_agent_command_is_gone() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        m.state = json::parse(
+            r#"{"agent":"a2","agents":[{"id":"a1","name":"local","model":"m1"},{"id":"a2","name":"paid","model":"m2"}]}"#,
+        )
+        .unwrap();
+        m.session =
+            Some(json::parse(r#"{"id":"s1","agent":"a2","model":"m2","entries":[]}"#).unwrap());
+        let out = run_slash(&c, &mut m, "/model");
+        assert!(matches!(out, SlashOutcome::Handled));
+        assert_eq!(m.overlay, Overlay::Agents { index: 1 });
+        assert_eq!(m.notice, None);
+        let cmds = view::slash_commands();
+        assert!(cmds.iter().any(|(c, _)| *c == "/model"));
+        assert!(!cmds.iter().any(|(c, _)| *c == "/agent"));
+        let out = run_slash(&c, &mut m, "/agent");
+        assert!(matches!(out, SlashOutcome::NotSlash));
     }
 
     #[test]
