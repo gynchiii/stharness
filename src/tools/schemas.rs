@@ -61,6 +61,10 @@ fn one(name: &str) -> Option<ToolDef> {
                         "path",
                         str_prop("Folder or file to search, default project root"),
                     ),
+                    (
+                        "limit",
+                        int_prop("Maximum matching lines or files to return, default 100"),
+                    ),
                 ],
                 vec![],
             ),
