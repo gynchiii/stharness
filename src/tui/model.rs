@@ -158,6 +158,8 @@ pub struct Model {
     pub drafts: BTreeMap<String, Value>,
     pub history: Vec<String>,
     pub hist_idx: i64,
+    /// Composer text and cursor saved when Up leaves the live draft for history.
+    pub hist_draft: Option<(String, usize)>,
     pub sel_anchor: Option<usize>,
     pub chat_anchor: Option<(usize, usize)>,
     pub chat_head: Option<(usize, usize)>,
@@ -298,6 +300,7 @@ impl Model {
             drafts,
             history,
             hist_idx: -1,
+            hist_draft: None,
             sel_anchor: None,
             chat_anchor: None,
             chat_head: None,
@@ -1589,6 +1592,7 @@ impl Model {
         }
         if dir < 0 {
             if self.hist_idx < 0 {
+                self.hist_draft = Some((self.input.clone(), self.cursor));
                 self.hist_idx = self.history.len() as i64 - 1;
             } else if self.hist_idx > 0 {
                 self.hist_idx -= 1;
@@ -1605,8 +1609,9 @@ impl Model {
             }
         }
         if self.hist_idx < 0 {
-            self.input.clear();
-            self.cursor = 0;
+            let (input, cursor) = self.hist_draft.take().unwrap_or_default();
+            self.input = input;
+            self.cursor = cursor.min(self.input.chars().count());
         } else {
             self.input = self.history[self.hist_idx as usize].clone();
             self.cursor = self.input.chars().count();
@@ -2300,6 +2305,26 @@ mod tests {
         assert!(again.history.iter().any(|x| x == "older prompt"));
         assert!(!again.history.iter().any(|x| x == "continue"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_recall_restores_the_draft_text_after_coming_back_down() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.push_history("first prompt");
+        m.push_history("second prompt");
+        m.input = "work in progress".into();
+        m.cursor = 4;
+        assert!(m.recall_history(-1));
+        assert_eq!(m.input, "second prompt");
+        assert!(m.recall_history(-1));
+        assert_eq!(m.input, "first prompt");
+        assert!(m.recall_history(1));
+        assert_eq!(m.input, "second prompt");
+        assert!(m.recall_history(1));
+        assert_eq!(m.input, "work in progress");
+        assert_eq!(m.cursor, 4);
+        assert_eq!(m.hist_idx, -1);
+        assert!(!m.recall_history(1));
     }
 
     #[test]
