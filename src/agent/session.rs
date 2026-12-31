@@ -66,6 +66,7 @@ pub struct Live {
     pub undo: Mutex<Vec<UndoItem>>,
     pub question: Mutex<Option<String>>,
     pub mcp_tools: Mutex<Vec<crate::mcp::manager::Offered>>,
+    pub procs: Mutex<Vec<crate::agent::procs::Proc>>,
 }
 
 impl Live {
@@ -82,6 +83,7 @@ impl Live {
             undo: Mutex::new(Vec::new()),
             question: Mutex::new(None),
             mcp_tools: Mutex::new(Vec::new()),
+            procs: Mutex::new(Vec::new()),
         }
     }
 

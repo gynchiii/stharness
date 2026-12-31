@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod event;
+pub mod procs;
 pub mod session;
 
 pub use engine::*;

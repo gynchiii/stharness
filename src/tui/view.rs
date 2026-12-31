@@ -1204,13 +1204,19 @@ fn pending_phase_cue(m: &Model, th: &Theme) -> String {
 }
 
 fn composer_title(m: &Model) -> String {
-    if m.status == "idle" {
-        return theme::BORDER_LABEL.to_string();
+    let base = if m.status == "idle" {
+        theme::BORDER_LABEL.to_string()
+    } else if matches!(m.status.as_str(), "streaming" | "preflight") && !m.turn_live {
+        "PROCESSING".to_string()
+    } else {
+        border::border_label(&m.status).to_string()
+    };
+    let procs = m.running_procs();
+    if procs == 0 {
+        return base;
     }
-    if matches!(m.status.as_str(), "streaming" | "preflight") && !m.turn_live {
-        return "PROCESSING".to_string();
-    }
-    border::border_label(&m.status).to_string()
+    let noun = if procs == 1 { "SHELL" } else { "SHELLS" };
+    format!("{} · {} {}", base, procs, noun)
 }
 
 /// How many wrapped input rows the composer shows at terminal height h.
@@ -4147,7 +4153,33 @@ fn build_overlay(
                     }
                 }
                 _ => {
-                    lines.push("No active background shells".to_string());
+                    if m.procs.is_empty() {
+                        lines.push("No active background shells".to_string());
+                    } else {
+                        for p in m
+                            .procs
+                            .iter()
+                            .filter(|p| p.str_or("status", "") == "running")
+                            .chain(
+                                m.procs
+                                    .iter()
+                                    .filter(|p| p.str_or("status", "") != "running"),
+                            )
+                        {
+                            let id = p.str_or("id", "");
+                            let st = p.str_or("status", "");
+                            let cmd = p.str_or("command", "");
+                            let mark = if st == "running" { "●" } else { "○" };
+                            lines.push(format!("{} {} [{}] {}", mark, id, st, cmd));
+                            if let Some(tail) = p.get("tail").and_then(|t| t.as_arr()) {
+                                if let Some(last) = tail.last().and_then(|x| x.str()) {
+                                    if !last.trim().is_empty() {
+                                        lines.push(format!("    {}", one_line(last)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let sub = tabs
@@ -4764,6 +4796,50 @@ mod tests {
         assert_eq!(composer_title(&m), "LOADING");
         let load = strip_ansi(&pending_phase_cue(&m, &m.theme));
         assert!(load.contains("Loading model"), "load = {}", load);
+    }
+
+    #[test]
+    fn background_shells_append_a_count_to_the_composer_label() {
+        let mut m = Model::new(100, 30, "0.6.21", "");
+        m.items.push(Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "run it".into(),
+            ..Default::default()
+        });
+        m.apply_event(&json::obj(vec![
+            ("type", json::s("procs")),
+            (
+                "procs",
+                Value::Arr(vec![
+                    json::obj(vec![
+                        ("id", json::s("p-1")),
+                        ("command", json::s("sleep 10")),
+                        ("status", json::s("running")),
+                    ]),
+                    json::obj(vec![
+                        ("id", json::s("p-2")),
+                        ("command", json::s("npm run dev")),
+                        ("status", json::s("running")),
+                    ]),
+                ]),
+            ),
+        ]));
+        assert_eq!(composer_title(&m), "STHARNESS · 2 SHELLS");
+        m.apply_event(&json::obj(vec![
+            ("type", json::s("procs")),
+            (
+                "procs",
+                Value::Arr(vec![json::obj(vec![
+                    ("id", json::s("p-1")),
+                    ("command", json::s("sleep 10")),
+                    ("status", json::s("running")),
+                ])]),
+            ),
+        ]));
+        assert_eq!(composer_title(&m), "STHARNESS · 1 SHELL");
+        let frame = strip_ansi(&frame_text(&m));
+        assert!(frame.contains("STHARNESS · 1 SHELL"), "{:?}", frame);
     }
 
     #[test]

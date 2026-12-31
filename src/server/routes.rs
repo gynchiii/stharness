@@ -1150,6 +1150,11 @@ impl Server {
                 ),
             ),
             ("steers", Value::Arr(steers)),
+            (
+                "procs",
+                live.map(|l| crate::agent::procs::list_json(&l.procs.lock().unwrap()))
+                    .unwrap_or_else(|| Value::Arr(Vec::new())),
+            ),
             ("state", s(&state)),
             ("n_ctx", Value::Int(nctx)),
             ("n_ctx_source", s(&source)),

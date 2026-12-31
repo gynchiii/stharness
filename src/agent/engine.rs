@@ -277,6 +277,52 @@ impl Engine {
         defs
     }
 
+    /// Start one bash call with background:true and report its tail via events.
+    fn start_background(
+        &self,
+        live: &Arc<Live>,
+        id: &str,
+        args: &Value,
+        runner: &Runner,
+    ) -> std::result::Result<tools::Result_, String> {
+        let running = live
+            .procs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.running())
+            .count();
+        if running >= 8 {
+            return Err("This session already has 8 commands running in the background".into());
+        }
+        let command = args.str_or("command", "");
+        let pubr = self.publisher.lock().unwrap().clone();
+        let sid = id.to_string();
+        let live_cb = live.clone();
+        let on_end: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let list = live_cb.procs.lock().unwrap().clone();
+            if let Some(p) = pubr.clone() {
+                p.publish(&sid, crate::agent::procs::procs_event(&list));
+            }
+        });
+        let proc = crate::agent::procs::spawn(&command, &runner.shell, &runner.root, on_end)?;
+        let started = prompts::bash_started(&proc.id, proc.pid as i64, "");
+        {
+            let mut held = live.procs.lock().unwrap();
+            held.push(proc.clone());
+            if held.len() > 32 {
+                let cut = held.len() - 32;
+                held.drain(..cut);
+            }
+        }
+        let list = live.procs.lock().unwrap().clone();
+        self.publish(id, crate::agent::procs::procs_event(&list));
+        Ok(tools::Result_ {
+            output: started,
+            ..Default::default()
+        })
+    }
+
     fn execute_mcp(
         &self,
         live: &Arc<Live>,
@@ -1345,7 +1391,11 @@ impl Engine {
                         for (k, v) in &runner.seen.lock().unwrap().clone() {
                             let _ = (k, v);
                         }
-                        let ran = if call.name.starts_with("mcp__") {
+                        let ran = if call.name == "bash"
+                            && args.opt_bool("background").unwrap_or(false)
+                        {
+                            self.start_background(live, id, &args, &runner)
+                        } else if call.name.starts_with("mcp__") {
                             self.execute_mcp(live, &call.name, &args, &cfg)
                         } else {
                             runner.execute(&call.name, &args, &live.cancel)
@@ -2057,7 +2107,27 @@ impl Engine {
                     Err(format!("No session with handle {}", to))
                 }
             }
-            "processes" => Ok("No background processes.".into()),
+            "processes" => {
+                let procs = live.procs.lock().unwrap().clone();
+                if procs.is_empty() {
+                    Ok("No commands are running in the background.".into())
+                } else {
+                    let now = now_ms();
+                    let mut out = String::new();
+                    for p in &procs {
+                        let status = p.status.lock().unwrap().clone();
+                        let secs = (now - p.started_at).max(0) / 1000;
+                        out.push_str(&format!(
+                            "{} [{}] {}s {} (pid {})\n",
+                            p.id, status, secs, p.command, p.pid
+                        ));
+                        for line in p.tail.lock().unwrap().iter().rev().take(3).rev() {
+                            out.push_str(&format!("  {}\n", line));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
             _ => Err(format!("No tool named {}", name)),
         }
     }
@@ -2318,6 +2388,9 @@ impl Engine {
                     self.broker.cancel_session(cid, perms::ERR_SESSION_CANCELED);
                 }
             }
+        }
+        for p in live.procs.lock().unwrap().iter() {
+            p.stop();
         }
         Ok(STATE_STOPPED.into())
     }
