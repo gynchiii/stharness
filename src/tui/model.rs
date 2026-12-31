@@ -176,6 +176,9 @@ pub struct Model {
     pub quit_armed: bool,
     pub stop_armed: bool,
     pub pending_theme_original: Option<String>,
+    /// Agent chosen in a sessionless pane; it seeds the next session without
+    /// changing the global default used by other panes.
+    pub pending_agent: Option<String>,
     pub streamed_marker: String,
     pub bg_tx: Option<std::sync::mpsc::Sender<Value>>,
     pub row_item: Vec<i64>,
@@ -321,6 +324,7 @@ impl Model {
             quit_armed: false,
             stop_armed: false,
             pending_theme_original: None,
+            pending_agent: None,
             streamed_marker: String::new(),
             bg_tx: None,
             row_item: Vec::new(),
@@ -547,6 +551,13 @@ impl Model {
                 return id;
             }
         }
+        if self.session_id.is_empty() {
+            if let Some(id) = &self.pending_agent {
+                if !id.is_empty() {
+                    return id.clone();
+                }
+            }
+        }
         self.state.str_or("agent", "").to_string()
     }
 
@@ -735,6 +746,9 @@ impl Model {
             .filter_map(|it| it.footer.clone().map(|f| (format!("a{}", it.seq), f)))
             .collect();
         self.session_id = v.str_or("id", "");
+        if !self.session_id.is_empty() {
+            self.pending_agent = None;
+        }
         let raw_state = v.str_or("state", "idle");
         self.status = turn_status(&raw_state);
         let was_busy = self.busy;
@@ -1892,10 +1906,12 @@ impl Model {
             return sm;
         }
         let own = session.str_or("agent", "");
-        let id = if own.is_empty() {
-            self.state.str_or("agent", "").to_string()
-        } else {
+        let id = if !own.is_empty() {
             own.to_string()
+        } else if session.str_or("id", "").is_empty() {
+            self.agent_id()
+        } else {
+            self.state.str_or("agent", "").to_string()
         };
         if let Some(a) = self
             .state
@@ -2390,7 +2406,12 @@ mod tests {
             r#"{"id":"s1","project":"/tmp/p","state":"idle","agent":"a2","model":"m2","permissions":"ask","entries":[]}"#,
         )
         .unwrap();
+        m.pending_agent = Some("a2".into());
+        assert_eq!(m.agent_name(), "other");
+        assert_eq!(m.model_name(), "m2");
+        assert_eq!(m.state.str_or("agent", ""), "a1");
         m.apply_session(snap);
+        assert_eq!(m.pending_agent, None);
         assert_eq!(m.agent_name(), "other");
         assert_eq!(m.model_name(), "m2");
         assert_eq!(m.effort(), "high");

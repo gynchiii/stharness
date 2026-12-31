@@ -461,8 +461,29 @@ impl Engine {
     }
 
     pub fn create(&self, project: &str) -> CrateResult<Session> {
+        self.create_with_agent(project, "")
+    }
+
+    /// Creates a session for the requested agent when one is given, so a
+    /// sessionless pane can pick its own model without changing the global
+    /// default used by other new sessions.
+    pub fn create_with_agent(&self, project: &str, preferred: &str) -> CrateResult<Session> {
         let cfg = self.cfg.config();
-        let agent = cfg.agent().cloned().unwrap_or_default();
+        let agent = if preferred.is_empty() {
+            cfg.agent().cloned().unwrap_or_default()
+        } else {
+            let Some(agent) = cfg.agent_by_id(preferred) else {
+                return Err(crate::config::store::NO_SUCH_AGENT.into());
+            };
+            if !agent.enabled {
+                return Err(format!(
+                    "Agent \"{}\" is disabled: enable it to select it",
+                    agent.name
+                )
+                .into());
+            }
+            agent.clone()
+        };
         let now = store::now_rfc3339();
         let sess = Session {
             id: store::new_id(),
@@ -4674,6 +4695,17 @@ mod tests {
         let sess_a = engine.create(proj.to_str().unwrap()).unwrap();
         let sess_b = engine.create(proj.to_str().unwrap()).unwrap();
         engine.set_agent(&sess_b.id, "agt_b").unwrap();
+
+        // Creating a session with a preferred agent applies it at creation
+        // time and leaves the global default untouched.
+        let sess_pref = engine
+            .create_with_agent(proj.to_str().unwrap(), "agt_b")
+            .unwrap();
+        assert_eq!(sess_pref.agent, "agt_b");
+        assert_eq!(sess_pref.model, "ModelB");
+        assert!(engine
+            .create_with_agent(proj.to_str().unwrap(), "agt_missing")
+            .is_err());
 
         // Selecting an agent for one session leaves the global default, the
         // other session and its persisted record untouched.

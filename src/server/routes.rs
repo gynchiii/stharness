@@ -207,9 +207,10 @@ impl Server {
                 } else {
                     project
                 };
+                let agent = b.str_or("agent", "").or_query(req, "agent");
                 let sess = self
                     .engine
-                    .create(&project)
+                    .create_with_agent(&project, &agent)
                     .map_err(|e| (400, e.to_string()))?;
                 out.json(200, &json::write_compact(&self.session_view(&sess.id)));
                 Ok(())
