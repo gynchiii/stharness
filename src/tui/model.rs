@@ -7,6 +7,15 @@ use crate::json::{self, obj, s, Value};
 use crate::tui::attach;
 use crate::tui::theme::{self, Theme};
 
+/// The label a person sees for a stored verbosity level.
+pub fn verbosity_label(level: &str) -> &'static str {
+    match level {
+        "low" => "Few text",
+        "high" => "VERBOSE",
+        _ => "A bit more text",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     None,

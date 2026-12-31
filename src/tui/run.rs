@@ -12,7 +12,7 @@ use crate::tui::attach;
 use crate::tui::client::{self, Client};
 use crate::tui::keys::{self, Key};
 use crate::tui::mentions;
-use crate::tui::model::{Model, Overlay};
+use crate::tui::model::{verbosity_label, Model, Overlay};
 use crate::tui::selection;
 use crate::tui::theme;
 use crate::tui::view;
@@ -765,11 +765,26 @@ fn open_verbosity(m: &mut Model) {
     m.overlay = Overlay::Verbosity { index };
 }
 
-fn set_verbosity(m: &mut Model, level: &str) {
-    if !matches!(level, "low" | "medium" | "high") {
-        m.notice = Some("Verbosity must be low, medium or high".into());
-        return;
+/// Accepts the stored levels and the visible labels from /verbosity text.
+fn parse_verbosity(level: &str) -> Option<&'static str> {
+    match level.trim().to_lowercase().as_str() {
+        "low" | "few text" | "few-text" => Some("low"),
+        "medium" | "abit-more text" | "abit more text" | "a bit more text" => Some("medium"),
+        "high" | "verbose" => Some("high"),
+        _ => None,
     }
+}
+
+fn set_verbosity(m: &mut Model, level: &str) {
+    let Some(level) = parse_verbosity(level) else {
+        m.notice = Some(format!(
+            "Verbosity must be {}, {} or {}",
+            verbosity_label("low"),
+            verbosity_label("medium"),
+            verbosity_label("high")
+        ));
+        return;
+    };
     m.verbosity = level.to_string();
     if !m.home_dir.is_empty() {
         let _ = std::fs::create_dir_all(&m.home_dir);
@@ -778,7 +793,7 @@ fn set_verbosity(m: &mut Model, level: &str) {
             format!("{}\n", level),
         );
     }
-    m.notice = Some(format!("Verbosity set to {}", level));
+    m.notice = Some(format!("Verbosity set to {}", verbosity_label(level)));
 }
 
 fn cycle_verbosity(m: &mut Model) {
@@ -1338,7 +1353,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             if rest.is_empty() {
                 open_verbosity(m);
             } else {
-                set_verbosity(m, &rest.to_lowercase());
+                set_verbosity(m, rest);
             }
         }
         "/attach" => {
@@ -2579,8 +2594,9 @@ mod tests {
         assert_eq!(m.overlay, Overlay::Verbosity { index: 1 });
         let frame = view::frame_text(&m);
         assert!(frame.contains("Verbosity"));
-        assert!(frame.contains("low"));
-        assert!(frame.contains("high"));
+        assert!(frame.contains("Few text"));
+        assert!(frame.contains("A bit more text"));
+        assert!(frame.contains("VERBOSE"));
         let down = Key::named("down");
         handle_overlay_key(&c, &mut m, &down, &mut false);
         assert_eq!(m.overlay, Overlay::Verbosity { index: 2 });

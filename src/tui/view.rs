@@ -8,7 +8,7 @@ use crate::tui::attach;
 use crate::tui::border;
 use crate::tui::markdown;
 use crate::tui::mentions;
-use crate::tui::model::{Item, Model, Overlay, TurnFooter};
+use crate::tui::model::{verbosity_label as verbosity_label_for, Item, Model, Overlay, TurnFooter};
 use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 
 const BOX_LEFT: usize = 2;
@@ -749,14 +749,6 @@ fn hero_block(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     out
 }
 
-fn verbosity_pill(m: &Model, th: &Theme) -> String {
-    match m.verbosity.as_str() {
-        "low" => format!("{}{}{}\x1b[2m", th.muted, "verbose", RESET),
-        "high" => format!("{}{}{}", BOLD, th.red, "verbose"),
-        _ => format!("{}{}", th.text, "verbose"),
-    }
-}
-
 fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let title = clip_plain(&m.title(), (w / 2).max(12));
     let mut left = format!("  {}◆{} {}{}{}", th.edge, RESET, th.subtle, title, RESET);
@@ -804,11 +796,7 @@ fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
 }
 
 fn verbosity_pill_plain(m: &Model) -> &'static str {
-    match m.verbosity.as_str() {
-        "low" => "quiet",
-        "high" => "verbose",
-        _ => "medium",
-    }
+    verbosity_label_for(&m.verbosity)
 }
 
 fn context_pill(m: &Model, th: &Theme) -> String {
@@ -2883,7 +2871,10 @@ pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
         ("/tools", "Pick toolset preset or toggle individual tools"),
         ("/undo", "Undo file writes from the last turn"),
         ("/update", "Check and install the latest release"),
-        ("/verbosity", "Set transcript verbosity (low, medium, high)"),
+        (
+            "/verbosity",
+            "Set transcript verbosity (Few text, A bit more text, VERBOSE)",
+        ),
     ]
 }
 
@@ -3089,11 +3080,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "full".to_string());
     let theme_name = m.theme.name.clone();
-    let verbosity = if m.verbosity.is_empty() {
-        "medium".to_string()
-    } else {
-        m.verbosity.clone()
-    };
+    let verbosity = verbosity_pill_plain(m).to_string();
     let item = |slash: &str, cat: &str, name: &str, badge: String, hint: &str| PaletteCommand {
         slash: slash.to_string(),
         name: name.to_string(),
@@ -3282,7 +3269,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
             "Appearance & system",
             "Verbosity",
             format!("ctrl+l · {}", verbosity),
-            "Control transcript detail: low, medium or high",
+            "Control transcript detail: Few text, A bit more text or VERBOSE",
         ),
         item(
             "/theme-export",
@@ -4130,18 +4117,21 @@ fn build_overlay(
             Some((b, t, l, false))
         }
         Overlay::Verbosity { index } => {
-            let levels: [(&str, &str); 3] = [
+            let levels: [(&str, &str, &str); 3] = [
                 (
                     "low",
-                    "Quiet: compact thoughts, one-line tools, grouped exploration",
+                    "Few text",
+                    "Compact thoughts, one-line tools, grouped exploration",
                 ),
                 (
                     "medium",
-                    "Balanced: collapsed thoughts and up to 4 lines of tool output",
+                    "A bit more text",
+                    "Collapsed thoughts and up to 4 lines of tool output",
                 ),
                 (
                     "high",
-                    "Full detail: expanded thoughts and up to 40 lines of tool output",
+                    "VERBOSE",
+                    "Expanded thoughts and up to 40 lines of tool output",
                 ),
             ];
             let cur_level = if m.verbosity.is_empty() {
@@ -4151,8 +4141,8 @@ fn build_overlay(
             };
             let items: Vec<PaletteItem> = levels
                 .iter()
-                .map(|(l, hint)| PaletteItem {
-                    name: l.to_string(),
+                .map(|(l, label, hint)| PaletteItem {
+                    name: label.to_string(),
                     badge: String::new(),
                     category: String::new(),
                     hint: hint.to_string(),
