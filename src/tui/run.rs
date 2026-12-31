@@ -12,7 +12,7 @@ use crate::tui::attach;
 use crate::tui::client::{self, Client};
 use crate::tui::keys::{self, Key};
 use crate::tui::mentions;
-use crate::tui::model::{Model, Overlay};
+use crate::tui::model::{verbosity_label, Model, Overlay};
 use crate::tui::selection;
 use crate::tui::theme;
 use crate::tui::view;
@@ -134,6 +134,8 @@ pub fn run(opt: Options) -> Result<(), String> {
     let mut last_draw = Instant::now();
     let mut last_telemetry = Instant::now();
     let mut last_clock = Instant::now();
+    let mut last_rows: Vec<String> = Vec::new();
+    let mut last_size: Option<(usize, usize)> = None;
     let mut quit = false;
 
     while !quit {
@@ -289,13 +291,32 @@ pub fn run(opt: Options) -> Result<(), String> {
             let animate = m.busy || m.overlay_changes_theme();
             let frame_due = last_draw.elapsed() >= FRAME_INTERVAL;
             if immediate_dirty || ((dirty || animate) && frame_due) {
-                let (frame, rows, meta) = view::render_frame_meta(&m);
-                m.row_item = rows;
-                m.header_rows = meta.header_rows;
-                m.view_rows = meta.view_rows;
-                m.total_rows = meta.total_rows;
-                m.box_top = meta.box_top;
-                m.box_rows = meta.box_rows;
+                let parts = view::render_frame_parts(&m);
+                m.row_item = parts.row_map;
+                m.header_rows = parts.meta.header_rows;
+                m.view_rows = parts.meta.view_rows;
+                m.total_rows = parts.meta.total_rows;
+                m.scroll = parts.meta.scroll;
+                m.box_top = parts.meta.box_top;
+                m.box_rows = parts.meta.box_rows;
+                // Only changed rows are emitted; unchanged card rows keep
+                // their background cells untouched during border animation.
+                let size = (m.width, m.height);
+                let full = last_size != Some(size) || last_rows.len() != parts.rows.len();
+                let mut frame = String::new();
+                if m.sync_updates {
+                    frame.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+                } else {
+                    frame.push_str("\x1b[?25l\x1b[H");
+                }
+                for (i, line) in parts.rows.iter().enumerate() {
+                    if full || last_rows.get(i) != Some(line) {
+                        frame.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+                    }
+                }
+                frame.push_str(&parts.tail);
+                last_rows = parts.rows;
+                last_size = Some(size);
                 let mut out = std::io::stdout();
                 let _ = out.write_all(frame.as_bytes());
                 let _ = out.flush();
@@ -707,8 +728,8 @@ fn output_line_count(s: &str) -> usize {
         .count()
 }
 
-/// Folds or unfolds the card drawn on terminal row y (1-based). Only long tool
-/// or proc output and multi-row reasoning thoughts are expandable.
+/// Folds or unfolds the card drawn on terminal row y (1-based). Tool and proc
+/// cards with folded output or a clipped call head, and long thoughts, expand.
 pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if y < 1 || y > m.row_item.len() {
         return None;
@@ -717,20 +738,22 @@ pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if idx < 0 || idx as usize >= m.items.len() {
         return None;
     }
-    let item = &mut m.items[idx as usize];
-    match item.kind.as_str() {
-        "tool" | "proc" => {
-            if output_line_count(&item.output) <= 8 {
-                return None;
-            }
-        }
-        "reasoning" => {
-            if view::wrapped_line_count(&item.content, 60) <= 1 {
-                return None;
-            }
-        }
-        _ => return None,
+    let verb = if m.verbosity.is_empty() {
+        "medium"
+    } else {
+        m.verbosity.as_str()
+    };
+    let width = m.width;
+    let item = &m.items[idx as usize];
+    let expandable = match item.kind.as_str() {
+        "tool" | "proc" => view::tool_expandable(item, width, verb),
+        "reasoning" => view::reasoning_expandable(item, width, verb),
+        _ => false,
+    };
+    if !expandable {
+        return None;
     }
+    let item = &mut m.items[idx as usize];
     item.expanded = !item.expanded;
     m.touch_item(idx as usize);
     Some(idx as usize)
@@ -762,11 +785,26 @@ fn open_verbosity(m: &mut Model) {
     m.overlay = Overlay::Verbosity { index };
 }
 
-fn set_verbosity(m: &mut Model, level: &str) {
-    if !matches!(level, "low" | "medium" | "high") {
-        m.notice = Some("Verbosity must be low, medium or high".into());
-        return;
+/// Accepts the stored levels and the visible labels from /verbosity text.
+fn parse_verbosity(level: &str) -> Option<&'static str> {
+    match level.trim().to_lowercase().as_str() {
+        "low" | "few text" | "few-text" => Some("low"),
+        "medium" | "abit-more text" | "abit more text" | "a bit more text" => Some("medium"),
+        "high" | "verbose" => Some("high"),
+        _ => None,
     }
+}
+
+fn set_verbosity(m: &mut Model, level: &str) {
+    let Some(level) = parse_verbosity(level) else {
+        m.notice = Some(format!(
+            "Verbosity must be {}, {} or {}",
+            verbosity_label("low"),
+            verbosity_label("medium"),
+            verbosity_label("high")
+        ));
+        return;
+    };
     m.verbosity = level.to_string();
     if !m.home_dir.is_empty() {
         let _ = std::fs::create_dir_all(&m.home_dir);
@@ -775,7 +813,7 @@ fn set_verbosity(m: &mut Model, level: &str) {
             format!("{}\n", level),
         );
     }
-    m.notice = Some(format!("Verbosity set to {}", level));
+    m.notice = Some(format!("Verbosity set to {}", verbosity_label(level)));
 }
 
 fn cycle_verbosity(m: &mut Model) {
@@ -1335,7 +1373,7 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             if rest.is_empty() {
                 open_verbosity(m);
             } else {
-                set_verbosity(m, &rest.to_lowercase());
+                set_verbosity(m, rest);
             }
         }
         "/attach" => {
@@ -2560,6 +2598,7 @@ mod tests {
         m.header_rows = meta.header_rows;
         m.view_rows = meta.view_rows;
         m.total_rows = meta.total_rows;
+        m.scroll = meta.scroll;
         m.box_top = meta.box_top;
         m.box_rows = meta.box_rows;
     }
@@ -2575,8 +2614,9 @@ mod tests {
         assert_eq!(m.overlay, Overlay::Verbosity { index: 1 });
         let frame = view::frame_text(&m);
         assert!(frame.contains("Verbosity"));
-        assert!(frame.contains("low"));
-        assert!(frame.contains("high"));
+        assert!(frame.contains("Few text"));
+        assert!(frame.contains("A bit more text"));
+        assert!(frame.contains("VERBOSE"));
         let down = Key::named("down");
         handle_overlay_key(&c, &mut m, &down, &mut false);
         assert_eq!(m.overlay, Overlay::Verbosity { index: 2 });
@@ -2927,6 +2967,59 @@ mod tests {
         m.row_item = rows;
         assert_eq!(expand_at(&mut m, click_row), Some(0));
         assert!(!m.items[0].expanded);
+    }
+
+    #[test]
+    fn every_folded_tool_card_expands_at_medium_verbosity() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 6"}"#.into(),
+            output: (1..=6)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        let before = view::strip_ansi(&view::frame_text(&m));
+        assert!(before.contains("… 2 more lines"), "{:?}", before);
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let after = view::strip_ansi(&view::frame_text(&m));
+        assert!(after.contains("6"), "expanded card reveals hidden lines");
+        assert!(!after.contains("more lines"));
+    }
+
+    #[test]
+    fn clipped_tool_head_expands_to_the_full_call() {
+        let mut m = Model::new(60, 24, "0.6.21", "");
+        let command = "echo this command is far too long to fit on one tool row in the card";
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: json::write_compact(&json::obj(vec![
+                ("command", json::s(command)),
+                ("description", json::s("long command")),
+            ])),
+            output: "ok".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let plain = view::strip_ansi(&view::frame_text(&m));
+        assert!(plain.contains("far too long to fit on"), "{:?}", plain);
+        assert!(plain.contains("one tool row in the card"), "{:?}", plain);
     }
 
     #[test]

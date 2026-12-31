@@ -8,7 +8,7 @@ use crate::tui::attach;
 use crate::tui::border;
 use crate::tui::markdown;
 use crate::tui::mentions;
-use crate::tui::model::{Item, Model, Overlay, TurnFooter};
+use crate::tui::model::{verbosity_label as verbosity_label_for, Item, Model, Overlay, TurnFooter};
 use crate::tui::theme::{self, Theme, BOLD, BOLD_OFF, RESET};
 
 const BOX_LEFT: usize = 2;
@@ -40,7 +40,7 @@ pub fn width_of(s: &str) -> usize {
     w
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
@@ -305,6 +305,7 @@ pub struct FrameMeta {
     pub total_rows: usize,
     pub box_top: usize,
     pub box_rows: usize,
+    pub scroll: usize,
 }
 
 /// Renders the frame and returns, for every terminal row, the transcript item
@@ -314,7 +315,32 @@ pub fn render_frame(m: &Model) -> (String, Vec<i64>) {
     (s, r)
 }
 
+/// Per-row frame output plus the modal shadow and cursor suffix. The event
+/// loop repaints only rows that differ from the previous frame so steady rows
+/// keep their background untouched while the composer border animates.
+pub struct FrameParts {
+    pub rows: Vec<String>,
+    pub tail: String,
+    pub row_map: Vec<i64>,
+    pub meta: FrameMeta,
+}
+
 pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
+    let parts = render_frame_parts(m);
+    let mut out = String::new();
+    if m.sync_updates {
+        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
+    } else {
+        out.push_str("\x1b[?25l\x1b[H");
+    }
+    for (i, line) in parts.rows.iter().enumerate() {
+        out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+    }
+    out.push_str(&parts.tail);
+    (out, parts.row_map, parts.meta)
+}
+
+pub fn render_frame_parts(m: &Model) -> FrameParts {
     let h = m.height.max(10);
     let w = m.width.max(24);
     let th = &m.theme;
@@ -364,7 +390,18 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         sync_transcript_cache(&mut cache, m, w, th);
         let total = cache.total_rows();
         let max_start = total.saturating_sub(trans_rows);
-        let start = max_start.saturating_sub(m.scroll).min(max_start);
+        // A wheel scroll pins the top row of the view until it reaches the
+        // bottom again, so streaming text below never drags the reader away.
+        let pinned = m.scroll > 0 && m.total_rows > 0 && m.view_rows > 0;
+        let start = if pinned {
+            m.total_rows
+                .saturating_sub(m.view_rows)
+                .saturating_sub(m.scroll)
+                .min(max_start)
+        } else {
+            max_start.saturating_sub(m.scroll).min(max_start)
+        };
+        meta.scroll = max_start.saturating_sub(start);
         view_start = start;
         view_total = total;
         view_max_start = max_start;
@@ -459,12 +496,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         frame = next;
     }
 
-    let mut out = String::new();
-    if m.sync_updates {
-        out.push_str("\x1b[?2026h\x1b[?25l\x1b[H");
-    } else {
-        out.push_str("\x1b[?25l\x1b[H");
-    }
+    let mut rows: Vec<String> = Vec::with_capacity(h);
     let scrollbar = if !overlay_active && !blank && view_total > trans_rows {
         Some(scroll_thumb(view_start, trans_rows, view_total))
     } else {
@@ -482,13 +514,13 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
                     format!("{}{}{}", th.muted, "│", RESET)
                 };
                 let body = write_line(&frame[i], w - 1, &th.page);
-                out.push_str(&format!("\x1b[{};1H{}{}{}", i + 1, body, th.page, bar));
+                rows.push(format!("{}{}{}", body, th.page, bar));
                 continue;
             }
         }
-        let line = write_line(&frame[i], w, &th.page);
-        out.push_str(&format!("\x1b[{};1H{}", i + 1, line));
+        rows.push(write_line(&frame[i], w, &th.page));
     }
+    let mut tail = String::new();
     if let Some((top, oleft, box_w, box_h)) = shadow {
         // Drop shadow on the right and bottom edges of the modal gives the
         // window depth over the dimmed backdrop without a full screen box.
@@ -499,7 +531,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
             }
             if oleft + box_w + 1 <= w {
                 let sw = 2usize.min(w.saturating_sub(oleft + box_w));
-                out.push_str(&format!(
+                tail.push_str(&format!(
                     "\x1b[{};{}H{}{}{}",
                     row,
                     oleft + box_w + 1,
@@ -512,7 +544,7 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let bot_row = top + box_h + 1;
         if bot_row >= 1 && bot_row <= h && oleft + 3 <= w {
             let sw = box_w.min(w.saturating_sub(oleft + 2));
-            out.push_str(&format!(
+            tail.push_str(&format!(
                 "\x1b[{};{}H{}{}{}",
                 bot_row,
                 oleft + 3,
@@ -526,14 +558,14 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
         let y = (box_top + 2 + cursor_row).clamp(1, h);
         let x = (left + 3 + cursor_col).clamp(1, w);
         if m.sync_updates {
-            out.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
+            tail.push_str(&format!("\x1b[{};{}H\x1b[?25h\x1b[?2026l", y, x));
         } else {
-            out.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
+            tail.push_str(&format!("\x1b[{};{}H\x1b[?25h", y, x));
         }
     } else if m.sync_updates {
-        out.push_str("\x1b[?25l\x1b[?2026l");
+        tail.push_str("\x1b[?25l\x1b[?2026l");
     } else {
-        out.push_str("\x1b[?25l");
+        tail.push_str("\x1b[?25l");
     }
     let mut row_map = vec![-1i64; h];
     if !blank {
@@ -544,7 +576,12 @@ pub fn render_frame_meta(m: &Model) -> (String, Vec<i64>, FrameMeta) {
             }
         }
     }
-    (out, row_map, meta)
+    FrameParts {
+        rows,
+        tail,
+        row_map,
+        meta,
+    }
 }
 
 pub fn scroll_thumb(start: usize, view: usize, total: usize) -> (usize, usize) {
@@ -737,14 +774,6 @@ fn hero_block(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     out
 }
 
-fn verbosity_pill(m: &Model, th: &Theme) -> String {
-    match m.verbosity.as_str() {
-        "low" => format!("{}{}{}\x1b[2m", th.muted, "verbose", RESET),
-        "high" => format!("{}{}{}", BOLD, th.red, "verbose"),
-        _ => format!("{}{}", th.text, "verbose"),
-    }
-}
-
 fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
     let title = clip_plain(&m.title(), (w / 2).max(12));
     let mut left = format!("  {}◆{} {}{}{}", th.edge, RESET, th.subtle, title, RESET);
@@ -792,11 +821,7 @@ fn header_bar(m: &Model, w: usize, th: &Theme) -> Vec<String> {
 }
 
 fn verbosity_pill_plain(m: &Model) -> &'static str {
-    match m.verbosity.as_str() {
-        "low" => "quiet",
-        "high" => "verbose",
-        _ => "medium",
-    }
+    verbosity_label_for(&m.verbosity)
 }
 
 fn context_pill(m: &Model, th: &Theme) -> String {
@@ -2366,6 +2391,75 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
     )]
 }
 
+/// How many output lines a folded tool card shows. Low verbosity hides a
+/// successful run's output until the card is expanded; medium previews four.
+pub fn tool_output_limit(verb: &str, failed: bool, skipped: bool) -> usize {
+    if verb == "low" && !failed && !skipped {
+        0
+    } else if verb == "high" {
+        40
+    } else {
+        4
+    }
+}
+
+/// True when a tool card has output or a clipped call summary a click could
+/// reveal, matching what render_tool folds at this width and verbosity.
+pub fn tool_expandable(it: &Item, w: usize, verb: &str) -> bool {
+    let output = &it.output;
+    let failed = it.exit.map(|c| c != 0).unwrap_or(false);
+    let skipped = output.starts_with("not run:");
+    if !output.is_empty() && lines_of(output).len() > tool_output_limit(verb, failed, skipped) {
+        return true;
+    }
+    let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let (state_len, state_text) = if it.running {
+        (9, "running")
+    } else if failed {
+        (8, "failed")
+    } else if skipped {
+        (9, "not run")
+    } else {
+        (6, "done")
+    };
+    let rw = if verb == "low" && state_text == "done" {
+        0
+    } else {
+        state_len
+    };
+    let budget = content_w.saturating_sub(2 + rw + 1);
+    let label_len = sanitize_text(&label).chars().count();
+    let summary_len = sanitize_text(&summary).chars().count();
+    let detail_len = sanitize_text(&detail).chars().count();
+    let raw = label_len
+        .saturating_add(if summary_len > 0 { summary_len + 1 } else { 0 })
+        .saturating_add(if detail_len > 0 { detail_len + 1 } else { 0 });
+    raw > budget || label_len > (content_w / 3).max(6).min(budget)
+}
+
+/// True when a reasoning row is folded: newline or a preview too long for the
+/// one-line summary the card draws at this width.
+pub fn reasoning_expandable(it: &Item, w: usize, verb: &str) -> bool {
+    if it.content.trim().is_empty() {
+        return false;
+    }
+    if it.content.contains('\n') {
+        return true;
+    }
+    let cap = if verb == "low" {
+        w.saturating_sub(19).max(12)
+    } else {
+        w.saturating_sub(10).max(8).saturating_sub(23).max(10)
+    };
+    wrapped_line_count(&it.content, w.saturating_sub(14).max(8).min(60)) > 1
+        || it.content.chars().count() > cap
+}
+
 fn render_tool(
     it: &Item,
     w: usize,
@@ -2433,14 +2527,27 @@ fn render_tool(
     let gap = avail.saturating_sub(lw + rw);
     head.push_str(&" ".repeat(gap));
     head.push_str(&right);
+    let head_clipped =
+        label_clip != label_raw || summary_clip != summary_raw || detail_clip != detail_raw;
     let mut out = vec![head];
+    if it.expanded && head_clipped {
+        let full = [
+            label_raw.as_str(),
+            summary_raw.as_str(),
+            detail_raw.as_str(),
+        ]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+        for l in wrap_text(&full, text_w) {
+            out.push(format!("{}  │ {}{}{}", th.muted, RESET, th.subtle, l));
+        }
+    }
     if !output.is_empty() && (verb != "low" || it.expanded || failed || skipped) {
         let body = lines_of(output);
-        let limit = match verb {
-            "high" => 40,
-            "low" => 4,
-            _ => 4,
-        };
+        let limit = tool_output_limit(verb, failed, skipped).max(1);
         let mut show = body.len();
         if !it.expanded && show > limit {
             show = limit;
@@ -2789,7 +2896,10 @@ pub fn slash_commands() -> Vec<(&'static str, &'static str)> {
         ("/tools", "Pick toolset preset or toggle individual tools"),
         ("/undo", "Undo file writes from the last turn"),
         ("/update", "Check and install the latest release"),
-        ("/verbosity", "Set transcript verbosity (low, medium, high)"),
+        (
+            "/verbosity",
+            "Set transcript verbosity (Few text, A bit more text, VERBOSE)",
+        ),
     ]
 }
 
@@ -2995,11 +3105,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "full".to_string());
     let theme_name = m.theme.name.clone();
-    let verbosity = if m.verbosity.is_empty() {
-        "medium".to_string()
-    } else {
-        m.verbosity.clone()
-    };
+    let verbosity = verbosity_pill_plain(m).to_string();
     let item = |slash: &str, cat: &str, name: &str, badge: String, hint: &str| PaletteCommand {
         slash: slash.to_string(),
         name: name.to_string(),
@@ -3188,7 +3294,7 @@ pub fn palette_commands(m: &Model) -> Vec<PaletteCommand> {
             "Appearance & system",
             "Verbosity",
             format!("ctrl+l · {}", verbosity),
-            "Control transcript detail: low, medium or high",
+            "Control transcript detail: Few text, A bit more text or VERBOSE",
         ),
         item(
             "/theme-export",
@@ -4036,18 +4142,21 @@ fn build_overlay(
             Some((b, t, l, false))
         }
         Overlay::Verbosity { index } => {
-            let levels: [(&str, &str); 3] = [
+            let levels: [(&str, &str, &str); 3] = [
                 (
                     "low",
-                    "Quiet: compact thoughts, one-line tools, grouped exploration",
+                    "Few text",
+                    "Compact thoughts, one-line tools, grouped exploration",
                 ),
                 (
                     "medium",
-                    "Balanced: collapsed thoughts and up to 4 lines of tool output",
+                    "A bit more text",
+                    "Collapsed thoughts and up to 4 lines of tool output",
                 ),
                 (
                     "high",
-                    "Full detail: expanded thoughts and up to 40 lines of tool output",
+                    "VERBOSE",
+                    "Expanded thoughts and up to 40 lines of tool output",
                 ),
             ];
             let cur_level = if m.verbosity.is_empty() {
@@ -4057,8 +4166,8 @@ fn build_overlay(
             };
             let items: Vec<PaletteItem> = levels
                 .iter()
-                .map(|(l, hint)| PaletteItem {
-                    name: l.to_string(),
+                .map(|(l, label, hint)| PaletteItem {
+                    name: label.to_string(),
                     badge: String::new(),
                     category: String::new(),
                     hint: hint.to_string(),
@@ -4428,6 +4537,37 @@ mod tests {
     }
 
     #[test]
+    fn border_animation_repaints_only_composer_rows() {
+        let mut m = Model::new(100, 30, "0.6.0", "");
+        m.busy = true;
+        m.session_id = "s1".into();
+        m.items.push(crate::tui::model::Item {
+            kind: "user".into(),
+            role: "user".into(),
+            content: "ship it".into(),
+            ..Default::default()
+        });
+        m.items.push(crate::tui::model::Item {
+            kind: "assistant".into(),
+            role: "assistant".into(),
+            content: "on it".into(),
+            ..Default::default()
+        });
+        m.tick = 0;
+        let first = render_frame_parts(&m);
+        m.tick = 1;
+        let second = render_frame_parts(&m);
+        let top = first.meta.box_top - 1;
+        let bottom = top + first.meta.box_rows;
+        for i in 0..first.rows.len() {
+            if i < top || i >= bottom {
+                assert_eq!(first.rows[i], second.rows[i], "row {} changed", i + 1);
+            }
+        }
+        assert!(first.rows[top..bottom] != second.rows[top..bottom]);
+    }
+
+    #[test]
     fn every_row_paints_the_page_background() {
         let page = "\x1b[48;2;18;16;18m";
         let line = write_line("   \x1b[38;2;1;2;3mhi\x1b[0m", 12, page);
@@ -4733,6 +4873,59 @@ mod tests {
             !frame.contains(";80H"),
             "scrollbar must be rendered in one pass without second-pass cursor jumps"
         );
+    }
+
+    #[test]
+    fn streaming_content_keeps_a_scrolled_up_view_anchored() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.session_id = "s1".into();
+        for i in 0..40 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let (_, _, meta1) = render_frame_meta(&m);
+        m.total_rows = meta1.total_rows;
+        m.view_rows = meta1.view_rows;
+        m.scroll = 10;
+        let (_, _, meta2) = render_frame_meta(&m);
+        assert_eq!(meta2.scroll, 10);
+        let max2 = meta2.total_rows.saturating_sub(meta2.view_rows);
+        let top_before = m.transcript_plain_lines()[max2 - 10].clone();
+        m.total_rows = meta2.total_rows;
+        m.view_rows = meta2.view_rows;
+        m.scroll = meta2.scroll;
+        for i in 40..60 {
+            m.items.push(Item {
+                kind: "status".into(),
+                role: "system".into(),
+                content: format!("line {}", i),
+                ..Default::default()
+            });
+        }
+        let (_, _, meta3) = render_frame_meta(&m);
+        assert!(
+            meta3.scroll > meta2.scroll,
+            "scroll distance grows as content appends"
+        );
+        let max3 = meta3.total_rows.saturating_sub(meta3.view_rows);
+        let top_after = m.transcript_plain_lines()[max3 - meta3.scroll].clone();
+        assert_eq!(top_after, top_before, "the same row stays at the top");
+        // Reaching the bottom re-attaches the view so streaming follows again.
+        m.total_rows = meta3.total_rows;
+        m.view_rows = meta3.view_rows;
+        m.scroll = 0;
+        m.items.push(Item {
+            kind: "status".into(),
+            role: "system".into(),
+            content: "tail".into(),
+            ..Default::default()
+        });
+        let (_, _, meta4) = render_frame_meta(&m);
+        assert_eq!(meta4.scroll, 0, "bottom stays stuck to the newest row");
     }
 
     #[test]
