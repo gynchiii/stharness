@@ -708,8 +708,8 @@ fn output_line_count(s: &str) -> usize {
         .count()
 }
 
-/// Folds or unfolds the card drawn on terminal row y (1-based). Only long tool
-/// or proc output and multi-row reasoning thoughts are expandable.
+/// Folds or unfolds the card drawn on terminal row y (1-based). Tool and proc
+/// cards with folded output or a clipped call head, and long thoughts, expand.
 pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if y < 1 || y > m.row_item.len() {
         return None;
@@ -718,20 +718,22 @@ pub fn expand_at(m: &mut Model, y: usize) -> Option<usize> {
     if idx < 0 || idx as usize >= m.items.len() {
         return None;
     }
-    let item = &mut m.items[idx as usize];
-    match item.kind.as_str() {
-        "tool" | "proc" => {
-            if output_line_count(&item.output) <= 8 {
-                return None;
-            }
-        }
-        "reasoning" => {
-            if view::wrapped_line_count(&item.content, 60) <= 1 {
-                return None;
-            }
-        }
-        _ => return None,
+    let verb = if m.verbosity.is_empty() {
+        "medium"
+    } else {
+        m.verbosity.as_str()
+    };
+    let width = m.width;
+    let item = &m.items[idx as usize];
+    let expandable = match item.kind.as_str() {
+        "tool" | "proc" => view::tool_expandable(item, width, verb),
+        "reasoning" => view::reasoning_expandable(item, width, verb),
+        _ => false,
+    };
+    if !expandable {
+        return None;
     }
+    let item = &mut m.items[idx as usize];
     item.expanded = !item.expanded;
     m.touch_item(idx as usize);
     Some(idx as usize)
@@ -2929,6 +2931,59 @@ mod tests {
         m.row_item = rows;
         assert_eq!(expand_at(&mut m, click_row), Some(0));
         assert!(!m.items[0].expanded);
+    }
+
+    #[test]
+    fn every_folded_tool_card_expands_at_medium_verbosity() {
+        let mut m = Model::new(80, 24, "0.6.21", "");
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: r#"{"command":"seq 1 6"}"#.into(),
+            output: (1..=6)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        let before = view::strip_ansi(&view::frame_text(&m));
+        assert!(before.contains("… 2 more lines"), "{:?}", before);
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let after = view::strip_ansi(&view::frame_text(&m));
+        assert!(after.contains("6"), "expanded card reveals hidden lines");
+        assert!(!after.contains("more lines"));
+    }
+
+    #[test]
+    fn clipped_tool_head_expands_to_the_full_call() {
+        let mut m = Model::new(60, 24, "0.6.21", "");
+        let command = "echo this command is far too long to fit on one tool row in the card";
+        m.items.push(crate::tui::model::Item {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_name: "bash".into(),
+            args: json::write_compact(&json::obj(vec![
+                ("command", json::s(command)),
+                ("description", json::s("long command")),
+            ])),
+            output: "ok".into(),
+            exit: Some(0),
+            ..Default::default()
+        });
+        let (_, rows) = view::render_frame(&m);
+        m.row_item = rows;
+        let row = m.row_item.iter().position(|o| *o == 0).unwrap() + 1;
+        assert_eq!(expand_at(&mut m, row), Some(0));
+        assert!(m.items[0].expanded);
+        let plain = view::strip_ansi(&view::frame_text(&m));
+        assert!(plain.contains("far too long to fit on"), "{:?}", plain);
+        assert!(plain.contains("one tool row in the card"), "{:?}", plain);
     }
 
     #[test]

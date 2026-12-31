@@ -40,7 +40,7 @@ pub fn width_of(s: &str) -> usize {
     w
 }
 
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
@@ -2378,6 +2378,75 @@ fn render_reasoning(it: &Item, w: usize, _inner: usize, verb: &str, th: &Theme) 
     )]
 }
 
+/// How many output lines a folded tool card shows. Low verbosity hides a
+/// successful run's output until the card is expanded; medium previews four.
+pub fn tool_output_limit(verb: &str, failed: bool, skipped: bool) -> usize {
+    if verb == "low" && !failed && !skipped {
+        0
+    } else if verb == "high" {
+        40
+    } else {
+        4
+    }
+}
+
+/// True when a tool card has output or a clipped call summary a click could
+/// reveal, matching what render_tool folds at this width and verbosity.
+pub fn tool_expandable(it: &Item, w: usize, verb: &str) -> bool {
+    let output = &it.output;
+    let failed = it.exit.map(|c| c != 0).unwrap_or(false);
+    let skipped = output.starts_with("not run:");
+    if !output.is_empty() && lines_of(output).len() > tool_output_limit(verb, failed, skipped) {
+        return true;
+    }
+    let (label, summary, detail) = format_tool_call(&it.tool_name, &it.args);
+    let content_w = if verb == "low" {
+        w.saturating_sub(7).max(8)
+    } else {
+        w.saturating_sub(10).max(8)
+    };
+    let (state_len, state_text) = if it.running {
+        (9, "running")
+    } else if failed {
+        (8, "failed")
+    } else if skipped {
+        (9, "not run")
+    } else {
+        (6, "done")
+    };
+    let rw = if verb == "low" && state_text == "done" {
+        0
+    } else {
+        state_len
+    };
+    let budget = content_w.saturating_sub(2 + rw + 1);
+    let label_len = sanitize_text(&label).chars().count();
+    let summary_len = sanitize_text(&summary).chars().count();
+    let detail_len = sanitize_text(&detail).chars().count();
+    let raw = label_len
+        .saturating_add(if summary_len > 0 { summary_len + 1 } else { 0 })
+        .saturating_add(if detail_len > 0 { detail_len + 1 } else { 0 });
+    raw > budget || label_len > (content_w / 3).max(6).min(budget)
+}
+
+/// True when a reasoning row is folded: newline or a preview too long for the
+/// one-line summary the card draws at this width.
+pub fn reasoning_expandable(it: &Item, w: usize, verb: &str) -> bool {
+    if it.content.trim().is_empty() {
+        return false;
+    }
+    if it.content.contains('\n') {
+        return true;
+    }
+    let cap = if verb == "low" {
+        w.saturating_sub(19).max(12)
+    } else {
+        w.saturating_sub(10).max(8).saturating_sub(23).max(10)
+    };
+    wrapped_line_count(&it.content, w.saturating_sub(14).max(8).min(60)) > 1
+        || it.content.chars().count() > cap
+}
+
 fn render_tool(
     it: &Item,
     w: usize,
@@ -2445,14 +2514,27 @@ fn render_tool(
     let gap = avail.saturating_sub(lw + rw);
     head.push_str(&" ".repeat(gap));
     head.push_str(&right);
+    let head_clipped =
+        label_clip != label_raw || summary_clip != summary_raw || detail_clip != detail_raw;
     let mut out = vec![head];
+    if it.expanded && head_clipped {
+        let full = [
+            label_raw.as_str(),
+            summary_raw.as_str(),
+            detail_raw.as_str(),
+        ]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+        for l in wrap_text(&full, text_w) {
+            out.push(format!("{}  │ {}{}{}", th.muted, RESET, th.subtle, l));
+        }
+    }
     if !output.is_empty() && (verb != "low" || it.expanded || failed || skipped) {
         let body = lines_of(output);
-        let limit = match verb {
-            "high" => 40,
-            "low" => 4,
-            _ => 4,
-        };
+        let limit = tool_output_limit(verb, failed, skipped).max(1);
         let mut show = body.len();
         if !it.expanded && show > limit {
             show = limit;
