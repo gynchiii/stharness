@@ -174,6 +174,16 @@ impl Server {
                 );
                 Ok(())
             }
+            ("POST", ["api", "shutdown"]) => {
+                out.json(200, "{\"stopping\":true}");
+                let exit = self.exit.clone();
+                // Let the reply reach the caller before the daemon loop exits.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    exit.store(true, Ordering::Relaxed);
+                });
+                Ok(())
+            }
             ("GET", ["api", "sessions"]) => {
                 let project = req.query_param("project").unwrap_or_default();
                 let list = self.engine.list(&project);

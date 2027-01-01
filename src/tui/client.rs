@@ -117,6 +117,12 @@ impl Client {
         self.request("POST", &format!("/api/sessions/{}/stop", id), None)
     }
 
+    /// Ask the daemon process to exit cleanly so the next start runs the
+    /// binary that is on disk now.
+    pub fn shutdown(&self) -> std::result::Result<Value, String> {
+        self.request("POST", "/api/shutdown", None)
+    }
+
     pub fn compact(&self, id: &str) -> std::result::Result<Value, String> {
         self.request("POST", &format!("/api/sessions/{}/compact", id), None)
     }
@@ -425,6 +431,33 @@ mod tests {
             buf.push(byte[0]);
         }
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn shutdown_posts_to_the_shutdown_route_with_the_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let head = read_request(&mut stream);
+            seen2.lock().unwrap().push_str(&head);
+            let body = "{\"stopping\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+        let client = Client::new(&format!("http://{}", addr), "tok");
+        let got = client.shutdown().unwrap();
+        assert_eq!(got.opt_bool("stopping"), Some(true));
+        let head = seen.lock().unwrap().clone();
+        assert!(head.starts_with("POST /api/shutdown "), "{}", head);
+        assert!(head.contains("Authorization: Bearer tok"), "{}", head);
     }
 
     #[test]
