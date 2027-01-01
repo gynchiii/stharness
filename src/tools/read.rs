@@ -1,11 +1,13 @@
 //! read: numbered lines from a text file in the project, with offset and limit,
-//! binary detection and a note at what it left.
+//! binary detection and a note at what it left. A line longer than the clip is
+//! cut on a char boundary so multibyte text never panics the turn.
 
 use crate::json::Value;
 use crate::tools::truncate::{looks_binary, truncate};
 use crate::tools::{Result_, Runner};
 
 const MAX_READABLE_FILE: u64 = 64 << 20;
+const MAX_LINE_BYTES: usize = 2000;
 
 impl Runner {
     pub fn read_file(&self, args: &Value) -> std::result::Result<Result_, String> {
@@ -61,12 +63,7 @@ impl Runner {
         let mut shown = 0usize;
         let mut i = offset - 1;
         while i < lines.len() && shown < limit {
-            let line = 2000.min(lines[i].len());
-            let text = if lines[i].len() > line {
-                format!("{}...", &lines[i][..line])
-            } else {
-                lines[i].to_string()
-            };
+            let text = clip_line(lines[i], MAX_LINE_BYTES);
             out.push_str(&format!("{:>6}\t{}\n", i + 1, text));
             shown += 1;
             i += 1;
@@ -97,4 +94,51 @@ fn split_lines(text: &str) -> Vec<&str> {
         lines.pop();
     }
     lines
+}
+
+/// Keep at most max bytes of one line, backing up to a char boundary, and
+/// mark the cut so the model knows the line continues.
+fn clip_line(line: &str, max: usize) -> String {
+    if line.len() <= max {
+        return line.to_string();
+    }
+    let mut at = max;
+    while at > 0 && !line.is_char_boundary(at) {
+        at -= 1;
+    }
+    format!("{}...", &line[..at])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::{obj, s};
+
+    #[test]
+    fn long_line_with_multibyte_text_is_clipped_on_a_char_boundary() {
+        let root = std::env::temp_dir().join(format!("st-readclip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Each run has three bytes, so byte 2000 lands inside one of them.
+        let long: String = "\u{e1}\u{bb}\u{8b}".repeat(1000);
+        std::fs::write(root.join("long.txt"), format!("{}\nshort\n", long)).unwrap();
+        let cfg = crate::config::defaults();
+        let runner = Runner::new(root.to_str().unwrap(), &cfg);
+        let res = runner
+            .read_file(&obj(vec![("path", s("long.txt"))]))
+            .unwrap();
+        assert!(res.output.contains("1\t"), "{}", res.output);
+        assert!(res.output.contains("..."), "{}", res.output);
+        assert!(res.output.contains("2\tshort"), "{}", res.output);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clip_line_keeps_short_lines_and_cuts_long_ascii() {
+        assert_eq!(clip_line("hello", 10), "hello");
+        assert_eq!(
+            clip_line(&"a".repeat(20), 10),
+            format!("{}...", "a".repeat(10))
+        );
+    }
 }

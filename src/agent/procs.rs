@@ -1,5 +1,7 @@
-//! Background shell processes started by a session's bash tool. Each process
-//! keeps a capped tail of its output and publishes its state to the TUI.
+//! Shell processes started by a session's bash tool. A background call and a
+//! foreground call that outlives its wait share this machinery: each process
+//! keeps a capped tail of its output, publishes its state to the TUI and calls
+//! `on_end` once when the child exits.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::json::{self, obj, s, Value};
 
 const TAIL_LINES: usize = 20;
-const BUFFER_LIMIT: usize = 64 << 10;
 
 #[derive(Clone)]
 pub struct Proc {
@@ -19,9 +20,14 @@ pub struct Proc {
     pub started_at: i64,
     pub status: Arc<Mutex<String>>,
     pub exit: Arc<Mutex<Option<i64>>>,
-    pub output: Arc<Mutex<String>>,
     pub tail: Arc<Mutex<Vec<String>>>,
     pub done: Arc<AtomicBool>,
+    /// Set when the session itself stopped the process: its end should not
+    /// start a new turn.
+    pub silent: Arc<AtomicBool>,
+    /// The end notice is delivered once, by whoever sees the process finish
+    /// first.
+    pub notified: Arc<AtomicBool>,
 }
 
 impl Proc {
@@ -35,6 +41,12 @@ impl Proc {
         }
         let _ = self.status.lock().map(|mut s| *s = "stopped".into());
         kill_group(self.pid);
+    }
+
+    /// Stop without telling the conversation, for a session being stopped.
+    pub fn stop_silent(&self) {
+        self.silent.store(true, Ordering::Relaxed);
+        self.stop();
     }
 
     pub fn json(&self) -> Value {
@@ -59,13 +71,37 @@ impl Proc {
     }
 }
 
-/// Spawn one command in the background, reading both pipes into its tail.
+/// A running command plus the full output collected for a call still waiting
+/// on it. Once the call moves the command to the background, `collect` is
+/// turned off so a noisy process does not keep growing the buffer.
+pub struct Watched {
+    pub proc: Proc,
+    pub bytes: Arc<Mutex<Vec<u8>>>,
+    pub collect: Arc<AtomicBool>,
+}
+
+/// Spawn one command in the background, keeping its tail for the browser.
 pub fn spawn(
     command: &str,
     shell: &str,
     root: &str,
     on_end: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Proc, String> {
+    let w = watch(command, shell, root, on_end)?;
+    w.collect.store(false, Ordering::Relaxed);
+    Ok(w.proc)
+}
+
+/// Spawn one command under supervision and collect everything it prints into
+/// `bytes` until the caller stops collecting. Output is read through one pipe
+/// (where the platform has one) so stdout and stderr keep the order the
+/// command wrote them in.
+pub fn watch(
+    command: &str,
+    shell: &str,
+    root: &str,
+    on_end: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Watched, String> {
     if command.trim().is_empty() {
         return Err("bash needs a command".into());
     }
@@ -75,15 +111,20 @@ pub fn spawn(
         .env("TERM", "dumb")
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let merged = merged_pipe(&mut cmd);
+    if merged.is_none() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("start {}: {}", shell, e))?;
+    // The Command still owns the write end of the pipe; dropping it here makes
+    // the reader see end of file when the child exits.
+    drop(cmd);
     let pid = child.id();
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,15 +137,23 @@ pub fn spawn(
         started_at,
         status: Arc::new(Mutex::new("running".into())),
         exit: Arc::new(Mutex::new(None)),
-        output: Arc::new(Mutex::new(String::new())),
         tail: Arc::new(Mutex::new(Vec::new())),
         done: Arc::new(AtomicBool::new(false)),
+        silent: Arc::new(AtomicBool::new(false)),
+        notified: Arc::new(AtomicBool::new(false)),
     };
-    if let Some(out) = child.stdout.take() {
-        spawn_reader(out, proc.clone());
-    }
-    if let Some(err) = child.stderr.take() {
-        spawn_reader(err, proc.clone());
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let collect = Arc::new(AtomicBool::new(true));
+    match merged {
+        Some(reader) => spawn_reader(reader, proc.clone(), bytes.clone(), collect.clone()),
+        None => {
+            if let Some(out) = child.stdout.take() {
+                spawn_reader(out, proc.clone(), bytes.clone(), collect.clone());
+            }
+            if let Some(err) = child.stderr.take() {
+                spawn_reader(err, proc.clone(), bytes.clone(), collect.clone());
+            }
+        }
     }
     let p2 = proc.clone();
     std::thread::spawn(move || {
@@ -121,10 +170,41 @@ pub fn spawn(
         p2.done.store(true, Ordering::Relaxed);
         on_end();
     });
-    Ok(proc)
+    Ok(Watched {
+        proc,
+        bytes,
+        collect,
+    })
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(mut reader: R, proc: Proc) {
+/// Point stdout and stderr of `cmd` at one pipe and return its read end. The
+/// fallback is None, where the caller reads the two pipes separately.
+#[cfg(unix)]
+fn merged_pipe(cmd: &mut Command) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    let writer2 = writer.try_clone().ok()?;
+    cmd.stdout(Stdio::from(writer));
+    cmd.stderr(Stdio::from(writer2));
+    Some(reader)
+}
+
+#[cfg(not(unix))]
+fn merged_pipe(_cmd: &mut Command) -> Option<std::fs::File> {
+    None
+}
+
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    proc: Proc,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    collect: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut pending = String::new();
@@ -133,33 +213,32 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(mut reader: R, proc: Proc) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            let text = String::from_utf8_lossy(&buf[..n]).to_string();
-            {
-                let mut out = proc.output.lock().unwrap_or_else(|e| e.into_inner());
-                out.push_str(&text);
-                if out.len() > BUFFER_LIMIT {
-                    let cut = out.len() - BUFFER_LIMIT;
-                    let mut at = cut;
-                    while at < out.len() && !out.is_char_boundary(at) {
-                        at += 1;
-                    }
-                    let drained: String = out.drain(..at).collect();
-                    let _ = drained;
-                }
+            if collect.load(Ordering::Relaxed) {
+                bytes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&buf[..n]);
             }
-            pending.push_str(&text);
+            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
             while let Some(pos) = pending.find('\n') {
                 let line: String = pending.drain(..=pos).collect();
-                let line = line.trim_end_matches(['\r', '\n']).to_string();
-                let mut tail = proc.tail.lock().unwrap_or_else(|e| e.into_inner());
-                tail.push(line);
-                if tail.len() > TAIL_LINES {
-                    let drop = tail.len() - TAIL_LINES;
-                    tail.drain(..drop);
-                }
+                push_tail(&proc, line);
             }
         }
+        if !pending.is_empty() {
+            push_tail(&proc, pending);
+        }
     });
+}
+
+fn push_tail(proc: &Proc, line: String) {
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    let mut tail = proc.tail.lock().unwrap_or_else(|e| e.into_inner());
+    tail.push(line);
+    if tail.len() > TAIL_LINES {
+        let drop = tail.len() - TAIL_LINES;
+        tail.drain(..drop);
+    }
 }
 
 fn build_command(shell: &str, command: &str) -> Command {
@@ -274,5 +353,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!p.running());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watched_command_keeps_stdout_and_stderr_in_the_order_written() {
+        let w = watch(
+            "printf 'one\\n'; printf 'two\\n' >&2; printf 'three\\n'",
+            "/bin/sh",
+            ".",
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while w.proc.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The reader thread may still be draining the pipe; wait for the lines.
+        let mut tail = Vec::new();
+        while Instant::now() < deadline {
+            tail = w.proc.tail.lock().unwrap().clone();
+            if tail.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(tail, vec!["one", "two", "three"]);
+        let text = String::from_utf8_lossy(&w.bytes.lock().unwrap()).to_string();
+        assert_eq!(text, "one\ntwo\nthree\n");
     }
 }
