@@ -64,6 +64,11 @@ pub enum Overlay {
         steer: String,
         index: usize,
     },
+    Update {
+        current: String,
+        latest: String,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +215,13 @@ pub struct Model {
     pub attach_seq: usize,
     pub turn_live: bool,
     pub phase_at: Option<std::time::Instant>,
+    /// An update check or download is running on a background thread.
+    pub update_installing: bool,
+    /// Version installed on disk by /update and not yet running in this window.
+    pub update_installed: Option<String>,
+    /// Set by the update dialog: quit and stop the daemon so the next start
+    /// loads the new binary.
+    pub restart_daemon: bool,
 }
 
 impl Model {
@@ -356,6 +368,9 @@ impl Model {
             attach_seq: 0,
             turn_live: false,
             phase_at: None,
+            update_installing: false,
+            update_installed: None,
+            restart_daemon: false,
         }
     }
 

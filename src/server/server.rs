@@ -40,6 +40,9 @@ pub struct Server {
     pub probe: Arc<Mutex<Option<Probe>>>,
     probing: Arc<AtomicBool>,
     pub started: Instant,
+    /// Set by POST /api/shutdown: the daemon process exits cleanly so the next
+    /// start runs whatever binary is on disk.
+    pub exit: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -56,6 +59,7 @@ impl Server {
         token: &str,
         listen: &str,
         version: &str,
+        exit: Arc<AtomicBool>,
     ) -> Arc<Server> {
         Arc::new(Server {
             cfg,
@@ -72,6 +76,7 @@ impl Server {
             probe: Arc::new(Mutex::new(None)),
             probing: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
+            exit,
         })
     }
 
