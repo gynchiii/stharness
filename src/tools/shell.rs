@@ -254,6 +254,7 @@ mod tests {
     use super::*;
     use crate::json::obj;
 
+    #[cfg(unix)]
     #[test]
     fn bash_keeps_stdout_and_stderr_in_written_order() {
         let root = std::env::temp_dir().join(format!("st-shellorder-{}", std::process::id()));
@@ -276,6 +277,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_cancel_keeps_what_was_printed_and_says_stopped() {
         let root = std::env::temp_dir().join(format!("st-shellstop-{}", std::process::id()));

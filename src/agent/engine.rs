@@ -4957,6 +4957,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_running_past_background_after_moves_to_the_background_and_its_end_is_delivered() {
         let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
