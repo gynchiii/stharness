@@ -219,6 +219,7 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
     );
     mcp_manager.configure(&store.mcp());
     engine.set_mcp(mcp_manager.clone());
+    let exit = Arc::new(AtomicBool::new(false));
     let srv = Server::new(
         store.clone(),
         sessions.clone(),
@@ -231,6 +232,7 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
         &token,
         &listen_addr,
         stharness::VERSION,
+        exit.clone(),
     );
     {
         let warm = srv.clone();
@@ -265,7 +267,7 @@ fn serve_cmd(argv: &[String]) -> CResult<()> {
     std::thread::spawn(move || {
         http::serve(listener, handler, sd2);
     });
-    while !STOP.load(Ordering::Relaxed) {
+    while !STOP.load(Ordering::Relaxed) && !exit.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     shutdown.store(true, Ordering::Relaxed);

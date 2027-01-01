@@ -198,12 +198,14 @@ pub fn run(opt: Options) -> Result<(), String> {
         let mut refresh_session = false;
         let mut full_refresh = false;
         while let Ok(ev) = bg_rx.try_recv() {
-            if ev.str_or("type", "") == "_state" {
-                if let Some(v) = ev.get("value") {
-                    m.apply_state(v.clone());
+            match ev.str_or("type", "").as_str() {
+                "_state" => {
+                    if let Some(v) = ev.get("value") {
+                        m.apply_state(v.clone());
+                    }
                 }
-            } else {
-                m.apply_event(&ev);
+                "update_done" => apply_update_event(&mut m, &ev),
+                _ => m.apply_event(&ev),
             }
             dirty = true;
         }
@@ -329,8 +331,67 @@ pub fn run(opt: Options) -> Result<(), String> {
     }
     m.remember_draft();
     evt_stop.store(true, Ordering::Relaxed);
+    let restarting = m.restart_daemon;
+    if restarting {
+        // Closing the window is not enough: the daemon keeps the old binary
+        // image in memory, so stop it and let the next start load the new one.
+        let _ = c.shutdown();
+    }
+    let restart_version = m.update_installed.clone().unwrap_or_default();
     drop(guard);
+    if restarting {
+        if restart_version.is_empty() {
+            println!("Stharness update installed. Start stharness again to use it.");
+        } else {
+            println!(
+                "Stharness {} installed. Start stharness again to use it.",
+                restart_version
+            );
+        }
+    }
     Ok(())
+}
+
+/// Apply the result of the background update task to the window.
+fn apply_update_event(m: &mut Model, ev: &Value) {
+    match ev.str_or("kind", "").as_str() {
+        "installing" => {
+            m.notice = Some(format!(
+                "Installing stharness {} -> {}...",
+                ev.str_or("current", ""),
+                ev.str_or("latest", "")
+            ));
+            m.notice_err = false;
+        }
+        "uptodate" => {
+            m.update_installing = false;
+            m.notice = Some(format!(
+                "stharness is up to date ({})",
+                ev.str_or("current", "")
+            ));
+            m.notice_err = false;
+        }
+        "installed" => {
+            m.update_installing = false;
+            let current = ev.str_or("current", "").to_string();
+            let latest = ev.str_or("latest", "").to_string();
+            m.update_installed = Some(latest.clone());
+            m.notice = None;
+            m.overlay = Overlay::Update {
+                current,
+                latest,
+                index: 0,
+            };
+        }
+        _ => {
+            m.update_installing = false;
+            m.notice = Some(format!(
+                "Update failed: {}",
+                ev.str_or("message", "unknown error")
+            ));
+            m.notice_err = true;
+        }
+    }
 }
 
 fn spawn_key_reader(tx: std::sync::mpsc::Sender<Key>) {
@@ -1551,19 +1612,54 @@ fn run_slash(c: &Client, m: &mut Model, text: &str) -> SlashOutcome {
             }
         }
         "/update" => {
-            let client = crate::update::Client::new(&m.home_dir);
-            match client.check(crate::VERSION) {
-                Ok(info) => {
-                    if info.available {
-                        m.notice = Some(format!(
-                            "Update available {} -> {}: run `stharness update`",
-                            info.current, info.latest
-                        ));
-                    } else {
-                        m.notice = Some(format!("stharness is up to date ({})", info.current));
+            if m.update_installing {
+                m.notice = Some("An update check is already running".into());
+                m.notice_err = false;
+            } else if let Some(tx) = m.bg_tx.clone() {
+                m.update_installing = true;
+                m.notice = Some("Checking for the latest release...".into());
+                m.notice_err = false;
+                let home = m.home_dir.clone();
+                std::thread::spawn(move || {
+                    let client = crate::update::Client::new(&home);
+                    let send = |kind: &str, current: &str, latest: &str, message: &str| {
+                        let _ = tx.send(obj(vec![
+                            ("type", s("update_done")),
+                            ("kind", s(kind)),
+                            ("current", s(current)),
+                            ("latest", s(latest)),
+                            ("message", s(message)),
+                        ]));
+                    };
+                    match client.check(crate::VERSION) {
+                        Ok(info) if !info.available => {
+                            send("uptodate", &info.current, &info.latest, "");
+                        }
+                        Ok(info) => {
+                            send("installing", &info.current, &info.latest, "");
+                            match std::env::current_exe() {
+                                Ok(exe) => {
+                                    match client.apply(crate::VERSION, &exe.to_string_lossy()) {
+                                        Ok(done) => {
+                                            send("installed", &done.current, &done.latest, "")
+                                        }
+                                        Err(e) => send("error", &info.current, &info.latest, &e),
+                                    }
+                                }
+                                Err(e) => send(
+                                    "error",
+                                    &info.current,
+                                    &info.latest,
+                                    &format!("locate the running binary: {}", e),
+                                ),
+                            }
+                        }
+                        Err(e) => send("error", crate::VERSION, "", &e),
                     }
-                }
-                Err(e) => m.notice = Some(format!("Update check failed: {}", e)),
+                });
+            } else {
+                m.notice = Some("The update check needs a running stharness window".into());
+                m.notice_err = true;
             }
         }
         _ => return SlashOutcome::NotSlash,
@@ -2347,6 +2443,54 @@ fn handle_overlay_key(c: &Client, m: &mut Model, k: &Key, quit: &mut bool) {
             }
             _ => {}
         },
+        Overlay::Update {
+            current,
+            latest,
+            index,
+        } => match k.name.as_str() {
+            "esc" | "l" | "L" => {
+                m.overlay = Overlay::None;
+                m.notice = Some(format!(
+                    "Update {} installed. Start stharness again when it suits you to use it.",
+                    latest
+                ));
+                m.notice_err = false;
+            }
+            "up" | "left" => {
+                m.overlay = Overlay::Update {
+                    current: current.clone(),
+                    latest: latest.clone(),
+                    index: 0,
+                };
+            }
+            "down" | "right" | "tab" => {
+                m.overlay = Overlay::Update {
+                    current: current.clone(),
+                    latest: latest.clone(),
+                    index: 1,
+                };
+            }
+            "enter" => {
+                if index.min(1) == 0 {
+                    m.overlay = Overlay::None;
+                    m.restart_daemon = true;
+                    *quit = true;
+                } else {
+                    m.overlay = Overlay::None;
+                    m.notice = Some(format!(
+                        "Update {} installed. Start stharness again when it suits you to use it.",
+                        latest
+                    ));
+                    m.notice_err = false;
+                }
+            }
+            "r" | "R" => {
+                m.overlay = Overlay::None;
+                m.restart_daemon = true;
+                *quit = true;
+            }
+            _ => {}
+        },
         Overlay::Verbosity { index } => match k.name.as_str() {
             "esc" => m.overlay = Overlay::None,
             "up" => {
@@ -2833,6 +2977,93 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("tui-verbosity")).unwrap_or_default();
         assert_eq!(saved.trim(), "high");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_installed_event_opens_a_restart_dialog_that_controls_the_exit() {
+        let c = Client::new("http://127.0.0.1:1", "t");
+        let mut m = Model::new(90, 30, "0.6.23", "");
+        m.update_installing = true;
+        let ev = json::parse(
+            r#"{"type":"update_done","kind":"installed","current":"0.6.23","latest":"0.6.24","message":""}"#,
+        )
+        .unwrap();
+        apply_update_event(&mut m, &ev);
+        assert!(!m.update_installing);
+        assert_eq!(m.update_installed.as_deref(), Some("0.6.24"));
+        assert_eq!(
+            m.overlay,
+            Overlay::Update {
+                current: "0.6.23".into(),
+                latest: "0.6.24".into(),
+                index: 0
+            }
+        );
+        let frame = view::frame_text(&m);
+        assert!(frame.contains("Update installed"), "{}", frame);
+        assert!(frame.contains("Restart now"), "{}", frame);
+        assert!(frame.contains("Later"), "{}", frame);
+        assert!(frame.contains("0.6.24"), "{}", frame);
+        // Later closes the dialog and keeps the window running.
+        let mut quit = false;
+        handle_overlay_key(&c, &mut m, &Key::named("down"), &mut quit);
+        assert_eq!(
+            m.overlay,
+            Overlay::Update {
+                current: "0.6.23".into(),
+                latest: "0.6.24".into(),
+                index: 1
+            }
+        );
+        handle_overlay_key(&c, &mut m, &Key::named("enter"), &mut quit);
+        assert!(!quit);
+        assert!(!m.restart_daemon);
+        assert_eq!(m.overlay, Overlay::None);
+        // Restart quits the window and asks the loop to stop the daemon.
+        apply_update_event(&mut m, &ev);
+        let mut quit = false;
+        handle_overlay_key(&c, &mut m, &Key::named("enter"), &mut quit);
+        assert!(quit);
+        assert!(m.restart_daemon);
+        assert_eq!(m.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn update_events_report_uptodate_and_failure_without_a_dialog() {
+        let mut m = Model::new(80, 24, "0.6.24", "");
+        m.update_installing = true;
+        let uptodate = json::parse(
+            r#"{"type":"update_done","kind":"uptodate","current":"0.6.24","latest":"0.6.24","message":""}"#,
+        )
+        .unwrap();
+        apply_update_event(&mut m, &uptodate);
+        assert!(!m.update_installing);
+        assert_eq!(m.overlay, Overlay::None);
+        assert!(
+            m.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("up to date (0.6.24)"),
+            "{:?}",
+            m.notice
+        );
+        m.update_installing = true;
+        let failed = json::parse(
+            r#"{"type":"update_done","kind":"error","current":"0.6.24","latest":"","message":"the download answered 500"}"#,
+        )
+        .unwrap();
+        apply_update_event(&mut m, &failed);
+        assert!(!m.update_installing);
+        assert_eq!(m.overlay, Overlay::None);
+        assert!(m.notice_err);
+        assert!(
+            m.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("the download answered 500"),
+            "{:?}",
+            m.notice
+        );
     }
 
     #[test]

@@ -81,7 +81,7 @@ stharness --home /path/state  # uses a custom state directory
 | `/memory`, `/allowlist` | Remembered notes and allowed command prefixes |
 | `/project [folder]`, `/model` | Switch project or this session's model and agent |
 | `/theme [name]`, `/theme-export` | Pick a theme or export the active one |
-| `/update`, `/help`, `/quit` | Check updates, show keybindings or exit |
+| `/update`, `/help`, `/quit` | Install updates and offer a restart, show keybindings or exit |
 
 Git viewer keys: `r` refresh, `i` initialize the repository, `↑↓`/`PgUp`/`PgDn`
 scroll, `Esc` close. Composer drafts are saved per session in

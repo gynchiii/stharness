@@ -4298,6 +4298,57 @@ fn build_overlay(
             );
             Some((b, t, l, false))
         }
+        Overlay::Update {
+            current,
+            latest,
+            index,
+        } => {
+            let bw = w.saturating_sub(8).clamp(48, 76);
+            let cur = (*index).min(1);
+            let mut body: Vec<String> = Vec::new();
+            body.push(format!(
+                "{}{}Stharness {} is installed.{}",
+                BOLD, th.text, latest, BOLD_OFF
+            ));
+            body.push(String::new());
+            body.push(format!(
+                "{}This window still runs {} until you restart.{}",
+                th.subtle, current, RESET
+            ));
+            body.push(format!(
+                "{}Restart now closes stharness and stops the serve process.{}",
+                th.subtle, RESET
+            ));
+            body.push(format!(
+                "{}Start stharness again to use {}; sessions stay saved.{}",
+                th.subtle, latest, RESET
+            ));
+            body.push(format!(
+                "{}A running turn stops when you restart.{}",
+                th.subtle, RESET
+            ));
+            body.push(String::new());
+            for (i, label) in ["Restart now", "Later"].iter().enumerate() {
+                if i == cur {
+                    body.push(format!(
+                        "{}{}▌ {}{}{}{}",
+                        th.bg_select, th.edge, BOLD, th.text, label, RESET
+                    ));
+                } else {
+                    body.push(format!("  {}{}{}", th.text, label, RESET));
+                }
+            }
+            let lines = render_modal_box(
+                "Update installed",
+                "↑↓ move · Enter select · Esc later",
+                &body,
+                bw,
+                th,
+            );
+            let top = (h.saturating_sub(lines.len())) / 2;
+            let left = (w.saturating_sub(bw)) / 2;
+            Some((lines, top.max(1), left.max(1), false))
+        }
         Overlay::Verbosity { index } => {
             let levels: [(&str, &str, &str); 3] = [
                 (
