@@ -4,6 +4,24 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.24 - 2027-01-01
+
+- Read clips long lines on a char boundary instead of panicking the turn,
+  and a panic inside a turn now ends it with an error instead of leaving the
+  session busy.
+- Tool arguments that are not valid JSON are reported to the model and the
+  call is not run.
+- Dropped SSE frames and unparsed tool calls are recorded and surfaced;
+  assistant entries keep `finish_reason` and `dropped`.
+- Bash merges stdout and stderr in written order, moves a call still running
+  after `background_after_s` to the background, and delivers the exit code and
+  last lines of a finished background process to the conversation.
+- The llama.cpp and basalt chat bodies send `preserve_reasoning` when the
+  server reports `supports_preserve_reasoning`.
+
+See [`docs/releases/v0.6.24.md`](docs/releases/v0.6.24.md) for the release notes,
+including the before and after benchmark numbers.
+
 ## v0.6.23 - 2026-12-31
 
 - Grep accepts `limit` with default 100 and cap 200, stops scanning once the
