@@ -79,6 +79,11 @@ pub fn chat_body(c: &Client, req: &ChatRequest, llama_fields: bool) -> Value {
     if req.max_tokens > 0 {
         fields.push(("max_tokens", Value::Int(req.max_tokens)));
     }
+    // A server whose template reads earlier thinking takes the choice as a
+    // request field; without it the reasoning sent in the messages is dropped.
+    if llama_fields && req.caps.known && req.caps.preserve_reasoning {
+        fields.push(("preserve_reasoning", Value::Bool(req.preserve_reasoning)));
+    }
     // Effort: the chat backend always sends reasoning_effort; llama.cpp reads
     // the template's capability and otherwise uses a budget.
     if !llama_fields {
@@ -439,6 +444,44 @@ pub fn with_model_autoload(base: &str, path: &str, model: &str, autoload: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_body_carries_preserve_reasoning_only_when_caps_allow() {
+        let client = Client::new("http://127.0.0.1:1", "", "llamacpp");
+        let mut req = ChatRequest::default();
+        req.model = "m".into();
+        req.preserve_reasoning = true;
+        req.caps = Caps {
+            known: true,
+            preserve_reasoning: true,
+            ..Default::default()
+        };
+        let body = chat_body(&client, &req, true);
+        assert_eq!(body.opt_bool("preserve_reasoning"), Some(true));
+        req.preserve_reasoning = false;
+        let body = chat_body(&client, &req, true);
+        assert_eq!(body.opt_bool("preserve_reasoning"), Some(false));
+        // Caps that do not name the field, or the plain chat protocol, leave
+        // the server on its own default.
+        req.preserve_reasoning = true;
+        req.caps = Caps {
+            known: true,
+            preserve_reasoning: false,
+            ..Default::default()
+        };
+        assert!(chat_body(&client, &req, true)
+            .opt_bool("preserve_reasoning")
+            .is_none());
+        req.caps = Caps {
+            known: true,
+            preserve_reasoning: true,
+            ..Default::default()
+        };
+        let chat = Client::new("https://api.example.com", "", "chat");
+        assert!(chat_body(&chat, &req, false)
+            .opt_bool("preserve_reasoning")
+            .is_none());
+    }
 
     #[test]
     fn model_url_states_autoload() {

@@ -353,15 +353,8 @@ impl Engine {
             return Err("This session already has 8 commands running in the background".into());
         }
         let command = args.str_or("command", "");
-        let pubr = self.publisher.lock().unwrap().clone();
-        let sid = id.to_string();
-        let live_cb = live.clone();
-        let on_end: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let list = live_cb.procs.lock().unwrap().clone();
-            if let Some(p) = pubr.clone() {
-                p.publish(&sid, crate::agent::procs::procs_event(&list));
-            }
-        });
+        let promoted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let on_end = self.proc_end_handler(live, id, promoted);
         let proc = crate::agent::procs::spawn(&command, &runner.shell, &runner.root, on_end)?;
         let started = prompts::bash_started(&proc.id, proc.pid as i64, "");
         {
@@ -374,10 +367,150 @@ impl Engine {
         }
         let list = live.procs.lock().unwrap().clone();
         self.publish(id, crate::agent::procs::procs_event(&list));
+        // A command that already ended before it was listed still gets its
+        // notice, since its end callback ran before the list held it.
+        self.notify_finished_procs(live, id);
         Ok(tools::Result_ {
             output: started,
             ..Default::default()
         })
+    }
+
+    /// Callback for a tracked process ending: publishes the new count and
+    /// tells the conversation how each finished process ended. `promoted`
+    /// stays false for a foreground bash call that was never moved to the
+    /// background, whose own result answers the model instead.
+    fn proc_end_handler(
+        &self,
+        live: &Arc<Live>,
+        id: &str,
+        promoted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let pubr = self.publisher.lock().unwrap().clone();
+        let sid = id.to_string();
+        let live_cb = live.clone();
+        let engine = self.me.lock().unwrap().as_ref().and_then(|w| w.upgrade());
+        std::sync::Arc::new(move || {
+            if !promoted.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let list = live_cb
+                .procs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(p) = pubr.clone() {
+                p.publish(&sid, crate::agent::procs::procs_event(&list));
+            }
+            if let Some(e) = engine.clone() {
+                e.notify_finished_procs(&live_cb, &sid);
+            }
+        })
+    }
+
+    /// Send the exit notice of every tracked process that ended and has not
+    /// been reported yet. Runs outside the procs lock because send may queue
+    /// or start a turn.
+    fn notify_finished_procs(&self, live: &Arc<Live>, id: &str) {
+        let finished: Vec<crate::agent::procs::Proc> = {
+            let list = live.procs.lock().unwrap_or_else(|e| e.into_inner());
+            list.iter()
+                .filter(|p| {
+                    !p.running()
+                        && !p.silent.load(std::sync::atomic::Ordering::Relaxed)
+                        && !p.notified.swap(true, std::sync::atomic::Ordering::SeqCst)
+                })
+                .cloned()
+                .collect()
+        };
+        for p in finished {
+            let _ = self.send(id, &proc_exit_notice(&p), &[]);
+        }
+    }
+
+    /// Run one foreground bash call: wait for it, and when it outlives the
+    /// configured background wait, hand the still-running child to the procs
+    /// list so the call returns what was printed so far and the end arrives
+    /// as a notice later.
+    fn run_bash(
+        &self,
+        live: &Arc<Live>,
+        id: &str,
+        args: &Value,
+        runner: &Runner,
+    ) -> std::result::Result<tools::Result_, String> {
+        let command = args.str_or("command", "");
+        if command.trim().is_empty() {
+            return Err("bash needs a command".into());
+        }
+        let timeout = runner.bash_timeout(args);
+        let after = runner.background_after;
+        let wait_for_promotion = if after > Duration::ZERO && after < timeout {
+            Some(after)
+        } else {
+            None
+        };
+        let promoted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_end = self.proc_end_handler(live, id, promoted.clone());
+        let watched = crate::agent::procs::watch(&command, &runner.shell, &runner.root, on_end)?;
+        let proc = watched.proc.clone();
+        let started = Instant::now();
+        let mut timed_out = false;
+        loop {
+            if !proc.running() {
+                break;
+            }
+            if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                proc.stop();
+                break;
+            }
+            let elapsed = started.elapsed();
+            if let Some(after) = wait_for_promotion {
+                if elapsed >= after && proc.running() {
+                    promoted.store(true, std::sync::atomic::Ordering::Relaxed);
+                    watched
+                        .collect
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    live.procs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(proc.clone());
+                    let printed = {
+                        let bytes = watched.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                        String::from_utf8_lossy(&bytes).to_string()
+                    };
+                    let (head, _) = tools::truncate::truncate(&printed, runner.output_limit);
+                    let why = format!("Still running after {}s", after.as_secs());
+                    let text =
+                        prompts::bash_moved(&why, &proc.id, proc.pid as i64, head.trim_end());
+                    let list = live.procs.lock().unwrap().clone();
+                    self.publish(id, crate::agent::procs::procs_event(&list));
+                    self.notify_finished_procs(live, id);
+                    return Ok(tools::Result_ {
+                        output: text,
+                        ..Default::default()
+                    });
+                }
+            }
+            if elapsed > timeout {
+                timed_out = true;
+                proc.stop();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Let the waiter thread record the exit code and close the pipe.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc.running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let printed = {
+            let bytes = watched.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+        let code = *proc.exit.lock().unwrap_or_else(|e| e.into_inner());
+        let canceled = live.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(runner.render_bash_result(&printed, code, canceled, timed_out, timeout))
     }
 
     fn execute_mcp(
@@ -433,6 +566,29 @@ impl Engine {
         if let Some(p) = self.publisher.lock().unwrap().clone() {
             p.publish(session_id, ev);
         }
+    }
+
+    /// Record a visible status entry the model does not read back, so an
+    /// event the transcript should keep stays after the notice fades.
+    fn note_status(&self, live: &Live, id: &str, text: &str) {
+        let entry = {
+            let mut sess = live.session.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = next_seq(&sess);
+            let mut entry = Entry {
+                kind: "status".into(),
+                role: "system".into(),
+                content: text.to_string(),
+                in_context: false,
+                visible: true,
+                at: store::now_rfc3339(),
+                ..Default::default()
+            };
+            entry.seq = seq;
+            sess.entries.push(entry.clone());
+            entry
+        };
+        let _ = self.save(live);
+        self.publish(id, event::message_event(&entry));
     }
 
     pub fn broker(&self) -> &Arc<Broker> {
@@ -767,7 +923,7 @@ impl Engine {
     }
 
     fn turn_card(&self, live: &Live, started: Instant) -> Option<Value> {
-        let sess = live.session.lock().unwrap();
+        let sess = live.session.lock().unwrap_or_else(|e| e.into_inner());
         let from = turn_start_index(&sess.entries);
         let u = turn_usage_of(&sess.entries, from);
         if u.calls == 0 {
@@ -839,7 +995,7 @@ impl Engine {
         let Some(Value::Obj(fields)) = card else {
             return;
         };
-        let mut sess = live.session.lock().unwrap();
+        let mut sess = live.session.lock().unwrap_or_else(|e| e.into_inner());
         let from = turn_start_index(&sess.entries);
         let Some(i) = turn_end_index(&sess.entries, from) else {
             return;
@@ -871,17 +1027,36 @@ impl Engine {
                 );
             }
         }
-        let result = self.run_turn_inner(id, live);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_turn_inner(id, live)
+        })) {
+            Ok(r) => r,
+            // A panic in a tool or parser must end this turn with an error
+            // rather than leave the session busy forever.
+            Err(payload) => {
+                let what = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                Err(format!(
+                    "The harness stopped on an internal error: {}. Send a message to continue.",
+                    what
+                ))
+            }
+        };
         let card = self.turn_card(live, started);
         self.note_card(live, &card);
-        let mut st = live.state.lock().unwrap();
+        let mut st = live.state.lock().unwrap_or_else(|e| e.into_inner());
         st.busy = false;
         if let Err(msg) = result {
             // A cancelled turn is a stop, not a failure.
             let status = if matches!(msg.as_str(), "stopped") {
                 STATE_STOPPED.to_string()
             } else {
-                let mut sess = live.session.lock().unwrap();
+                let mut sess = live.session.lock().unwrap_or_else(|e| e.into_inner());
                 let __seq = next_seq(&sess);
                 let mut __entry = Entry {
                     kind: "status".into(),
@@ -905,7 +1080,7 @@ impl Engine {
                 event::done_event_with_card(
                     false,
                     &status,
-                    live.state.lock().unwrap().fill,
+                    live.state.lock().unwrap_or_else(|e| e.into_inner()).fill,
                     card.as_ref(),
                 ),
             );
@@ -1313,6 +1488,17 @@ impl Engine {
                 ..Default::default()
             };
             let finish = res.finish_reason.clone();
+            if res.dropped > 0 {
+                // A frame that could not be read is lost model output; say so
+                // instead of letting the reply look complete.
+                self.publish(
+                    id,
+                    event::error_event(&format!(
+                        "The model server sent {} frames that could not be read: some output was lost",
+                        res.dropped
+                    )),
+                );
+            }
 
             // Append the assistant entry.
             let assistant_entry = Entry {
@@ -1322,6 +1508,7 @@ impl Engine {
                 content: res.content.clone(),
                 reasoning: res.reasoning.clone(),
                 tool_calls: res.tool_calls.clone(),
+                meta: outcome_meta(&res),
                 in_context: true,
                 visible: true,
                 at: store::now_rfc3339(),
@@ -1346,6 +1533,16 @@ impl Engine {
                 // No tool calls: the turn ended on the reply unless an approved
                 // plan still has steps left and this turn is its kickoff.
                 let _ = assistant_seq;
+                if llm::types::unparsed_tool_call(&res.content) {
+                    // The text carries a tool call the server did not parse;
+                    // nothing ran, so the transcript says so instead of looking
+                    // like a finished answer.
+                    self.note_status(
+                        live,
+                        id,
+                        "The answer carries a tool call the model server did not parse: nothing was run and the turn ended",
+                    );
+                }
                 if !llm::types::cut_off(&res.finish_reason)
                     && self.carry_on(
                         id,
@@ -1409,7 +1606,64 @@ impl Engine {
                 calls_made += 1;
                 self.set_state(live, id, STATE_DECIDING, true);
                 last_status = STATE_DECIDING.to_string();
-                let args = json::parse(&call.args).unwrap_or(Value::Null);
+                // A call whose arguments do not parse is answered as a tool
+                // error instead of running the tool on empty input, which
+                // would tell the model a misleading reason for the failure.
+                let raw_args = call.args.trim();
+                let parsed_args = if raw_args.is_empty() {
+                    Ok(Value::Obj(Vec::new()))
+                } else {
+                    json::parse(raw_args)
+                };
+                let args = match parsed_args {
+                    Ok(v @ Value::Obj(_)) => v,
+                    Ok(_) => {
+                        let out = bad_args_text(
+                            &call.name,
+                            "the arguments are not a JSON object",
+                            raw_args,
+                        );
+                        let note =
+                            todo_note_for(&live.session.lock().unwrap(), &call.name, &tool_names);
+                        self.append_tool_result(
+                            live,
+                            id,
+                            &assistant_seq,
+                            call,
+                            &out,
+                            &note,
+                            None,
+                            false,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        let out = bad_args_text(
+                            &call.name,
+                            &format!("the arguments are not valid JSON: {}", e),
+                            raw_args,
+                        );
+                        let note =
+                            todo_note_for(&live.session.lock().unwrap(), &call.name, &tool_names);
+                        self.append_tool_result(
+                            live,
+                            id,
+                            &assistant_seq,
+                            call,
+                            &out,
+                            &note,
+                            None,
+                            false,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                        continue;
+                    }
+                };
                 let project = sess_project.clone();
                 let mut outcome_text = String::new();
                 let mut exit_code: Option<i64> = None;
@@ -1504,10 +1758,12 @@ impl Engine {
                         for (k, v) in &runner.seen.lock().unwrap().clone() {
                             let _ = (k, v);
                         }
-                        let ran = if call.name == "bash"
-                            && args.opt_bool("background").unwrap_or(false)
-                        {
-                            self.start_background(live, id, &args, &runner)
+                        let ran = if call.name == "bash" {
+                            if args.opt_bool("background").unwrap_or(false) {
+                                self.start_background(live, id, &args, &runner)
+                            } else {
+                                self.run_bash(live, id, &args, &runner)
+                            }
                         } else if call.name.starts_with("mcp__") {
                             self.execute_mcp(live, &call.name, &args, &cfg)
                         } else {
@@ -2503,7 +2759,7 @@ impl Engine {
             }
         }
         for p in live.procs.lock().unwrap().iter() {
-            p.stop();
+            p.stop_silent();
         }
         Ok(STATE_STOPPED.into())
     }
@@ -3379,6 +3635,66 @@ fn carries_todos(sess: &Session) -> bool {
         }
     }
     false
+}
+
+/// Text a finished background process sends back to the conversation: how it
+/// ended and the last lines it printed, so the next turn can act without
+/// asking for the tail again.
+fn proc_exit_notice(p: &crate::agent::procs::Proc) -> String {
+    let status = p.status.lock().map(|s| s.clone()).unwrap_or_default();
+    let mut out = if status == "stopped" {
+        format!("Background process {} ({}) was stopped.", p.id, p.command)
+    } else {
+        let code = p
+            .exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or(0);
+        format!(
+            "Background process {} ({}) exited with code {}.",
+            p.id, p.command, code
+        )
+    };
+    let tail = p.tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !tail.is_empty() {
+        out.push_str("\nLast lines of its output:");
+        for line in tail.iter().rev().take(20).rev() {
+            out.push('\n');
+            out.push_str("  ");
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// What an assistant entry keeps about the request behind it: how the model
+/// stopped and how many frames could not be read. Neither survives the stream.
+fn outcome_meta(res: &ResultData) -> Vec<(String, Value)> {
+    let mut meta = Vec::new();
+    if !res.finish_reason.is_empty() {
+        meta.push(("finish_reason".to_string(), json::s(&res.finish_reason)));
+    }
+    if res.dropped > 0 {
+        meta.push(("dropped".to_string(), Value::Int(res.dropped as i64)));
+    }
+    meta
+}
+
+/// Answer for a call whose arguments did not parse as a JSON object, with a
+/// clipped copy of what the model wrote so it can fix the call.
+fn bad_args_text(tool: &str, why: &str, raw: &str) -> String {
+    let snippet: String = raw.chars().take(200).collect();
+    if snippet.is_empty() {
+        format!(
+            "Error: {}: {}. The call was not run: call the tool again with a JSON object of arguments.",
+            tool, why
+        )
+    } else {
+        format!(
+            "Error: {}: {}. The call was not run: call the tool again with a JSON object of arguments. Received: {}",
+            tool, why, snippet
+        )
+    }
 }
 
 /// Reminder appended to non-todo tool results while the current turn has
@@ -4570,6 +4886,206 @@ mod tests {
         assert!(seen[2].contains(&prompts::todo_note("P01")));
         assert!(seen[4].contains(&prompts::todo_note("P02")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_reported_and_the_tool_is_not_run() {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = scripted_chat_server(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    // Truncated JSON: the old engine turned this into no args
+                    // and grep listed every file as if the search had run.
+                    sse_tool("c1", "grep", r#"{"text":"needle","name":"#, 100),
+                ),
+                (200, "text/event-stream", sse_text("fixed the call", 200, 5)),
+            ],
+            bodies.clone(),
+        );
+        let root = std::env::temp_dir().join(format!("st-badargs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("alpha.txt"), "needle here\n").unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_FULL.into();
+                c.agent_id = "agt_test".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "chat".into(),
+                    model: "TestModel".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            live.session.lock().unwrap().prepared = true;
+        }
+
+        engine.send(&sess.id, "find the needle", &[]).unwrap();
+        wait_done(&events);
+
+        let got = engine.get(&sess.id).unwrap();
+        let tool = got
+            .entries
+            .iter()
+            .find(|e| e.kind == "tool")
+            .expect("tool result entry");
+        assert!(tool.content.contains("not valid JSON"), "{}", tool.content);
+        assert!(tool.content.contains("grep"), "{}", tool.content);
+        assert!(!tool.content.contains("alpha.txt"), "{}", tool.content);
+        let seen = bodies.lock().unwrap().clone();
+        assert!(seen[1].contains("not valid JSON"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_running_past_background_after_moves_to_the_background_and_its_end_is_delivered() {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = scripted_chat_server(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    sse_tool(
+                        "c1",
+                        "bash",
+                        r#"{"command":"echo early; sleep 2; echo late"}"#,
+                        100,
+                    ),
+                ),
+                (200, "text/event-stream", sse_text("started it", 200, 5)),
+                (200, "text/event-stream", sse_text("saw the notice", 300, 5)),
+            ],
+            bodies.clone(),
+        );
+        let root = std::env::temp_dir().join(format!("st-bashbg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_FULL.into();
+                c.agent_id = "agt_test".into();
+                c.shell = "/bin/sh".into();
+                c.background_after = Duration::from_secs(1);
+                c.command_timeout = Duration::from_secs(20);
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "chat".into(),
+                    model: "TestModel".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            live.session.lock().unwrap().prepared = true;
+        }
+
+        engine.send(&sess.id, "run the slow command", &[]).unwrap();
+        wait_done(&events);
+
+        let got = engine.get(&sess.id).unwrap();
+        let tool = got
+            .entries
+            .iter()
+            .find(|e| e.kind == "tool")
+            .expect("tool result entry");
+        assert!(
+            tool.content.contains("moved to the background"),
+            "{}",
+            tool.content
+        );
+        assert!(tool.content.contains("early"), "{}", tool.content);
+        assert!(got.entries.iter().any(|e| e.content.contains("started it")));
+        let live = engine.live_for(&sess.id).unwrap();
+        assert_eq!(live.procs.lock().unwrap().len(), 1);
+
+        // The command ends on its own and its exit notice arrives as a new
+        // message, which starts a turn that answers to it.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let got = engine.get(&sess.id).unwrap();
+            if got
+                .entries
+                .iter()
+                .any(|e| e.kind == "user" && e.content.contains("exited with code 0"))
+            {
+                let notice = got
+                    .entries
+                    .iter()
+                    .find(|e| e.kind == "user" && e.content.contains("exited with code 0"))
+                    .unwrap();
+                assert!(notice.content.contains("late"), "{}", notice.content);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background exit notice never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proc_exit_notice_states_how_it_ended_with_the_tail() {
+        let p = crate::agent::procs::Proc {
+            id: "p-1".into(),
+            command: "make".into(),
+            pid: 42,
+            started_at: 0,
+            status: Arc::new(Mutex::new("done".into())),
+            exit: Arc::new(Mutex::new(Some(2))),
+            tail: Arc::new(Mutex::new(vec!["line one".into(), "line two".into()])),
+            done: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            silent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let text = proc_exit_notice(&p);
+        assert!(text.starts_with("Background process p-1 (make) exited with code 2."));
+        assert!(
+            text.contains("  line one") && text.contains("  line two"),
+            "{}",
+            text
+        );
+        *p.status.lock().unwrap() = "stopped".into();
+        let stopped = proc_exit_notice(&p);
+        assert!(stopped.starts_with("Background process p-1 (make) was stopped."));
     }
 
     fn model_echo_server(bodies: std::sync::Arc<Mutex<Vec<String>>>, delay: Duration) -> String {
