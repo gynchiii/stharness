@@ -55,12 +55,22 @@ std::thread plays the part of goroutines: one thread per turn, one thread per
 SSE subscriber and one per HTTP connection. State is held in Mutex/Condvar.
 Stop sets a cancel flag; HTTP body reads poll it every 200 ms.
 
+Consecutive `read`, `read_image` and `grep` calls that need no permission card
+run together on scoped threads and their results are appended in model order.
+The rest of the calls run one at a time.
+
 ## 4. State directory
 
 Everything lives under `~/.stharness` (or `$STHARNESS_HOME`): `config.json`,
 `allowlist.json`, `mcp.json`, `memory.md`, `routines.json`, `sessions/` (one metadata `.json` and one entry `.jsonl` per session),
 `files/`, `uploads/`, `log/`, `themes/`, `tui-theme`, `token`, `url`,
 `update-check.json`. Nothing is written into a project folder.
+
+While a reply streams, the text so far is written to `sessions/<id>.partial`
+at most every 500 ms and removed when the turn ends. On load, a partial whose
+`after` still matches the last entry becomes an interrupted assistant entry,
+unanswered tool calls are closed as not run or outcome unknown, and a status
+row records the interruption.
 
 ## 5. Identity
 
