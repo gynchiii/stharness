@@ -4,6 +4,20 @@ All notable changes to Stharness are documented here. Every release has a
 matching notes file under `docs/releases/` which is also published as the
 GitHub Release body.
 
+## v0.6.25 - 2027-01-01
+
+- The TUI `/update` installs the release itself and opens a dialog with
+  Restart now and Later. Restart closes the TUI and stops the daemon through
+  `POST /api/shutdown`; the user starts stharness again to load the new
+  binary.
+- Consecutive read-only tool calls that need no permission card run in
+  parallel and keep the model's order in the transcript.
+- A reply still streaming is saved to `sessions/<id>.partial`; after a crash
+  it recovers as an interrupted entry and unanswered tool calls close as not
+  run or outcome unknown.
+
+See [`docs/releases/v0.6.25.md`](docs/releases/v0.6.25.md) for the release notes.
+
 ## v0.6.24 - 2027-01-01
 
 - Read clips long lines on a char boundary instead of panicking the turn,
