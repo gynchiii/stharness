@@ -89,6 +89,9 @@ pub struct Engine {
     questions: QuestionBoard,
     me: Mutex<Option<Weak<Engine>>>,
     mcp: Mutex<Option<Arc<crate::mcp::Manager>>>,
+    /// Test seam passed to every runner this engine builds.
+    #[cfg(test)]
+    read_hook: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -131,6 +134,9 @@ pub const CHAT_RETRY_DELAYS: [Duration; 10] = [
     Duration::from_secs(90),
 ];
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(90);
+
+/// How often a reply still streaming is written to the partial file.
+const PARTIAL_EVERY: Duration = Duration::from_millis(500);
 
 /// Failures worth sending again with the same request: a provider timeout or
 /// stalled stream, rate limits, server errors and a model still loading.
@@ -280,6 +286,8 @@ impl Engine {
             questions: QuestionBoard::new(),
             me: Mutex::new(None),
             mcp: Mutex::new(None),
+            #[cfg(test)]
+            read_hook: Mutex::new(None),
         });
         *arc.me.lock().unwrap() = Some(Arc::downgrade(&arc));
         arc
@@ -604,10 +612,22 @@ impl Engine {
             return Ok(l.clone());
         }
         let mut sess = self.sessions.load(id)?;
+        // A partial reply survives a crash mid-stream. Attach it once, close
+        // calls it left unanswered, then drop the file so a reload never
+        // duplicates the reply.
+        let partial = self.sessions.partial(id);
+        let had_partial = partial.is_some();
+        let mut changed = close_interrupted(&mut sess, partial);
+        if had_partial {
+            self.sessions.drop_partial(id);
+        }
         // A todo list left by an ordinary task with no approved plan is stale
         // once the daemon reloads the session; clear it so old [3/5] strips do
         // not outlive the work that created them.
         if clear_stale_execute_todos(&mut sess) {
+            changed = true;
+        }
+        if changed {
             let _ = self.sessions.save(&sess);
         }
         let live = Arc::new(Live::new(sess));
@@ -1366,10 +1386,24 @@ impl Engine {
             // polls it every tick so Esc stops within a few hundred ms.
             let cancel = live.cancel.clone();
             let turn_started = Instant::now();
+            // The reply streamed so far is written beside the session a few
+            // times a second, so a crash mid-stream leaves readable text on
+            // disk for the next load to pick up.
+            let partial_after = {
+                let sess = live.session.lock().unwrap();
+                sess.entries.last().map(|e| e.seq).unwrap_or(0)
+            };
+            let mut content_acc = String::new();
+            let mut reasoning_acc = String::new();
+            let mut last_partial: Option<Instant> = None;
             let mut first_at = std::cell::Cell::new(None::<Instant>);
             let mut attempt = 0usize;
             let result = loop {
                 first_at.set(None);
+                content_acc.clear();
+                reasoning_acc.clear();
+                last_partial = None;
+                self.sessions.drop_partial(id);
                 let mut on_event = |ev: Event| {
                     if first_at.get().is_none()
                         && matches!(
@@ -1380,15 +1414,32 @@ impl Engine {
                         first_at.set(Some(Instant::now()));
                     }
                     match ev.kind {
-                        Some(EventKind::Content) => self.publish(id, event::delta_event(&ev.text)),
+                        Some(EventKind::Content) => {
+                            self.publish(id, event::delta_event(&ev.text));
+                            content_acc.push_str(&ev.text);
+                        }
                         Some(EventKind::Reasoning) => {
-                            self.publish(id, event::reasoning_event(&ev.text))
+                            self.publish(id, event::reasoning_event(&ev.text));
+                            reasoning_acc.push_str(&ev.text);
                         }
                         Some(EventKind::ToolCall) => self.publish(
                             id,
                             event::tool_call_event(ev.index, &ev.id, &ev.name, &ev.arguments),
                         ),
                         _ => {}
+                    }
+                    if matches!(ev.kind, Some(EventKind::Content | EventKind::Reasoning))
+                        && last_partial.is_none_or(|t| t.elapsed() >= PARTIAL_EVERY)
+                    {
+                        last_partial = Some(Instant::now());
+                        let _ = self.sessions.save_partial(
+                            id,
+                            &store::Partial {
+                                after: partial_after,
+                                content: content_acc.clone(),
+                                reasoning: reasoning_acc.clone(),
+                            },
+                        );
                     }
                 };
                 let result = back.chat(&req, &cancel, &mut on_event);
@@ -1434,11 +1485,13 @@ impl Engine {
                 .unwrap_or(0);
             // Check cancel was requested during the stream.
             if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.sessions.drop_partial(id);
                 return Err("stopped".into());
             }
             let res = match result {
                 Ok(r) => r,
                 Err(e) => {
+                    self.sessions.drop_partial(id);
                     if e.kind == KIND_OVERFLOW
                         && !overflowed
                         && compactable(&live.session.lock().unwrap())
@@ -1528,6 +1581,8 @@ impl Engine {
             self.sessions
                 .save_no_sync(&live.session.lock().unwrap())
                 .ok();
+            // The full reply is on disk now, so the partial copy is stale.
+            self.sessions.drop_partial(id);
 
             if res.tool_calls.is_empty() {
                 // No tool calls: the turn ended on the reply unless an approved
@@ -1563,10 +1618,21 @@ impl Engine {
 
             // Decide and execute each call in model order.
             let mut refused_after_limit = false;
-            for (index, call) in res.tool_calls.iter().enumerate() {
+            let sess_mode_eff = if !sess_routine.is_empty() {
+                sess_routine.clone()
+            } else if !sess_permissions.is_empty() {
+                sess_permissions.clone()
+            } else {
+                cfg.mode.clone()
+            };
+            let mut index = 0usize;
+            while index < res.tool_calls.len() {
+                let this = index;
+                index += 1;
+                let call = &res.tool_calls[this];
                 if live.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let out = prompts::not_run();
-                    for rem in &res.tool_calls[index..] {
+                    for rem in &res.tool_calls[this..] {
                         self.append_tool_result(
                             live,
                             id,
@@ -1601,6 +1667,94 @@ impl Engine {
                         Vec::new(),
                         Vec::new(),
                     );
+                    continue;
+                }
+                // Consecutive reads inside the project need no card, so they
+                // run at the same time and their results land in model order.
+                let budget_left = if max_calls > 0 {
+                    max_calls - calls_made
+                } else {
+                    -1
+                };
+                let batch = self.read_batch(
+                    &sess_project,
+                    &sess_mode_eff,
+                    &runner,
+                    &res.tool_calls[this..],
+                    budget_left,
+                );
+                if !batch.is_empty() {
+                    let run_len = batch.len();
+                    calls_made += run_len as i64;
+                    self.set_state(live, id, STATE_EXECUTING, true);
+                    last_status = STATE_EXECUTING.to_string();
+                    let cancel = live.cancel.clone();
+                    let runner_ref = &runner;
+                    let cancel_ref = &cancel;
+                    let outs: Vec<std::result::Result<tools::Result_, String>> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch
+                                .iter()
+                                .map(|(c, a)| {
+                                    let runner_ref = runner_ref;
+                                    let cancel_ref = cancel_ref;
+                                    scope.spawn(move || runner_ref.execute(&c.name, a, cancel_ref))
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| {
+                                    h.join()
+                                        .unwrap_or_else(|_| Err("the tool crashed".to_string()))
+                                })
+                                .collect()
+                        });
+                    for ((c, a), ran) in batch.iter().zip(outs) {
+                        let perms_req =
+                            self.permission_request(&c.name, a, &sess_project, &sess_project);
+                        let decision = perms::Decision {
+                            kind: perms::DECIDE_ONCE.into(),
+                            ..Default::default()
+                        };
+                        let record = Some(perms::record_from(&perms_req, &decision));
+                        let mut outcome_text = String::new();
+                        let mut exit_code: Option<i64> = None;
+                        let mut truncated = false;
+                        let mut attachments: Vec<store::Attachment> = Vec::new();
+                        let mut extra_meta: Vec<(String, Value)> = Vec::new();
+                        match ran {
+                            Ok(r) => {
+                                outcome_text = r.output;
+                                exit_code = r.exit_code;
+                                truncated = r.truncated;
+                                if let Some(img) = r.image {
+                                    self.keep_image(
+                                        &img,
+                                        &mut outcome_text,
+                                        &mut attachments,
+                                        &mut extra_meta,
+                                    );
+                                }
+                            }
+                            Err(e) => outcome_text = format!("Error: {}", e),
+                        }
+                        let note =
+                            todo_note_for(&live.session.lock().unwrap(), &c.name, &tool_names);
+                        self.append_tool_result(
+                            live,
+                            id,
+                            &assistant_seq,
+                            c,
+                            &outcome_text,
+                            &note,
+                            record,
+                            truncated,
+                            exit_code,
+                            attachments,
+                            extra_meta,
+                        );
+                    }
+                    index = this + run_len;
                     continue;
                 }
                 calls_made += 1;
@@ -1702,13 +1856,7 @@ impl Engine {
                 } else {
                     // Permission policy: an active routine pins its mode, then
                     // the session's own policy, then the global default.
-                    let mode_eff = if !sess_routine.is_empty() {
-                        sess_routine.clone()
-                    } else if !sess_permissions.is_empty() {
-                        sess_permissions.clone()
-                    } else {
-                        cfg.mode.clone()
-                    };
+                    let mode_eff = sess_mode_eff.clone();
                     let cmd = args.str_or("command", "");
                     let path_arg = args.str_or("path", "");
                     let outside = runner.outside(&path_arg);
@@ -1755,8 +1903,14 @@ impl Engine {
                     } else {
                         self.set_state(live, id, STATE_EXECUTING, true);
                         last_status = STATE_EXECUTING.to_string();
-                        for (k, v) in &runner.seen.lock().unwrap().clone() {
-                            let _ = (k, v);
+                        // Record that the call may change something before it
+                        // starts, so a reload after a crash answers it with
+                        // outcome unknown instead of not run.
+                        if matches!(call.name.as_str(), "write" | "edit" | "bash")
+                            || call.name.starts_with("mcp__")
+                        {
+                            self.mark_call_started(live, assistant_seq, &call.id);
+                            let _ = self.sessions.save(&live.session.lock().unwrap());
                         }
                         let ran = if call.name == "bash" {
                             if args.opt_bool("background").unwrap_or(false) {
@@ -1897,6 +2051,74 @@ impl Engine {
         meta.push(("images".to_string(), Value::Arr(ids)));
     }
 
+    /// The run of at least two consecutive read-only calls at the start of
+    /// `calls` that the policy allows without a card. Anything that needs a
+    /// card, has bad arguments or is one call short stops the run, so the
+    /// sequential path handles it as before.
+    fn read_batch(
+        &self,
+        project: &str,
+        mode_eff: &str,
+        runner: &Runner,
+        calls: &[ToolCall],
+        budget_left: i64,
+    ) -> Vec<(ToolCall, Value)> {
+        let mut out = Vec::new();
+        for call in calls {
+            if budget_left >= 0 && out.len() as i64 >= budget_left {
+                break;
+            }
+            if !matches!(call.name.as_str(), "read" | "read_image" | "grep") {
+                break;
+            }
+            let raw = call.args.trim();
+            let parsed = if raw.is_empty() {
+                Ok(Value::Obj(Vec::new()))
+            } else {
+                json::parse(raw)
+            };
+            let Ok(args @ Value::Obj(_)) = parsed else {
+                break;
+            };
+            let path_arg = args.str_or("path", "");
+            let outside = runner.outside(&path_arg);
+            let action = self
+                .broker
+                .evaluate(project, &call.name, "", &path_arg, outside, mode_eff);
+            if action != perms::ACTION_ALLOW {
+                break;
+            }
+            out.push((call.clone(), args));
+        }
+        if out.len() >= 2 {
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Adds a call id to the assistant entry's started list.
+    fn mark_call_started(&self, live: &Live, assistant_seq: i64, call_id: &str) {
+        let mut sess = live.session.lock().unwrap();
+        let Some(e) = sess.entries.iter_mut().find(|e| e.seq == assistant_seq) else {
+            return;
+        };
+        match e.meta.iter_mut().find(|(k, _)| k == "started") {
+            Some((_, Value::Arr(a))) => {
+                if !a.iter().any(|x| x.str() == Some(call_id)) {
+                    a.push(Value::Str(call_id.to_string()));
+                }
+            }
+            Some((_, v)) => {
+                *v = Value::Arr(vec![Value::Str(call_id.to_string())]);
+            }
+            None => e.meta.push((
+                "started".to_string(),
+                Value::Arr(vec![Value::Str(call_id.to_string())]),
+            )),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_tool_result(
         &self,
@@ -1977,6 +2199,10 @@ impl Engine {
             .to_string_lossy()
             .to_string();
         r.hidden = self.cfg.paths().home.to_string_lossy().to_string();
+        #[cfg(test)]
+        {
+            r.on_read = self.read_hook.lock().unwrap().clone();
+        }
         r
     }
 
@@ -3395,6 +3621,116 @@ fn repair_tool_results(
     out
 }
 
+/// Closes a turn the daemon stopped under. Calls left unanswered are answered
+/// so the reply stays paired, and the text saved in the partial file is kept
+/// as an interrupted assistant entry.
+fn close_interrupted(sess: &mut Session, partial: Option<store::Partial>) -> bool {
+    // The seq the reply was streamed after, read before closing calls adds
+    // entries of its own.
+    let last = sess.entries.last().map(|e| e.seq).unwrap_or(0);
+    let unanswered = answer_open_calls(sess);
+    // A partial whose `after` no longer matches the last entry belongs to a
+    // reply that already landed, so only the text is stale, not the turn.
+    let live_partial = partial.filter(|p| p.after == last);
+    let running = live_partial.is_some();
+    if let Some(e) = live_partial.and_then(|p| interrupted_reply(p.content, p.reasoning)) {
+        let seq = next_seq(sess);
+        let mut e = e;
+        e.seq = seq;
+        e.at = store::now_rfc3339();
+        sess.entries.push(e);
+    }
+    if unanswered || running {
+        let seq = next_seq(sess);
+        let mut e = Entry {
+            kind: "status".into(),
+            role: "system".into(),
+            content: "Interrupted: the harness stopped while this turn was running".into(),
+            in_context: false,
+            visible: true,
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        e.seq = seq;
+        sess.entries.push(e);
+    }
+    unanswered || running
+}
+
+/// Gives an interrupted reply the shape of a normal assistant entry. Text a
+/// person can read stays visible; only a reply with content enters context.
+fn interrupted_reply(content: String, reasoning: String) -> Option<Entry> {
+    let answered = !content.trim().is_empty();
+    if !answered && reasoning.trim().is_empty() {
+        return None;
+    }
+    Some(Entry {
+        kind: "assistant".into(),
+        role: "assistant".into(),
+        content,
+        reasoning,
+        meta: vec![("interrupted".to_string(), Value::Bool(true))],
+        in_context: answered,
+        visible: true,
+        ..Default::default()
+    })
+}
+
+/// Answers every call of the last assistant entry that has no result.
+fn answer_open_calls(sess: &mut Session) -> bool {
+    let Some(last) = sess.entries.iter().rposition(|e| e.kind == "assistant") else {
+        return false;
+    };
+    let calls = sess.entries[last].tool_calls.clone();
+    if calls.is_empty() {
+        return false;
+    }
+    let answered: Vec<String> = sess.entries[last + 1..]
+        .iter()
+        .filter(|e| e.kind == "tool")
+        .map(|e| e.tool_call_id.clone())
+        .collect();
+    let started: Vec<String> = sess.entries[last]
+        .meta
+        .iter()
+        .find(|(k, _)| k == "started")
+        .and_then(|(_, v)| v.as_arr())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut added = false;
+    for c in calls {
+        if answered.contains(&c.id) {
+            continue;
+        }
+        let content = if started.contains(&c.id) {
+            prompts::outcome_unknown()
+        } else {
+            prompts::not_run()
+        };
+        let seq = next_seq(sess);
+        let mut e = Entry {
+            kind: "tool".into(),
+            role: "tool".into(),
+            tool_call_id: c.id,
+            tool_name: c.name,
+            content,
+            in_context: true,
+            visible: true,
+            meta: vec![("error".to_string(), Value::Bool(true))],
+            at: store::now_rfc3339(),
+            ..Default::default()
+        };
+        e.seq = seq;
+        sess.entries.push(e);
+        added = true;
+    }
+    added
+}
+
 fn restore_context(sess: &mut store::Session) {
     let mut from = 0usize;
     sess.compactions = 0;
@@ -4532,6 +4868,22 @@ mod tests {
         )
     }
 
+    fn sse_tools(calls: &[(&str, &str, &str)]) -> String {
+        let mut out = String::new();
+        for (i, (id, name, args)) in calls.iter().enumerate() {
+            out.push_str(&format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}}}]}}\n\n",
+                i,
+                json::write_compact(&json::s(*id)),
+                json::write_compact(&json::s(*name)),
+                json::write_compact(&json::s(*args)),
+            ));
+        }
+        out.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n");
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
     fn wait_done(events: &std::sync::Arc<Mutex<Vec<Value>>>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -5449,6 +5801,405 @@ mod tests {
             .load(&sess.id)
             .unwrap();
         assert!(!loaded.prompt_state.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn consecutive_read_only_calls_run_together_and_keep_model_order() {
+        let bodies = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let base = scripted_chat_server(
+            vec![
+                (
+                    200,
+                    "text/event-stream",
+                    sse_tools(&[
+                        ("c1", "read", r#"{"path":"a.txt"}"#),
+                        ("c2", "read", r#"{"path":"b.txt"}"#),
+                    ]),
+                ),
+                (200, "text/event-stream", sse_text("done", 200, 5)),
+            ],
+            bodies.clone(),
+        );
+        let root = std::env::temp_dir().join(format!("st-readbatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("a.txt"), "alpha body").unwrap();
+        std::fs::write(proj.join("b.txt"), "beta body").unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_ASK.into();
+                c.agent_id = "agt_test".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "chat".into(),
+                    model: "TestModel".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        // The hook holds every read open for a while. Two reads that overlap
+        // push max to 2; a sequential loop keeps it at 1.
+        let state = std::sync::Arc::new(Mutex::new((0usize, 0usize)));
+        {
+            let state = state.clone();
+            *engine.read_hook.lock().unwrap() = Some(std::sync::Arc::new(move |_p: &str| {
+                {
+                    let mut g = state.lock().unwrap();
+                    g.0 += 1;
+                    if g.0 > g.1 {
+                        g.1 = g.0;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                state.lock().unwrap().0 -= 1;
+            }));
+        }
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            live.session.lock().unwrap().prepared = true;
+        }
+        engine.send(&sess.id, "read both", &[]).unwrap();
+        wait_done(&events);
+        assert_eq!(state.lock().unwrap().1, 2, "the reads never overlapped");
+        let got = engine.get(&sess.id).unwrap();
+        let tools: Vec<&Entry> = got.entries.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].tool_call_id, "c1");
+        assert_eq!(tools[1].tool_call_id, "c2");
+        assert!(
+            tools[0].content.contains("alpha body"),
+            "{}",
+            tools[0].content
+        );
+        assert!(
+            tools[1].content.contains("beta body"),
+            "{}",
+            tools[1].content
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_streaming_reply_is_saved_as_partial_and_cleared_when_it_lands() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break 0;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + content_len {
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+            );
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(900));
+            let _ = s.write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello world\"}}]}\n\n\
+                  data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n\
+                  data: [DONE]\n\n",
+            );
+            let _ = s.flush();
+        });
+        let base = format!("http://{}", addr);
+        let root = std::env::temp_dir().join(format!("st-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        store
+            .update(|c| {
+                c.mode = config::MODE_ASK.into();
+                c.agent_id = "agt_test".into();
+                c.agents = vec![config::Agent {
+                    id: "agt_test".into(),
+                    name: "Test".into(),
+                    enabled: true,
+                    url: base.clone(),
+                    protocol: "chat".into(),
+                    model: "TestModel".into(),
+                    ..Default::default()
+                }];
+            })
+            .unwrap();
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions.clone(), files, pool, broker);
+        let events = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+        engine.set_publisher(std::sync::Arc::new(RecEvents(events.clone())));
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            live.session.lock().unwrap().prepared = true;
+        }
+        engine.send(&sess.id, "say hello", &[]).unwrap();
+        let mut seen = None;
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline {
+            if let Some(p) = sessions.partial(&sess.id) {
+                if p.reasoning == "think" {
+                    seen = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = seen.expect("no partial reply was written while the stream was open");
+        assert_eq!(seen.content, "");
+        assert_eq!(seen.reasoning, "think");
+        wait_done(&events);
+        assert!(
+            sessions.partial(&sess.id).is_none(),
+            "the partial file outlived the completed turn"
+        );
+        let got = engine.get(&sess.id).unwrap();
+        let user_seq = got
+            .entries
+            .iter()
+            .find(|e| e.kind == "user")
+            .map(|e| e.seq)
+            .unwrap();
+        assert_eq!(seen.after, user_seq);
+        let replies: Vec<&Entry> = got
+            .entries
+            .iter()
+            .filter(|e| e.kind == "assistant")
+            .collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].content, "hello world");
+        assert_eq!(replies[0].reasoning, "think");
+        // A fresh engine loading the stored session sees the reply once and
+        // no interruption row.
+        let sessions2 = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files2 = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool2 = std::sync::Arc::new(llm::Pool::new());
+        let broker2 = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine2 = Engine::new(store.clone(), sessions2, files2, pool2, broker2);
+        let got2 = engine2.get(&sess.id).unwrap();
+        assert_eq!(got2.entries.len(), got.entries.len());
+        assert!(!got2
+            .entries
+            .iter()
+            .any(|e| e.content.contains("Interrupted")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mark_call_started_records_the_id_once() {
+        let root = std::env::temp_dir().join(format!("st-started-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store, sessions, files, pool, broker);
+        let sess = engine.create(root.to_str().unwrap()).unwrap();
+        let live = engine.live_for(&sess.id).unwrap();
+        {
+            let mut s = live.session.lock().unwrap();
+            s.entries.push(Entry {
+                seq: 2,
+                kind: "assistant".into(),
+                role: "assistant".into(),
+                in_context: true,
+                visible: true,
+                ..Default::default()
+            });
+        }
+        engine.mark_call_started(&live, 2, "c1");
+        engine.mark_call_started(&live, 2, "c1");
+        engine.mark_call_started(&live, 2, "c2");
+        let s = live.session.lock().unwrap();
+        let ids: Vec<String> = s.entries[0]
+            .meta
+            .iter()
+            .find(|(k, _)| k == "started")
+            .and_then(|(_, v)| v.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(ids, vec!["c1".to_string(), "c2".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_partial_left_by_a_crash_becomes_an_interrupted_reply_and_closes_open_calls() {
+        let root = std::env::temp_dir().join(format!("st-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let paths = crate::config::paths::discover_paths_in(root.join("home"));
+        paths.ensure_dirs().unwrap();
+        let store = std::sync::Arc::new(crate::config::store::open(paths.clone()).unwrap());
+        let sessions = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool = std::sync::Arc::new(llm::Pool::new());
+        let broker = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine = Engine::new(store.clone(), sessions.clone(), files, pool, broker);
+        let sess = engine.create(proj.to_str().unwrap()).unwrap();
+        {
+            let live = engine.live_for(&sess.id).unwrap();
+            let mut s = live.session.lock().unwrap();
+            s.entries.push(Entry {
+                seq: 1,
+                kind: "user".into(),
+                role: "user".into(),
+                content: "go".into(),
+                in_context: true,
+                visible: true,
+                ..Default::default()
+            });
+            s.entries.push(Entry {
+                seq: 2,
+                kind: "assistant".into(),
+                role: "assistant".into(),
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        args: r#"{"command":"rm x"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "read".into(),
+                        args: r#"{"path":"a.txt"}"#.into(),
+                    },
+                ],
+                meta: vec![("started".into(), Value::Arr(vec![Value::Str("c1".into())]))],
+                in_context: true,
+                visible: true,
+                ..Default::default()
+            });
+            sessions.save(&s).unwrap();
+        }
+        sessions
+            .save_partial(
+                &sess.id,
+                &store::Partial {
+                    after: 2,
+                    content: "half".into(),
+                    reasoning: "why".into(),
+                },
+            )
+            .unwrap();
+        // A new process opens the same state directory after the crash.
+        let sessions2 = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files2 = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool2 = std::sync::Arc::new(llm::Pool::new());
+        let broker2 = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine2 = Engine::new(store.clone(), sessions2.clone(), files2, pool2, broker2);
+        let got = engine2.get(&sess.id).unwrap();
+        let tools: Vec<&Entry> = got.entries.iter().filter(|e| e.kind == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].tool_call_id, "c1");
+        assert_eq!(tools[0].content, prompts::outcome_unknown());
+        assert_eq!(tools[1].tool_call_id, "c2");
+        assert_eq!(tools[1].content, prompts::not_run());
+        let reply = got
+            .entries
+            .iter()
+            .find(|e| e.kind == "assistant" && e.content == "half")
+            .expect("the partial reply was not kept");
+        assert_eq!(reply.reasoning, "why");
+        assert!(entry_meta_bool(reply, "interrupted"));
+        assert!(reply.in_context);
+        let status = got.entries.last().unwrap();
+        assert_eq!(status.kind, "status");
+        assert!(status.content.contains("Interrupted"), "{}", status.content);
+        assert!(!status.in_context);
+        assert!(
+            sessions2.partial(&sess.id).is_none(),
+            "the partial file stayed after recovery"
+        );
+        // Loading the same session again adds nothing.
+        let again = engine2.get(&sess.id).unwrap();
+        assert_eq!(again.entries.len(), got.entries.len());
+
+        // A partial whose `after` no longer matches the last entry belongs to
+        // a reply that already landed and is ignored.
+        sessions2
+            .save_partial(
+                &sess.id,
+                &store::Partial {
+                    after: 0,
+                    content: "stale".into(),
+                    reasoning: String::new(),
+                },
+            )
+            .unwrap();
+        let sessions3 = std::sync::Arc::new(crate::store::open(&paths.sessions).unwrap());
+        let files3 = std::sync::Arc::new(crate::store::open_files(&paths.files).unwrap());
+        let pool3 = std::sync::Arc::new(llm::Pool::new());
+        let broker3 = std::sync::Arc::new(crate::perms::Broker::new(store.clone(), None));
+        let engine3 = Engine::new(store, sessions3.clone(), files3, pool3, broker3);
+        let got3 = engine3.get(&sess.id).unwrap();
+        assert!(
+            !got3.entries.iter().any(|e| e.content == "stale"),
+            "a stale partial became a reply"
+        );
+        assert!(sessions3.partial(&sess.id).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

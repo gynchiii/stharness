@@ -35,6 +35,16 @@ pub struct PermissionRecord {
     pub reason: String,
 }
 
+/// Reply text saved while a stream is still running. `after` is the last
+/// entry seq when it was written, so a copy that outlives its turn can be told
+/// apart from one that belongs to a reply that never landed.
+#[derive(Debug, Clone, Default)]
+pub struct Partial {
+    pub after: i64,
+    pub content: String,
+    pub reasoning: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CallUsage {
     pub reported: bool,
@@ -946,6 +956,38 @@ impl Sessions {
         self.files_dir(id).join("undo")
     }
 
+    pub fn partial_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{}.partial", id))
+    }
+
+    /// Writes the reply streamed so far. Cheap enough to call a few times a
+    /// second: the file is replaced atomically and never synced.
+    pub fn save_partial(&self, id: &str, p: &Partial) -> CrateResult<()> {
+        let v = obj(vec![
+            ("after", Value::Int(p.after)),
+            ("content", s(&p.content)),
+            ("reasoning", s(&p.reasoning)),
+        ]);
+        let data = json::write_compact(&v) + "\n";
+        config::write_atomic_nosync(&self.partial_path(id), data.as_bytes(), 0o600)
+            .map_err(|e| format!("Save the partial reply: {}", e))?;
+        Ok(())
+    }
+
+    pub fn partial(&self, id: &str) -> Option<Partial> {
+        let raw = std::fs::read_to_string(self.partial_path(id)).ok()?;
+        let v = json::parse(&raw).ok()?;
+        Some(Partial {
+            after: v.opt_int("after").unwrap_or(0),
+            content: v.str_or("content", ""),
+            reasoning: v.str_or("reasoning", ""),
+        })
+    }
+
+    pub fn drop_partial(&self, id: &str) {
+        let _ = std::fs::remove_file(self.partial_path(id));
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.inner.lock().unwrap().index.contains_key(id)
     }
@@ -1129,6 +1171,7 @@ impl Sessions {
             Err(e) => return Err(format!("Delete {}: {}", self.path(id).display(), e).into()),
         }
         let _ = std::fs::remove_file(self.journal_path(id));
+        self.drop_partial(id);
         let _ = std::fs::remove_dir_all(self.files_dir(id));
         let mut held = self.inner.lock().unwrap();
         held.index.remove(id);

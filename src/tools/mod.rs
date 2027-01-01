@@ -60,6 +60,10 @@ pub struct Runner {
     pub search: Arc<Mutex<Option<crate::config::config::Search>>>,
     pub seen: Arc<Mutex<HashMap<String, SeenFile>>>,
     pub before_modify: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
+    /// Test seam: called before a file is read, so a test can hold two reads
+    /// open and see whether they overlap.
+    #[cfg(test)]
+    pub on_read: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Runner {
@@ -81,6 +85,8 @@ impl Runner {
             search: Arc::new(Mutex::new(Some(cfg.search.clone()))),
             seen: Arc::new(Mutex::new(HashMap::new())),
             before_modify: None,
+            #[cfg(test)]
+            on_read: None,
         }
     }
 
@@ -104,7 +110,13 @@ impl Runner {
         cancel: &Arc<std::sync::atomic::AtomicBool>,
     ) -> std::result::Result<Result_, String> {
         match name {
-            "read" => self.read_file(args),
+            "read" => {
+                #[cfg(test)]
+                if let Some(h) = &self.on_read {
+                    h(args.str_or("path", "").as_str());
+                }
+                self.read_file(args)
+            }
             "read_image" => self.read_image(args),
             "grep" => self.grep(args, cancel),
             "write" => self.write_file(args),
