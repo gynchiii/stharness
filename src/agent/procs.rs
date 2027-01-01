@@ -118,6 +118,9 @@ pub fn watch(
         cmd.process_group(0);
     }
     let merged = merged_pipe(&mut cmd);
+    if merged.is_none() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("start {}: {}", shell, e))?;
     // The Command still owns the write end of the pipe; dropping it here makes
     // the reader see end of file when the child exits.
